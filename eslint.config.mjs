@@ -215,6 +215,7 @@ export default defineConfig([
 			"@stylistic/no-multiple-empty-lines": ["error", { max: 1, maxEOF: 0, maxBOF: 0 }],
 			/** 代码块结束后与下一条同级语句之间空一行。 */
 			"@stylistic/padding-line-between-statements": ["error", { blankLine: "always", prev: "block-like", next: "*" }],
+			"@stylistic/indent": ["error", "tab", { offsetTernaryExpressions: true }],
 			/** 禁止行尾的空格和制表符。 */
 			"@stylistic/no-trailing-spaces": "error",
 			/** 禁止标记之间多余的连续空格。 */

@@ -4,7 +4,7 @@ ESLint 规则只应用于 `src/**/*.ts` 和 `src/**/*.tsx`。统一使用双引�
 
 普通函数、方法及绑定到变量的箭头函数以小写字母开头，React 组件保留 PascalCase，并标注 `ReactElement` 或 `JSX.Element` 等返回类型。所有函数和回调均显式标注返回类型，例如 `void` 或 `Promise<void>`。类的可调用成员显式声明访问修饰符。空值使用 `undefined`。
 
-ESLint 检查 120 列的行宽限制。Biome 在这个宽度内尽量保持单行，可运行 `pnpm exec biome format --write src` 重新排版。
+ESLint 检查制表符（Tab）缩进和 120 列的行宽限制。Biome 在这个宽度内尽量保持单行，可运行 `pnpm exec biome format --write src` 重新排版。
 
 类型检查禁止显式 `any`，并检查从依赖中流入的 `any` 是否被安全处理。若确实需要对不兼容的类型做双重断言，中间类型必须为 `unknown`，例如 `value as unknown as TResult`。类型和命名问题由开发者修正。 [TypeScript 类型断言](https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#type-assertions)
 
