@@ -1,4 +1,5 @@
 import { createOpenAI, type OpenAIProvider } from "@ai-sdk/openai";
+import { getTracer, Laminar } from "@lmnr-ai/lmnr";
 import {
 	APICallError,
 	type LanguageModelUsage,
@@ -51,6 +52,17 @@ export async function runAgent(
 			messages,
 			tools,
 			stopWhen: stepCountIs(2),
+			...(Laminar.initialized()
+				? {
+						experimental_telemetry: {
+							isEnabled: true,
+							functionId: "nano-cli-agent",
+							recordInputs: true,
+							recordOutputs: true,
+							tracer: getTracer(),
+						},
+					}
+				: {}),
 			...(abortSignal === undefined ? {} : { abortSignal }),
 			// The CLI displays a sanitized error after reading the stream.
 			onError: (): void => {},

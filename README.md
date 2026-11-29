@@ -43,6 +43,18 @@ node dist/cli.js  # 从项目根目录启动编译后的 CLI
 
 程序会统一处理网关地址并用 `/chat/completions` 发送流式请求。例如，`https://gateway.example.com/v1` 和 `https://gateway.example.com/v1/chat/completions` 对应同一个接口。 [AI SDK 5 OpenAI Provider](https://ai-sdk.dev/v5/providers/ai-sdk-providers/openai)
 
+## Laminar 追踪
+
+在项目根目录运行 `pnpm dlx lmnr-cli@0.5.10 setup`，在浏览器中授权并绑定项目。命令会将 `LMNR_PROJECT_API_KEY` 写入 `.env`。未配置这个变量时，CLI 仍可正常运行，不发送追踪。
+
+启用追踪后，Laminar 会收到模型请求消息（包括对话历史）、模型响应以及工具调用数据，并记录模型、耗时和 token 用量。请勿在启用追踪的会话中输入不应上传的敏感内容。每轮对话生成一条 trace，同一次 CLI 运行中的各轮共享一个 session ID。正常退出时，CLI 会发送尚未上报的追踪数据。
+
+运行 `pnpm start`，完成两轮测试对话后输入 `exit`。回到项目根目录的终端查询最近两条追踪，确认它们的 `session_id` 相同：
+
+```powershell
+pnpm dlx lmnr-cli@0.5.10 sql query "SELECT id, start_time, session_id FROM traces ORDER BY start_time DESC LIMIT 2" --json
+```
+
 ## 目录结构
 
 ```text
@@ -78,6 +90,7 @@ node dist/cli.js  # 从项目根目录启动编译后的 CLI
 | --- | --- |
 | `ai` | Vercel AI SDK 5，负责流式生成、对话消息类型和用量数据。 |
 | `@ai-sdk/openai` | OpenAI Provider，连接自定义网关的 Chat Completions 接口。 |
+| `@lmnr-ai/lmnr` | 将可选的模型和工具调用追踪发送到 Laminar。 |
 | `zod` | AI SDK 要求的 schema 校验对等依赖。 |
 | `dotenv` | 从当前目录的 `.env` 加载配置。 |
 | `ink`、`react` | 用 React 组件渲染和管理终端交互。 |
