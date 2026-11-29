@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 
 import { asSchema, type ToolSet } from "ai";
 
-import { tools } from "./index.js";
+import { tools } from "./registry.js";
 
 export async function executeTool(name: string, input: unknown = {}): Promise<unknown> {
 	const registeredTool: ToolSet[string] | undefined = Object.hasOwn(tools, name) ? tools[name] : undefined;

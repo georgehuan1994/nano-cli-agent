@@ -7,7 +7,7 @@
 			"request": "launch",
 			"runtimeExecutable": "node",
 			"runtimeArgs": ["--import", "tsx"],
-			"program": "${workspaceFolder}/src/index.ts",
+			"program": "${workspaceFolder}/src/cli.ts",
 			"cwd": "${workspaceFolder}",
 			"console": "integratedTerminal",
 			"internalConsoleOptions": "neverOpen",

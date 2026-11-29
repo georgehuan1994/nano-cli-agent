@@ -78,26 +78,26 @@ pnpm eval shell-tools # 只评估 Shell 工具
 ├── docs/                        # 学习笔记与开发规范
 ├── evals/data/                   # 中文单轮评估数据
 ├── src/
-│   ├── index.ts                 # 源码入口
-│   ├── cli.ts                   # 读取环境变量并启动终端 UI
+│   ├── cli.ts                   # 主命令入口，读取配置并启动终端 UI
 │   ├── types.ts                 # 网关配置与 token 用量类型
 │   ├── agent/
 │   │   ├── config.ts            # 读取和校验网关配置
 │   │   ├── run.ts               # 向模型发送消息并读取流式响应
 │   │   ├── context/             # 上下文窗口配置
 │   │   ├── system/              # 系统提示词
-│   │   └── tools/               # 工具注册表
+│   │   └── tools/
+│   │       ├── execute.ts       # 本地执行已注册的工具
+│   │       └── registry.ts      # Agent 工具注册表
 │   ├── eval/
-│   │   ├── index.ts             # pnpm eval 的命令入口
+│   │   ├── cli.ts               # pnpm eval 的命令入口
 │   │   ├── run.ts               # 读取用例、评分并输出结果
 │   │   ├── system/
 │   │   │   └── prompt.ts        # 复用 Agent 的系统提示词
 │   │   └── tools/
 │   │       ├── execute.ts       # 请求模型选择工具，不执行工具
-│   │       └── index.ts         # 评估专用工具定义
+│   │       └── registry.ts      # 评估专用工具注册表
 │   └── ui/
 │       ├── App.tsx              # 管理对话历史与界面状态
-│       ├── index.tsx            # UI 模块入口
 │       └── components/          # 输入、消息、等待状态和用量
 ├── .env.example
 ├── biome.json

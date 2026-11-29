@@ -11,9 +11,9 @@
 		"nano-cli-agent": "./dist/cli.js"
 	},
 	"scripts": {
-		"start": "tsx src/index.ts",
-		"dev": "tsx watch src/index.ts",
-		"eval": "tsx src/eval/index.ts",
+		"start": "tsx src/cli.ts",
+		"dev": "tsx watch src/cli.ts",
+		"eval": "tsx src/eval/cli.ts",
 		"build": "tsc -p tsconfig.build.json",
 		"lint": "eslint src --max-warnings 0",
 		"lint:fix": "eslint src --fix --max-warnings 0",

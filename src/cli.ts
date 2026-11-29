@@ -7,7 +7,7 @@ import { createElement } from "react";
 
 import { readOpenAIConfig } from "./agent/config.js";
 import type { IOpenAIConfig } from "./types.js";
-import { App } from "./ui/index.js";
+import { App } from "./ui/App.js";
 
 async function main(): Promise<void> {
 	const args: string[] = process.argv.slice(2);

@@ -1,7 +1,7 @@
 import { APICallError, generateText, type GenerateTextResult, type LanguageModel, stepCountIs, type ToolSet } from "ai";
 
 import { EVAL_SYSTEM_PROMPT } from "../system/prompt.js";
-import { evaluationTools, type TEvalToolName } from "./index.js";
+import { evaluationTools, type TEvalToolName } from "./registry.js";
 
 export async function selectTools(
 	model: LanguageModel,

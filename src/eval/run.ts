@@ -4,7 +4,7 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 
 import { selectTools } from "./tools/execute.js";
-import { type TEvalToolName, toolNames } from "./tools/index.js";
+import { type TEvalToolName, toolNames } from "./tools/registry.js";
 
 export type TEvalSuite = "file-tools" | "shell-tools";
 

@@ -11,7 +11,7 @@ import {
 
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { SYSTEM_PROMPT } from "./system/prompt.js";
-import { tools } from "./tools/index.js";
+import { tools } from "./tools/registry.js";
 
 interface IRunOptions {
 	/** 每当模型生成新的文本时的回调 */

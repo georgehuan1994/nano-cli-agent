@@ -186,10 +186,11 @@ export default defineConfig([
 			/** 用语法选择器补充控制流、类型标注、空值和类字段的限制。 */
 			"no-restricted-syntax": [
 				"error",
-				/** 要求 const 显式标注类型，遍历循环头由 TypeScript 推导绑定类型。 */
+				/** 要求 const 标注类型，遍历循环头和带 satisfies 的对象字面量可推导。 */
 				{
 					selector:
-						"VariableDeclaration[kind='const']:not(:matches(ForOfStatement, ForInStatement) > VariableDeclaration.left) > VariableDeclarator:not([id.typeAnnotation])",
+						"VariableDeclaration[kind='const']:not(:matches(ForOfStatement, ForInStatement) > VariableDeclaration.left)" +
+						" > VariableDeclarator:not([id.typeAnnotation], [init.type='TSSatisfiesExpression'][init.expression.type='ObjectExpression'])",
 					message: "Declare the type of this const binding explicitly.",
 				},
 				/** 禁止 switch 使用 default。 */
