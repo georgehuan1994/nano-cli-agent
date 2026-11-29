@@ -1,0 +1,31 @@
+import { APICallError, generateText, type GenerateTextResult, type LanguageModel, stepCountIs, type ToolSet } from "ai";
+
+import { EVAL_SYSTEM_PROMPT } from "../system/prompt.js";
+import { evaluationTools, type TEvalToolName } from "./index.js";
+
+export async function selectTools(
+	model: LanguageModel,
+	prompt: string,
+	tools: readonly TEvalToolName[],
+): Promise<Set<string>> {
+	const available: ToolSet = {};
+	for (const name of tools) {
+		available[name] = evaluationTools[name];
+	}
+
+	try {
+		const { toolCalls }: GenerateTextResult<ToolSet, never> = await generateText({
+			model,
+			system: EVAL_SYSTEM_PROMPT,
+			prompt,
+			tools: available,
+			stopWhen: stepCountIs(1),
+		});
+		return new Set(toolCalls.map(({ toolName }): string => toolName));
+	} catch (error) {
+		const status: number | undefined = APICallError.isInstance(error) ? error.statusCode : undefined;
+		const message: string =
+			status === undefined ? "模型请求失败，请检查网关和模型配置。" : `模型请求失败（HTTP ${String(status)}）。`;
+		throw new Error(message, { cause: error });
+	}
+}

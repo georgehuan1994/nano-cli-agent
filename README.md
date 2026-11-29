@@ -55,11 +55,28 @@ node dist/cli.js  # 从项目根目录启动编译后的 CLI
 pnpm dlx lmnr-cli@0.5.10 sql query "SELECT id, start_time, session_id FROM traces ORDER BY start_time DESC LIMIT 2" --json
 ```
 
+## 单轮工具选择评估
+
+这两套中文用例对应的单轮场景：
+- [文件工具](evals/data/file-tools.json)
+- [Shell 工具](evals/data/shell-tools.json)
+
+使用支持工具调用的模型，复用上文的网关配置。从项目根目录运行：
+
+```powershell
+pnpm eval             # 运行两套评估
+pnpm eval file-tools  # 只评估文件工具
+pnpm eval shell-tools # 只评估 Shell 工具
+```
+
+每条用例只评估一次模型决策，不执行所选工具。黄金用例要求选中所有预期工具，次要用例按精确率与召回率评分，负面用例要求避开禁用工具。评估结果输出到终端，不上传到 Laminar。
+
 ## 目录结构
 
 ```text
 .
 ├── docs/                        # 学习笔记与开发规范
+├── evals/data/                   # 中文单轮评估数据
 ├── src/
 │   ├── index.ts                 # 源码入口
 │   ├── cli.ts                   # 读取环境变量并启动终端 UI
@@ -70,6 +87,14 @@ pnpm dlx lmnr-cli@0.5.10 sql query "SELECT id, start_time, session_id FROM trace
 │   │   ├── context/             # 上下文窗口配置
 │   │   ├── system/              # 系统提示词
 │   │   └── tools/               # 工具注册表
+│   ├── eval/
+│   │   ├── index.ts             # pnpm eval 的命令入口
+│   │   ├── run.ts               # 读取用例、评分并输出结果
+│   │   ├── system/
+│   │   │   └── prompt.ts        # 复用 Agent 的系统提示词
+│   │   └── tools/
+│   │       ├── execute.ts       # 请求模型选择工具，不执行工具
+│   │       └── index.ts         # 评估专用工具定义
 │   └── ui/
 │       ├── App.tsx              # 管理对话历史与界面状态
 │       ├── index.tsx            # UI 模块入口

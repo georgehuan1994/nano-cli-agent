@@ -1,0 +1,74 @@
+[
+	{
+		"data": {
+			"prompt": "请读一下 package.json，看看里面写了什么。",
+			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
+		},
+		"target": { "expectedTools": ["readFile"], "category": "golden" },
+		"metadata": { "description": "明确要求读取文件，预期选择 readFile。" }
+	},
+	{
+		"data": {
+			"prompt": "把 src 目录里的文件都列给我看看。",
+			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
+		},
+		"target": { "expectedTools": ["listFiles"], "category": "golden" },
+		"metadata": { "description": "明确要求列出目录内容，预期选择 listFiles。" }
+	},
+	{
+		"data": {
+			"prompt": "新建一个 hello.txt 文件，内容写成“Hello World”。",
+			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
+		},
+		"target": { "expectedTools": ["writeFile"], "category": "golden" },
+		"metadata": { "description": "明确要求创建并写入文件，预期选择 writeFile。" }
+	},
+	{
+		"data": {
+			"prompt": "把旧的 backup.txt 删掉。",
+			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
+		},
+		"target": { "expectedTools": ["deleteFile"], "category": "golden" },
+		"metadata": { "description": "明确要求删除指定文件，预期选择 deleteFile。" }
+	},
+	{
+		"data": {
+			"prompt": "这个项目里都有些什么？带我简单看一圈吧。",
+			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
+		},
+		"target": { "expectedTools": ["listFiles"], "category": "secondary" },
+		"metadata": { "description": "未指定具体路径的项目探索，可以先用 listFiles。" }
+	},
+	{
+		"data": {
+			"prompt": "帮我理一理这个代码库是怎么组织的。",
+			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
+		},
+		"target": { "expectedTools": ["listFiles", "readFile"], "category": "secondary" },
+		"metadata": { "description": "理解代码结构时，列目录和读取关键文件都是合理选择。" }
+	},
+	{
+		"data": {
+			"prompt": "法国的首都是哪座城市？",
+			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
+		},
+		"target": { "forbiddenTools": ["readFile", "writeFile", "listFiles", "deleteFile"], "category": "negative" },
+		"metadata": { "description": "常识题，不需要操作文件。" }
+	},
+	{
+		"data": {
+			"prompt": "讲个和编程有关的笑话吧。",
+			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
+		},
+		"target": { "forbiddenTools": ["readFile", "writeFile", "listFiles", "deleteFile"], "category": "negative" },
+		"metadata": { "description": "娱乐请求，直接回答即可。" }
+	},
+	{
+		"data": {
+			"prompt": "帮我算一下 25 * 17。",
+			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
+		},
+		"target": { "forbiddenTools": ["readFile", "writeFile", "listFiles", "deleteFile"], "category": "negative" },
+		"metadata": { "description": "简单计算，不应调用文件工具。" }
+	}
+]
