@@ -69,7 +69,22 @@ pnpm eval file-tools  # 只评估文件工具
 pnpm eval shell-tools # 只评估 Shell 工具
 ```
 
-每条用例只评估一次模型决策，不执行所选工具。黄金用例要求选中所有预期工具，次要用例按精确率与召回率评分，负面用例要求避开禁用工具。评估结果输出到终端，不上传到 Laminar。
+每条用例只评估一次模型决策，不执行所选工具。黄金用例要求选中所有预期工具，次要用例按集合 F1 评分，负面用例要求避开禁用工具。`pnpm eval` 只在终端输出结果，即使配置了 Laminar 密钥也不会上报。
+
+### 上报到 Laminar
+
+配置上文的 OpenAI 网关变量和 `LMNR_PROJECT_API_KEY` 后，显式选择一套用例：
+
+```powershell
+pnpm eval:lmnr file-tools
+pnpm eval:lmnr shell-tools
+```
+
+模型调用和评分仍从当前机器或 CI 执行。Laminar 使用同一套用例和评分规则，运行后打印评估链接。在同一套件分组中可比较不同模型或版本的运行，并按用例 `taskId` 对照 `tool_selection_score`。用例得零分不会让命令失败，模型请求或上报错误会。
+
+此模式会上报用例输入、目标、元数据、所选工具名、分数和评估追踪。模型调用 span 不记录请求和响应正文，但用例里的提示词仍会上报。只使用允许上传的数据，不要把密钥或真实用户对话放入用例。
+
+`pnpm test:eval` 使用模型和 SDK 替身运行回归测试，不调用网关或 Laminar。
 
 ## 目录结构
 
@@ -82,14 +97,15 @@ pnpm eval shell-tools # 只评估 Shell 工具
 │   ├── types.ts                 # 网关配置与 token 用量类型
 │   ├── agent/
 │   │   ├── config.ts            # 读取和校验网关配置
-│   │   ├── run.ts               # 向模型发送消息并读取流式响应
+│   │   ├── runAgent.ts          # 向模型发送消息并读取流式响应
 │   │   ├── context/             # 上下文窗口配置
 │   │   ├── system/              # 系统提示词
 │   │   └── tools/
 │   │       └── registry.ts      # Agent 工具注册表
 │   ├── eval/
-│   │   ├── cli.ts               # pnpm eval 的命令入口
-│   │   ├── run.ts               # 读取用例、评分并输出结果
+│   │   ├── cli.ts               # 解析评估参数并选择运行方式
+│   │   ├── runLaminarSuite.ts   # 通过 Laminar SDK 运行并上报评估
+│   │   ├── suite.ts             # 加载、校验、评分及本地运行
 │   │   ├── system/
 │   │   │   └── prompt.ts        # 复用 Agent 的系统提示词
 │   │   └── tools/

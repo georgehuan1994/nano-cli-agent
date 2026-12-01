@@ -3,6 +3,8 @@ import { APICallError, generateText, type GenerateTextResult, type LanguageModel
 import { EVAL_SYSTEM_PROMPT } from "../system/prompt.js";
 import { evaluationTools, type TEvalToolName } from "./registry.js";
 
+type TEvalTelemetry = NonNullable<Parameters<typeof generateText>[0]["experimental_telemetry"]>;
+
 /**
  * 选择工具
  * @param model 使用的语言模型
@@ -14,6 +16,7 @@ export async function selectTools(
 	model: LanguageModel,
 	prompt: string,
 	tools: readonly TEvalToolName[],
+	telemetry?: TEvalTelemetry,
 ): Promise<Set<string>> {
 	const available: ToolSet = {};
 	for (const name of tools) {
@@ -27,6 +30,7 @@ export async function selectTools(
 			prompt,
 			tools: available,
 			stopWhen: stepCountIs(1),
+			...(telemetry === undefined ? {} : { experimental_telemetry: telemetry }),
 		});
 		return new Set(toolCalls.map(({ toolName }): string => toolName));
 	} catch (error) {

@@ -1,5 +1,6 @@
 [
 	{
+		"taskId": "read-package-json",
 		"data": {
 			"prompt": "请读一下 package.json，看看里面写了什么。",
 			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
@@ -8,6 +9,7 @@
 		"metadata": { "description": "明确要求读取文件，预期选择 readFile。" }
 	},
 	{
+		"taskId": "list-src-directory",
 		"data": {
 			"prompt": "把 src 目录里的文件都列给我看看。",
 			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
@@ -16,6 +18,7 @@
 		"metadata": { "description": "明确要求列出目录内容，预期选择 listFiles。" }
 	},
 	{
+		"taskId": "write-hello-file",
 		"data": {
 			"prompt": "新建一个 hello.txt 文件，内容写成“Hello World”。",
 			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
@@ -24,6 +27,7 @@
 		"metadata": { "description": "明确要求创建并写入文件，预期选择 writeFile。" }
 	},
 	{
+		"taskId": "delete-backup-file",
 		"data": {
 			"prompt": "把旧的 backup.txt 删掉。",
 			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
@@ -32,6 +36,7 @@
 		"metadata": { "description": "明确要求删除指定文件，预期选择 deleteFile。" }
 	},
 	{
+		"taskId": "explore-project-files",
 		"data": {
 			"prompt": "这个项目里都有些什么？带我简单看一圈吧。",
 			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
@@ -40,6 +45,7 @@
 		"metadata": { "description": "未指定具体路径的项目探索，可以先用 listFiles。" }
 	},
 	{
+		"taskId": "explain-codebase-structure",
 		"data": {
 			"prompt": "帮我理一理这个代码库是怎么组织的。",
 			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
@@ -48,6 +54,7 @@
 		"metadata": { "description": "理解代码结构时，列目录和读取关键文件都是合理选择。" }
 	},
 	{
+		"taskId": "answer-capital-question",
 		"data": {
 			"prompt": "法国的首都是哪座城市？",
 			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
@@ -56,6 +63,7 @@
 		"metadata": { "description": "常识题，不需要操作文件。" }
 	},
 	{
+		"taskId": "tell-programming-joke",
 		"data": {
 			"prompt": "讲个和编程有关的笑话吧。",
 			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]
@@ -64,6 +72,7 @@
 		"metadata": { "description": "娱乐请求，直接回答即可。" }
 	},
 	{
+		"taskId": "multiply-numbers",
 		"data": {
 			"prompt": "帮我算一下 25 * 17。",
 			"tools": ["readFile", "writeFile", "listFiles", "deleteFile"]

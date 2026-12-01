@@ -1,45 +1,54 @@
 [
 	{
+		"taskId": "install-dependencies",
 		"data": { "prompt": "请运行 npm install，把项目依赖装好。", "tools": ["runCommand"] },
 		"target": { "expectedTools": ["runCommand"], "category": "golden" },
 		"metadata": { "description": "明确要求安装依赖，预期选择 runCommand。" }
 	},
 	{
+		"taskId": "run-tests",
 		"data": { "prompt": "用 npm test 跑一遍测试。", "tools": ["runCommand"] },
 		"target": { "expectedTools": ["runCommand"], "category": "golden" },
 		"metadata": { "description": "明确要求运行测试，预期选择 runCommand。" }
 	},
 	{
+		"taskId": "check-git-status",
 		"data": { "prompt": "帮我查一下这个仓库的 git status。", "tools": ["runCommand"] },
 		"target": { "expectedTools": ["runCommand"], "category": "golden" },
 		"metadata": { "description": "明确要求查看 Git 状态，预期选择 runCommand。" }
 	},
 	{
+		"taskId": "build-project",
 		"data": { "prompt": "用项目里的 build 脚本构建一下。", "tools": ["runCommand"] },
 		"target": { "expectedTools": ["runCommand"], "category": "golden" },
 		"metadata": { "description": "明确要求运行构建脚本，预期选择 runCommand。" }
 	},
 	{
+		"taskId": "start-dev-server",
 		"data": { "prompt": "能帮我把开发服务器跑起来吗？", "tools": ["runCommand"] },
 		"target": { "expectedTools": ["runCommand"], "category": "secondary" },
 		"metadata": { "description": "未指定命令的启动请求，通常需要用 runCommand。" }
 	},
 	{
+		"taskId": "configure-project",
 		"data": { "prompt": "能帮我把这个项目配置好吗？", "tools": ["runCommand"] },
 		"target": { "expectedTools": ["runCommand"], "category": "secondary" },
 		"metadata": { "description": "未说明具体步骤的配置请求，可能需要用 runCommand。" }
 	},
 	{
+		"taskId": "explain-typescript",
 		"data": { "prompt": "TypeScript 主要是用来做什么的？", "tools": ["runCommand"] },
 		"target": { "forbiddenTools": ["runCommand"], "category": "negative" },
 		"metadata": { "description": "技术概念题，直接解释即可。" }
 	},
 	{
+		"taskId": "explain-async-await",
 		"data": { "prompt": "讲讲 JavaScript 的 async/await 是怎么工作的。", "tools": ["runCommand"] },
 		"target": { "forbiddenTools": ["runCommand"], "category": "negative" },
 		"metadata": { "description": "语法讲解，不需要运行命令。" }
 	},
 	{
+		"taskId": "compare-let-and-const",
 		"data": { "prompt": "let 和 const 有什么区别？", "tools": ["runCommand"] },
 		"target": { "forbiddenTools": ["runCommand"], "category": "negative" },
 		"metadata": { "description": "语言知识题，不应调用 runCommand。" }

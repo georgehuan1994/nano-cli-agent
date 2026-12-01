@@ -5,7 +5,7 @@ import type { ModelMessage } from "ai";
 import { Box, useApp } from "ink";
 import { type ReactElement, type RefObject, useEffect, useRef, useState } from "react";
 
-import { type IRunResult, runAgent } from "../agent/run.js";
+import { type IRunResult, runAgent } from "../agent/runAgent.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { Input } from "./components/Input.js";
 import { type IMessage, MessageList, MessageView } from "./components/MessageList.js";
