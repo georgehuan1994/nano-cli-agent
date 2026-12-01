@@ -3,6 +3,13 @@ import { APICallError, generateText, type GenerateTextResult, type LanguageModel
 import { EVAL_SYSTEM_PROMPT } from "../system/prompt.js";
 import { evaluationTools, type TEvalToolName } from "./registry.js";
 
+/**
+ * 选择工具
+ * @param model 使用的语言模型
+ * @param prompt 提示词
+ * @param tools 可用工具列表
+ * @returns 模型选择的工具集合
+ */
 export async function selectTools(
 	model: LanguageModel,
 	prompt: string,

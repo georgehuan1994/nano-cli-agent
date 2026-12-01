@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import type { LanguageModel } from "ai";
 import { z } from "zod";
 
-import { selectTools } from "./tools/execute.js";
+import { selectTools } from "./tools/executor.js";
 import { type TEvalToolName, toolNames } from "./tools/registry.js";
 
 export type TEvalSuite = "file-tools" | "shell-tools";
@@ -33,27 +33,46 @@ const casesSchema: z.ZodType<IEvalCase[]> = z
 	)
 	.min(1);
 
+/**
+ * 按用例类别给工具选择打分，返回 0 到 1 的单条用例分数
+ * @param target 用例的目标信息，包括类别和期望/禁用工具
+ * @param selected 实际选择的工具集合
+ * @returns 单条用例的得分
+ */
 function scoreSelection(target: TEvalTarget, selected: ReadonlySet<string>): number {
 	if (target.category === "negative") {
+		// 负例只检查有没有误选禁用工具
 		return target.forbiddenTools.some((name): boolean => selected.has(name)) ? 0 : 1;
 	}
 
+	// 期望工具去重后，两个集合的交集大小就是选对的工具数
 	const expected: Set<TEvalToolName> = new Set(target.expectedTools);
 	const matches: number = [...expected].filter((name): boolean => selected.has(name)).length;
 	if (target.category === "golden") {
+		// 必选工具全部命中就得满分，多选不扣分
 		return Number(matches === expected.size);
 	}
 
+	// secondary 用标准 F1（精确率和召回率的调和平均），同时惩罚多选和漏选
 	return (2 * matches) / (selected.size + expected.size);
 }
 
+/**
+ * 运行评估套件
+ * @param suite 评估套件名称，对应 evals/data 下的 JSON 文件
+ * @param model 使用的语言模型
+ */
 export async function runSuite(suite: TEvalSuite, model: LanguageModel): Promise<void> {
 	const dataset: unknown = JSON.parse(readFileSync(new URL(`../../evals/data/${suite}.json`, import.meta.url), "utf8"));
 	const cases: IEvalCase[] = casesSchema.parse(dataset);
+
 	let total: number = 0;
 	process.stdout.write(`\n${suite}\n`);
+
 	for (const { data, target, metadata } of cases) {
+		// 向模型传递提示词和可用工具，获取模型选择的工具集合
 		const selected: Set<string> = await selectTools(model, data.prompt, data.tools);
+		// 计算该用例的得分
 		const score: number = scoreSelection(target, selected);
 		total += score;
 		const selection: string = selected.size === 0 ? "无" : [...selected].join(", ");

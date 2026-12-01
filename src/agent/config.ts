@@ -23,7 +23,6 @@ export function readOpenAIConfig(env: NodeJS.ProcessEnv): IOpenAIConfig {
 		throw new Error("OPENAI_BASE_URL 必须是有效的 HTTP(S) 网关地址，且不能包含用户凭据、查询参数或片段。");
 	}
 
-	// VS Code stores the full endpoint. The SDK appends /chat/completions.
 	const path: string = endpoint.pathname.replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
 	const apiKey: string = requireEnv(env, "OPENAI_API_KEY");
 	if (/^\$\{input:[^}]+\}$/.test(apiKey)) {

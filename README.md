@@ -75,8 +75,8 @@ pnpm eval shell-tools # 只评估 Shell 工具
 
 ```text
 .
-├── docs/                        # 学习笔记与开发规范
-├── evals/data/                   # 中文单轮评估数据
+├── docs/                        # 笔记与开发规范
+├── evals/data/                  # 评估数据
 ├── src/
 │   ├── cli.ts                   # 主命令入口，读取配置并启动终端 UI
 │   ├── types.ts                 # 网关配置与 token 用量类型
@@ -86,7 +86,6 @@ pnpm eval shell-tools # 只评估 Shell 工具
 │   │   ├── context/             # 上下文窗口配置
 │   │   ├── system/              # 系统提示词
 │   │   └── tools/
-│   │       ├── execute.ts       # 本地执行已注册的工具
 │   │       └── registry.ts      # Agent 工具注册表
 │   ├── eval/
 │   │   ├── cli.ts               # pnpm eval 的命令入口
@@ -94,7 +93,7 @@ pnpm eval shell-tools # 只评估 Shell 工具
 │   │   ├── system/
 │   │   │   └── prompt.ts        # 复用 Agent 的系统提示词
 │   │   └── tools/
-│   │       ├── execute.ts       # 请求模型选择工具，不执行工具
+│   │       ├── executor.ts      # 请求模型选择工具，不执行工具
 │   │       └── registry.ts      # 评估专用工具注册表
 │   └── ui/
 │       ├── App.tsx              # 管理对话历史与界面状态

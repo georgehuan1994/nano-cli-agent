@@ -13,9 +13,10 @@ async function main(): Promise<void> {
 		throw new Error("用法：pnpm eval [file-tools|shell-tools]");
 	}
 
-	const suites: readonly TEvalSuite[] = suite === undefined ? ["file-tools", "shell-tools"] : [suite];
 	const { baseURL, apiKey, modelName }: IOpenAIConfig = readOpenAIConfig(process.env);
 	const model: LanguageModel = createOpenAI({ baseURL, apiKey }).chat(modelName);
+
+	const suites: readonly TEvalSuite[] = suite === undefined ? ["file-tools", "shell-tools"] : [suite];
 	for (const name of suites) {
 		await runSuite(name, model);
 	}
