@@ -1,4 +1,3 @@
-import { createOpenAI, type OpenAIProvider } from "@ai-sdk/openai";
 import { getTracer, Laminar } from "@lmnr-ai/lmnr";
 import {
 	APICallError,
@@ -10,6 +9,7 @@ import {
 } from "ai";
 
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
+import { createOpenAIModel } from "./config.js";
 import { SYSTEM_PROMPT } from "./system/prompt.js";
 import { tools } from "./tools/registry.js";
 
@@ -43,11 +43,9 @@ export async function runAgent(
 	messages: ModelMessage[],
 	{ onToken, abortSignal }: IRunOptions,
 ): Promise<IRunResult> {
-	const openai: OpenAIProvider = createOpenAI({ baseURL: config.baseURL, apiKey: config.apiKey });
-
 	try {
 		const result: StreamTextResult<typeof tools, never> = streamText({
-			model: openai.chat(config.modelName),
+			model: createOpenAIModel(config),
 			system: SYSTEM_PROMPT,
 			messages,
 			tools,
@@ -64,7 +62,8 @@ export async function runAgent(
 					}
 				: {}),
 			...(abortSignal === undefined ? {} : { abortSignal }),
-			// The CLI displays a sanitized error after reading the stream.
+			// 这里的 onError 回调用于处理流式请求中的错误
+			// 但 CLI 会在读取流后显示经过处理的错误，因此这里可以保持为空
 			onError: (): void => {},
 		});
 

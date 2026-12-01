@@ -35,6 +35,7 @@ node dist/cli.js  # 从项目根目录启动编译后的 CLI
 | `OPENAI_BASE_URL` | 网关地址，保留 `/v1` 等路径前缀。也可以直接填完整的 `/chat/completions` URL。 |
 | `OPENAI_API_KEY` | 网关发放的 API Key，程序会通过 `Authorization: Bearer …` 发送。 |
 | `OPENAI_MODEL` | 网关支持的模型 ID。 |
+| `OPENAI_REASONING_EFFORT` | 可选，交互和评估共用的推理强度，默认 `medium`。可选 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；实际支持值取决于模型和网关。 |
 | `OPENAI_CONTEXT_WINDOW` | 可选，模型的上下文窗口大小，单位为 token。网关返回用量时，CLI 会一起显示。 |
 
 请在 `OPENAI_API_KEY` 中填入网关发放的实际密钥，选择 `chat-completions` 的模型。
@@ -73,18 +74,21 @@ pnpm eval shell-tools # 只评估 Shell 工具
 
 ### 上报到 Laminar
 
-配置上文的 OpenAI 网关变量和 `LMNR_PROJECT_API_KEY` 后，显式选择一套用例：
+配置上文的 OpenAI 网关变量和 `LMNR_PROJECT_API_KEY` 后，可以运行全部套件或指定一套：
 
 ```powershell
-pnpm eval:lmnr file-tools
-pnpm eval:lmnr shell-tools
+pnpm eval:lmnr             # 依次运行并上报两套评估
+pnpm eval:lmnr file-tools  # 只评估文件工具
+pnpm eval:lmnr shell-tools # 只评估 Shell 工具
 ```
 
 模型调用和评分仍从当前机器或 CI 执行。Laminar 使用同一套用例和评分规则，运行后打印评估链接。在同一套件分组中可比较不同模型或版本的运行，并按用例 `taskId` 对照 `tool_selection_score`。用例得零分不会让命令失败，模型请求或上报错误会。
 
 此模式会上报用例输入、目标、元数据、所选工具名、分数和评估追踪。模型调用 span 不记录请求和响应正文，但用例里的提示词仍会上报。只使用允许上传的数据，不要把密钥或真实用户对话放入用例。
 
-`pnpm test:eval` 使用模型和 SDK 替身运行回归测试，不调用网关或 Laminar。
+两个评估脚本使用同一个 CLI 入口，分别等价于 `pnpm start eval` 和 `pnpm start eval --lmnr`，也可以在命令末尾加上套件名。
+
+`pnpm test` 运行所有 `*.test.ts` 文件。评估回归测试使用模型和 SDK 替身，不调用网关或 Laminar。
 
 ## 目录结构
 
@@ -93,7 +97,7 @@ pnpm eval:lmnr shell-tools
 ├── docs/                        # 笔记与开发规范
 ├── evals/data/                  # 评估数据
 ├── src/
-│   ├── cli.ts                   # 主命令入口，读取配置并启动终端 UI
+│   ├── cli.ts                   # 统一入口，启动终端 UI 或运行评估
 │   ├── types.ts                 # 网关配置与 token 用量类型
 │   ├── agent/
 │   │   ├── config.ts            # 读取和校验网关配置
@@ -103,7 +107,6 @@ pnpm eval:lmnr shell-tools
 │   │   └── tools/
 │   │       └── registry.ts      # Agent 工具注册表
 │   ├── eval/
-│   │   ├── cli.ts               # 解析评估参数并选择运行方式
 │   │   ├── runLaminarSuite.ts   # 通过 Laminar SDK 运行并上报评估
 │   │   ├── suite.ts             # 加载、校验、评分及本地运行
 │   │   ├── system/

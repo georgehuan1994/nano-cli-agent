@@ -1,3 +1,5 @@
+import type { OpenAIChatLanguageModelOptions } from "@ai-sdk/openai";
+
 export interface IOpenAIConfig {
 	/** OpenAI API 网关地址 */
 	baseURL: string;
@@ -5,6 +7,8 @@ export interface IOpenAIConfig {
 	apiKey: string;
 	/** 模型名称 */
 	modelName: string;
+	/** 推理强度 */
+	reasoningEffort: NonNullable<OpenAIChatLanguageModelOptions["reasoningEffort"]>;
 	/** 上下文窗口大小 */
 	contextWindow?: number | undefined;
 }

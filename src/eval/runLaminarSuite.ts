@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 
-import { type Datapoint, evaluate, getTracer, Laminar } from "@lmnr-ai/lmnr";
+import { type Datapoint, evaluate, getTracer } from "@lmnr-ai/lmnr";
 import type { LanguageModel } from "ai";
 
+import { shutdownLaminar, type TLaminarConfig } from "../laminar.js";
 import { loadSuite, scoreSelection, type TEvalCase, type TEvalSuite, type TEvalTarget } from "./suite.js";
 import { selectTools } from "./tools/executor.js";
 
@@ -17,7 +18,7 @@ function scoreToolSelection(output: readonly string[], target?: TEvalTarget): nu
 export async function runLaminarSuite(
 	suite: TEvalSuite,
 	model: LanguageModel,
-	{ modelName, projectApiKey }: { modelName: string; projectApiKey: string },
+	{ modelName, laminarConfig }: { modelName: string; laminarConfig: TLaminarConfig },
 ): Promise<void> {
 	const cases: TEvalCase[] = loadSuite(suite);
 	const datasetVersion: string = createHash("sha256").update(JSON.stringify(cases)).digest("hex");
@@ -43,14 +44,12 @@ export async function runLaminarSuite(
 			groupName: `nano-cli-agent-tool-selection-${suite}`,
 			name: `${suite} (${modelName})`,
 			metadata: { suite, model: modelName, datasetVersion, scoringVersion: "selection-v1" },
-			config: { projectApiKey, concurrencyLimit: 1, trials: 1, instrumentModules: {} },
+			config: { ...laminarConfig, concurrencyLimit: 1, trials: 1 },
 		});
 		if (result === undefined || result.errorMessage !== undefined) {
 			throw new Error(`Laminar 评估失败：${result?.errorMessage ?? "未返回运行结果。"}`);
 		}
 	} finally {
-		if (Laminar.initialized()) {
-			await Laminar.shutdown();
-		}
+		await shutdownLaminar();
 	}
 }

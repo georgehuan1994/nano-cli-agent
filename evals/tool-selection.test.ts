@@ -10,8 +10,10 @@ import {
 	runLocalSuite,
 	scoreSelection,
 	type TEvalCase,
+	type TEvalSuite,
 	type TEvalTarget,
 } from "../src/eval/suite.js";
+import { readLaminarConfig } from "../src/laminar.js";
 
 type TEvaluate = typeof evaluate<TEvalCase["data"], TEvalTarget, string[]>;
 
@@ -68,6 +70,51 @@ test("模型请求失败时，runLocalSuite 立即停止本地评估", async () 
 	assert.deepEqual(output, ["\nfile-tools\n"]);
 });
 
+test("统一 CLI 默认运行两套评估，也支持指定单套", async (context) => {
+	const calls: string[] = [];
+	context.mock.module(new URL("../src/eval/suite.ts", import.meta.url), {
+		namedExports: {
+			runLocalSuite: async (suite: TEvalSuite) => {
+				calls.push(`local:${suite}`);
+			},
+		},
+	});
+	context.mock.module(new URL("../src/eval/runLaminarSuite.ts", import.meta.url), {
+		namedExports: {
+			runLaminarSuite: async (suite: TEvalSuite) => {
+				calls.push(`laminar:${suite}`);
+			},
+		},
+	});
+
+	const { argv, env, exitCode } = process;
+	try {
+		process.env = {
+			...env,
+			OPENAI_BASE_URL: "http://127.0.0.1:1",
+			OPENAI_API_KEY: "test-key",
+			OPENAI_MODEL: "test-model",
+			LMNR_PROJECT_API_KEY: "test-project-key",
+		};
+		const scenarios = [
+			{ args: [], expected: ["local:file-tools", "local:shell-tools"] },
+			{ args: ["file-tools"], expected: ["local:file-tools"] },
+			{ args: ["--lmnr"], expected: ["laminar:file-tools", "laminar:shell-tools"] },
+			{ args: ["--lmnr", "shell-tools"], expected: ["laminar:shell-tools"] },
+		];
+		for (const [index, { args, expected }] of scenarios.entries()) {
+			process.argv = [...argv.slice(0, 2), "eval", ...args];
+			await import(`../src/cli.ts?scenario=${index}`);
+			assert.equal(process.exitCode, exitCode);
+			assert.deepEqual(calls.splice(0), expected);
+		}
+	} finally {
+		process.argv = argv;
+		process.env = env;
+		process.exitCode = exitCode;
+	}
+});
+
 function createMockModel(): MockLanguageModelV2 {
 	return new MockLanguageModelV2({
 		doGenerate: {
@@ -86,7 +133,9 @@ function createMockModel(): MockLanguageModelV2 {
 
 test("Laminar 上报的分数与本地一致，并区分 SDK 错误与零分", async (context) => {
 	const cases = loadSuite("file-tools");
-	const runOptions = { modelName: "mock-model", projectApiKey: "test-project-key" };
+	const laminarConfig = readLaminarConfig({ LMNR_PROJECT_API_KEY: " test-project-key " });
+	assert.ok(laminarConfig);
+	const runOptions = { modelName: "mock-model", laminarConfig };
 	const sdkResult = { averageScores: {}, projectId: "test-project", evaluationId: "test-evaluation", url: "test-url" };
 	const reportedScores: number[] = [];
 	let initialized = false;

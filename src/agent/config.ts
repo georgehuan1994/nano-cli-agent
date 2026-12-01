@@ -1,5 +1,18 @@
+import { createOpenAI, type OpenAIProvider } from "@ai-sdk/openai";
+import { defaultSettingsMiddleware, type LanguageModel, wrapLanguageModel } from "ai";
+
 import type { IOpenAIConfig } from "../types.js";
 import { parseContextWindow } from "./context/modelLimits.js";
+
+const REASONING_EFFORTS: readonly IOpenAIConfig["reasoningEffort"][] = [
+	"none",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+];
 
 function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
 	const value: string = env[name]?.trim() ?? "";
@@ -8,6 +21,22 @@ function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
 	}
 
 	return value;
+}
+
+function parseReasoningEffort(value: string | undefined): IOpenAIConfig["reasoningEffort"] {
+	const requested: string = value?.trim() ?? "";
+	if (requested === "") {
+		return "medium";
+	}
+
+	const effort: IOpenAIConfig["reasoningEffort"] | undefined = REASONING_EFFORTS.find(
+		(candidate): boolean => candidate === requested,
+	);
+	if (effort === undefined) {
+		throw new Error(`OPENAI_REASONING_EFFORT 必须是以下值之一：${REASONING_EFFORTS.join("、")}。`);
+	}
+
+	return effort;
 }
 
 export function readOpenAIConfig(env: NodeJS.ProcessEnv): IOpenAIConfig {
@@ -29,11 +58,20 @@ export function readOpenAIConfig(env: NodeJS.ProcessEnv): IOpenAIConfig {
 		throw new Error("OPENAI_API_KEY 中请填写网关发放的实际密钥。");
 	}
 
-	const { OPENAI_CONTEXT_WINDOW: contextWindow }: NodeJS.ProcessEnv = env;
+	const { OPENAI_CONTEXT_WINDOW: contextWindow, OPENAI_REASONING_EFFORT: reasoningEffort }: NodeJS.ProcessEnv = env;
 	return {
 		baseURL: `${endpoint.origin}${path}`,
 		apiKey,
 		modelName: requireEnv(env, "OPENAI_MODEL"),
+		reasoningEffort: parseReasoningEffort(reasoningEffort),
 		contextWindow: parseContextWindow(contextWindow),
 	};
+}
+
+export function createOpenAIModel({ baseURL, apiKey, modelName, reasoningEffort }: IOpenAIConfig): LanguageModel {
+	const openai: OpenAIProvider = createOpenAI({ baseURL, apiKey });
+	return wrapLanguageModel({
+		model: openai.chat(modelName),
+		middleware: defaultSettingsMiddleware({ settings: { providerOptions: { openai: { reasoningEffort } } } }),
+	});
 }
