@@ -10,6 +10,7 @@ import {
 
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { createOpenAIModel } from "./config.js";
+import { filterCompatibleMessages } from "./system/filterMessages.js";
 import { SYSTEM_PROMPT } from "./system/prompt.js";
 import { tools } from "./tools/registry.js";
 
@@ -47,7 +48,7 @@ export async function runAgent(
 		const result: StreamTextResult<typeof tools, never> = streamText({
 			model: createOpenAIModel(config),
 			system: SYSTEM_PROMPT,
-			messages,
+			messages: filterCompatibleMessages(messages),
 			tools,
 			stopWhen: stepCountIs(2),
 			...(Laminar.initialized()
