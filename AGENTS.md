@@ -56,6 +56,7 @@ interface IModelConfig {
 ## Git 提交
 
 - 仅在用户明确要求时创建提交。保留用户现有的 Git 作者身份，不修改 Git 配置。
+- 用户要求“提交仓库中的改动”时，默认创建提交、推送独立分支并向默认分支创建 GitHub PR，完成后提供 PR 链接。不直接推送默认分支，也不擅自合并 PR。用户明确要求仅本地提交时，不推送或创建 PR。
 - 提交消息遵循 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/v1.0.0/)。标题写作 `type(scope): description`，`type` 按改动选择，例如 `feat`、`fix`、`docs`。`description` 使用中文描述改动内容，保留被测 API、术语或值的英文。
 - 提交 Agent 参与的改动时，在消息末尾加入下面的 `Co-authored-by` trailer。trailer 区块与标题或正文之间留一行空白，同一身份只列一次。
 
