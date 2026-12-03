@@ -19,7 +19,7 @@ pnpm start
 pnpm dev          # 修改源码后自动重启
 pnpm lint         # 检查 src 中的 TypeScript 和 TSX
 pnpm lint:fix     # 自动修复 ESLint 可修复的问题
-pnpm check        # 运行 ESLint、Biome 和 TypeScript 检查
+pnpm check        # 运行 ESLint 和 TypeScript 检查
 pnpm build        # 编译到 dist/
 node dist/cli.js  # 从项目根目录启动编译后的 CLI
 ```
@@ -118,7 +118,6 @@ pnpm eval:lmnr shell-tools # 只评估 Shell 工具
 │       ├── App.tsx              # 管理对话历史与界面状态
 │       └── components/          # 输入、消息、等待状态和用量
 ├── .env.example
-├── biome.json
 ├── eslint.config.mjs
 ├── package.json
 ├── pnpm-lock.yaml
@@ -144,7 +143,6 @@ pnpm eval:lmnr shell-tools # 只评估 Shell 工具
 | `typescript` | 类型检查和编译。 |
 | `tsx` | 直接运行 TypeScript 和监听源码变更，通过 `esbuild` 转译源码。 |
 | `@types/node`、`@types/react` | Node.js 和 React 的类型声明。 |
-| `@biomejs/biome` | 检查格式和代码规范，主要是自动处理换行。 |
 | `eslint`、`@eslint/js` | ESLint 检查、自动修复及基础规则。 |
 | `typescript-eslint` | TypeScript 解析器和严格的类型感知规则。 |
 | `@stylistic/eslint-plugin` | 分号、引号、换行和尾逗号等风格规则。 |
