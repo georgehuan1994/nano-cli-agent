@@ -4,7 +4,7 @@ ESLint 规则只应用于 `src/**/*.ts` 和 `src/**/*.tsx`。统一使用双引�
 
 普通函数、方法及绑定到变量的箭头函数以小写字母开头，React 组件保留 PascalCase，并标注 `ReactElement` 或 `JSX.Element` 等返回类型。所有函数和回调均显式标注返回类型，例如 `void` 或 `Promise<void>`。类的可调用成员显式声明访问修饰符。空值使用 `undefined`。
 
-ESLint 检查制表符（Tab）缩进和 120 列的行宽限制。Biome 在这个宽度内尽量保持单行，可运行 `pnpm exec biome format --write src` 重新排版。
+ESLint 检查制表符（Tab）缩进、LF 换行和 120 列的行宽限制。运行 `pnpm lint:fix` 可修复缩进、换行等可自动处理的问题，超长行需要手动调整。
 
 类型检查禁止显式 `any`，并检查从依赖中流入的 `any` 是否被安全处理。若确实需要对不兼容的类型做双重断言，中间类型必须为 `unknown`，例如 `value as unknown as TResult`。类型和命名问题由开发者修正。 [TypeScript 类型断言](https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#type-assertions)
 
@@ -12,7 +12,7 @@ ESLint 检查制表符（Tab）缩进和 120 列的行宽限制。Biome 在这�
 
 `switch` 必须为联合类型的每个字面量和枚举的每个成员写出 `case`，禁止使用 `default`。行为相同的 `case` 可以共用一个分支体。 [typescript-eslint 穷尽检查](https://typescript-eslint.io/rules/switch-exhaustiveness-check/)
 
-控制语句的分支体必须用花括号包裹并另起一行，即使只有单条 `return`、`break` 或 `continue`。例如，`if (!usage) return undefined;` 必须展开为多行块。`pnpm lint:fix` 会补齐花括号，Biome 会整理缩进。 [ESLint curly 规则](https://eslint.org/docs/latest/rules/curly)
+控制语句的分支体必须用花括号包裹并另起一行，即使只有单条 `return`、`break` 或 `continue`。例如，`if (!usage) return undefined;` 必须展开为多行块。`pnpm lint:fix` 会补齐花括号并整理缩进。 [ESLint curly 规则](https://eslint.org/docs/latest/rules/curly)
 
 代码块结束后如果还有同级语句，两者之间空一行。`pnpm lint:fix` 会补齐空行。 [ESLint Stylistic 空行规则](https://eslint.style/rules/padding-line-between-statements)
 

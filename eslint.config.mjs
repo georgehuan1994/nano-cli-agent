@@ -210,6 +210,8 @@ export default defineConfig([
 					message: "Declare the accessibility of this function-valued class property.",
 				},
 			],
+			/** 要求使用 LF 换行 */
+			"@stylistic/linebreak-style": ["error", "unix"],
 			/** 要求文件以换行符结尾。 */
 			"@stylistic/eol-last": ["error", "always"],
 			/** 文件内部最多连续空一行，文件首尾禁止额外空行。 */
