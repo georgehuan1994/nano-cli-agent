@@ -12,7 +12,7 @@
 			"console": "integratedTerminal",
 			"internalConsoleOptions": "neverOpen",
 			"sourceMaps": true,
-			"skipFiles": ["<node_internals>/**"]
+			"skipFiles": ["<node_internals>/**", "**/node_modules/**"]
 		}
 	]
 }

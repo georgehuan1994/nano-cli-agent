@@ -6,6 +6,7 @@ import {
 	stepCountIs,
 	streamText,
 	type StreamTextResult,
+	type TextStreamPart,
 } from "ai";
 
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
@@ -14,9 +15,14 @@ import { filterCompatibleMessages } from "./system/filterMessages.js";
 import { SYSTEM_PROMPT } from "./system/prompt.js";
 import { tools } from "./tools/registry.js";
 
+/** 工具调用及其执行结果或错误 */
+export type TToolEvent = Extract<TextStreamPart<typeof tools>, { type: "tool-call" | "tool-result" | "tool-error" }>;
+
 interface IRunOptions {
 	/** 每当模型生成新的文本时的回调 */
 	onToken: (text: string) => void;
+	/** 工具调用或执行状态更新时的回调 */
+	onToolEvent?: (event: TToolEvent) => void;
 	/** 中止信号，用于取消模型请求 */
 	abortSignal?: AbortSignal;
 }
@@ -34,6 +40,7 @@ export interface IRunResult {
  * @param config OpenAI 配置
  * @param messages 模型的输入消息
  * @param onToken 每当模型生成新的文本时的回调
+ * @param onToolEvent 每当收到工具调用、结果或错误时的回调
  * @param abortSignal 中止信号，用于取消模型请求
  *
  * @returns 模型生成的文本及 token 使用情况
@@ -42,14 +49,20 @@ export interface IRunResult {
 export async function runAgent(
 	config: IOpenAIConfig,
 	messages: ModelMessage[],
-	{ onToken, abortSignal }: IRunOptions,
+	{ onToken, onToolEvent, abortSignal }: IRunOptions,
 ): Promise<IRunResult> {
 	try {
 		const result: StreamTextResult<typeof tools, never> = streamText({
 			model: createOpenAIModel(config),
 			system: SYSTEM_PROMPT,
 			messages: filterCompatibleMessages(messages),
+			// 模型看到的是工具名、描述和参数 schema，只能请求调用工具
+			// SDK 校验参数后，在本地调用对应工具的 execute，例如 getCurrentDateTime
 			tools,
+			// stepCountIs(2) 为 stopWhen 创建停止条件：完成两个模型步骤后不再继续
+			// 一步指一次模型生成，从首次调用开始计数；工具执行不单独计步，同一步可调用多个工具
+			// 第二步 SDK 把工具请求和结果一起交回模型
+			// 如果模型直接回答，只用一步；如果第二步又执行了工具，也不会开启第三步读取新结果
 			stopWhen: stepCountIs(2),
 			...(Laminar.initialized()
 				? {
@@ -68,15 +81,24 @@ export async function runAgent(
 			onError: (): void => {},
 		});
 
+		// fullStream 包含本轮所有模型步骤的事件；这里不执行工具、不修改消息，也不重发请求
 		for await (const part of result.fullStream) {
 			switch (part.type) {
 				case "text-delta":
 					onToken(part.text);
 					break;
+				// SDK 通过 toolCallId 关联调用和结果；单次工具错误只转发，不当作整轮请求失败
+				case "tool-call":
+				case "tool-result":
+				case "tool-error":
+					onToolEvent?.(part);
+					break;
 				case "error":
 					throw part.error;
 				case "abort":
 					throw new Error("模型请求已取消。");
+				// 参数流和步骤边界不转发给界面，等 tool-call 提供完整参数再展示
+				// start-step / finish-step 标记单个模型步骤；start / finish 标记整轮流
 				case "text-start":
 				case "text-end":
 				case "reasoning-start":
@@ -87,9 +109,6 @@ export async function runAgent(
 				case "tool-input-delta":
 				case "source":
 				case "file":
-				case "tool-call":
-				case "tool-result":
-				case "tool-error":
 				case "start-step":
 				case "finish-step":
 				case "start":
@@ -99,9 +118,14 @@ export async function runAgent(
 			}
 		}
 
-		const [text, usage]: [string, LanguageModelUsage] = await Promise.all([result.text, result.totalUsage]);
+		// 整轮用量可跨步骤累加，上下文窗口只对照最后一步的用量
+		const [text, totalUsage, stepUsage]: [string, LanguageModelUsage, LanguageModelUsage] = await Promise.all([
+			result.text,
+			result.totalUsage,
+			result.usage,
+		]);
 		if (text.trim() !== "") {
-			return { text, usage };
+			return { text, usage: { ...totalUsage, contextTokens: stepUsage.totalTokens } };
 		}
 	} catch (error) {
 		if (abortSignal?.aborted === true) {

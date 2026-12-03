@@ -9,7 +9,7 @@ export interface IOpenAIConfig {
 	modelName: string;
 	/** 推理强度 */
 	reasoningEffort: NonNullable<OpenAIChatLanguageModelOptions["reasoningEffort"]>;
-	/** 上下文窗口大小 */
+	/** 上下文窗口大小，单位为 token */
 	contextWindow?: number | undefined;
 }
 
@@ -20,4 +20,6 @@ export interface ITokenUsageInfo {
 	outputTokens: number | undefined;
 	/** 总的 token 数量 */
 	totalTokens: number | undefined;
+	/** 最后一个模型步骤使用的 token 数量 */
+	contextTokens: number | undefined;
 }
