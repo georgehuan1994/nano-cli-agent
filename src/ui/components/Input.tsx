@@ -1,32 +1,91 @@
-import { Box, Text, useInput } from "ink";
+import { Box, type Key, Text, useInput } from "ink";
 import { type ReactElement, type RefObject, useRef, useState } from "react";
 
+import { readInputHistory } from "../inputHistory.js";
 import type { TState } from "../types.js";
 
 interface IInputProps {
+	/** 提交非空输入的回调 */
 	onSubmit: (value: string) => void;
+	/** 当前是否禁止输入 */
 	disabled: boolean;
 }
 
 interface IInputDraft {
+	/** 当前编辑的文本 */
 	value: string;
+	/** 光标在文本中的 UTF-16 偏移 */
 	cursor: number;
+}
+
+interface IInputHistory {
+	/** 项目历史和本会话已提交的输入，按提交顺序保存 */
+	entries: string[];
+	/** 当前历史位置，等于记录数时表示正在编辑新草稿 */
+	position: number;
+	/** 回翻历史前的未提交草稿及其光标位置 */
+	unsent: IInputDraft;
 }
 
 const segmenter: Intl.Segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const emptyDraft: IInputDraft = { value: "", cursor: 0 };
 
+/**
+ * 处理终端输入和项目内的输入历史
+ * @param props 提交回调与禁用状态
+ */
 export function Input({ onSubmit, disabled }: IInputProps): ReactElement | undefined {
 	const [draft, setDraft]: TState<IInputDraft> = useState(emptyDraft);
 	// Terminal input events can arrive before React commits the updated draft.
 	const latestDraft: RefObject<IInputDraft> = useRef(draft);
+	const historyRef: RefObject<IInputHistory | undefined> = useRef<IInputHistory>(undefined);
+	if (historyRef.current === undefined) {
+		const entries: string[] = readInputHistory();
+		historyRef.current = { entries, position: entries.length, unsent: emptyDraft };
+	}
 
+	const history: IInputHistory = historyRef.current;
+
+	/**
+	 * 同步更新待渲染草稿和按键处理使用的草稿
+	 * @param value 草稿文本
+	 * @param cursor 光标位置
+	 */
 	function update(value: string, cursor: number): void {
 		latestDraft.current = { value, cursor };
 		setDraft(latestDraft.current);
 	}
 
-	useInput((input, key): void => {
+	/**
+	 * 回翻历史或恢复尚未发送的草稿
+	 * @param offset 负值翻到更早的输入，正值翻到更新的输入
+	 */
+	function moveHistory(offset: -1 | 1): void {
+		const { entries, position }: IInputHistory = history;
+		const nextPosition: number = Math.min(entries.length, Math.max(0, position + offset));
+		if (nextPosition === position) {
+			return;
+		}
+
+		if (position === entries.length) {
+			history.unsent = latestDraft.current;
+		}
+
+		history.position = nextPosition;
+		const entry: string | undefined = entries[nextPosition];
+		if (entry === undefined) {
+			update(history.unsent.value, history.unsent.cursor);
+		} else {
+			update(entry, entry.length);
+		}
+	}
+
+	/**
+	 * 处理输入编辑、提交和历史导航按键
+	 * @param input 按键产生的文本
+	 * @param key Ink 解析出的按键和修饰键
+	 */
+	function handleInput(input: string, key: Key): void {
 		if (disabled) {
 			return;
 		}
@@ -34,10 +93,18 @@ export function Input({ onSubmit, disabled }: IInputProps): ReactElement | undef
 		const { value, cursor }: IInputDraft = latestDraft.current;
 		if (key.return || input === "\n") {
 			if (value.trim() !== "") {
+				history.entries.push(value);
+				history.position = history.entries.length;
+				history.unsent = emptyDraft;
 				update("", 0);
 				onSubmit(value);
 			}
 
+			return;
+		}
+
+		if (key.upArrow || key.downArrow) {
+			moveHistory(key.upArrow ? -1 : 1);
 			return;
 		}
 
@@ -67,7 +134,9 @@ export function Input({ onSubmit, disabled }: IInputProps): ReactElement | undef
 				following && following.index < insertionEnd ? following.index + following.segment.length : insertionEnd;
 			update(updated, newCursor);
 		}
-	});
+	}
+
+	useInput(handleInput);
 
 	if (disabled) {
 		return undefined;
@@ -76,7 +145,7 @@ export function Input({ onSubmit, disabled }: IInputProps): ReactElement | undef
 	const { value, cursor }: IInputDraft = draft;
 	const current: string = segmenter.segment(value).containing(cursor)?.segment ?? "";
 	return (
-		<Box gap={1}>
+		<Box gap={1} marginTop={1}>
 			<Text bold color="cyan">
 				❯
 			</Text>
