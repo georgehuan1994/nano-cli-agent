@@ -6,11 +6,14 @@ import type * as ink from "ink";
 import type * as react from "react";
 
 import { createOpenAIModel, readOpenAIConfig } from "./agent/config.js";
+import { EVAL_SUITES, type TEvalSuite } from "./eval/dataset.js";
 import type * as laminarRunner from "./eval/runLaminarSuite.js";
-import { runLocalSuite, type TEvalSuite } from "./eval/suite.js";
+import { runLocalSuite } from "./eval/runLocalSuite.js";
 import { initializeLaminar, readLaminarConfig, shutdownLaminar, type TLaminarConfig } from "./laminar.js";
 import type { IOpenAIConfig } from "./types.js";
 import type * as ui from "./ui/App.js";
+
+const SUITE_USAGE: string = `[${EVAL_SUITES.join("|")}]`;
 
 /**
  * 运行评估套件
@@ -18,14 +21,18 @@ import type * as ui from "./ui/App.js";
  */
 async function runEvaluation(args: readonly string[]): Promise<void> {
 	const useLaminar: boolean = args[0] === "--lmnr";
-	const suite: string | undefined = args[useLaminar ? 1 : 0];
-	if (
-		(suite !== undefined && suite !== "file-tools" && suite !== "shell-tools") ||
-		args.length > (useLaminar ? 2 : 1)
-	) {
-		throw new Error(
-			useLaminar ? "用法：pnpm eval:lmnr [file-tools|shell-tools]" : "用法：pnpm eval [file-tools|shell-tools]",
-		);
+	const requested: string | undefined = args[useLaminar ? 1 : 0];
+	/**
+	 * 省略名称时运行全部套件
+	 * @param name 已注册的评估套件名称
+	 */
+	function isRequested(name: TEvalSuite): boolean {
+		return requested === undefined || requested === name;
+	}
+
+	const suites: readonly TEvalSuite[] = EVAL_SUITES.filter(isRequested);
+	if (suites.length === 0 || args.length > (useLaminar ? 2 : 1)) {
+		throw new Error(`用法：pnpm ${useLaminar ? "eval:lmnr" : "eval"} ${SUITE_USAGE}`);
 	}
 
 	const laminarConfig: TLaminarConfig | undefined = useLaminar ? readLaminarConfig(process.env) : undefined;
@@ -35,7 +42,6 @@ async function runEvaluation(args: readonly string[]): Promise<void> {
 
 	const config: IOpenAIConfig = readOpenAIConfig(process.env);
 	const model: LanguageModel = createOpenAIModel(config);
-	const suites: readonly TEvalSuite[] = suite === undefined ? ["file-tools", "shell-tools"] : [suite];
 	if (useLaminar && laminarConfig !== undefined) {
 		const laminar: typeof laminarRunner = await import("./eval/runLaminarSuite.js");
 		for (const name of suites) {
@@ -91,8 +97,8 @@ async function main(): Promise<void> {
 				"在交互式终端运行 pnpm start。",
 				"输入 exit、quit 或按 Ctrl+C 退出。",
 				"",
-				"本地评估：pnpm eval [file-tools|shell-tools]",
-				"Laminar 评估：pnpm eval:lmnr [file-tools|shell-tools]",
+				`本地评估：pnpm eval ${SUITE_USAGE}`,
+				`Laminar 评估：pnpm eval:lmnr ${SUITE_USAGE}`,
 				"省略套件名时运行全部套件。",
 				"",
 				"网关配置见 .env.example。",

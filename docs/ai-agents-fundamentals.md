@@ -172,7 +172,7 @@ OpenTelemetry（OTel）是一套开放的可观测性标准和工具。LLM 应�
 
 ### 本项目如何评估工具选择？
 
-[scoreSelection](../src/eval/suite.ts) 按用例类别评分：
+[scoreSelection](../src/eval/single/scoring.ts) 按用例类别评分：
 
 - `golden`：要求选中所有期望工具，多选不扣分。
 - `negative`：选到任意一个禁用工具就得 0 分，否则得 1 分。

@@ -4,15 +4,10 @@ import { test } from "node:test";
 import type { evaluate } from "@lmnr-ai/lmnr";
 import { MockLanguageModelV2 } from "ai/test";
 
-import {
-	loadSuite,
-	parseEvalCases,
-	runLocalSuite,
-	scoreSelection,
-	type TEvalCase,
-	type TEvalSuite,
-	type TEvalTarget,
-} from "../src/eval/suite.js";
+import type { TEvalSuite } from "../src/eval/dataset.js";
+import { runLocalSuite } from "../src/eval/runLocalSuite.js";
+import { loadSingleCases, parseEvalCases, type TEvalCase, type TEvalTarget } from "../src/eval/single/cases.js";
+import { scoreSelection } from "../src/eval/single/scoring.js";
 import { readLaminarConfig } from "../src/laminar.js";
 
 type TEvaluate = typeof evaluate<TEvalCase["data"], TEvalTarget, string[]>;
@@ -33,8 +28,8 @@ test("golden、secondary 和 negative 按原有规则评分", () => {
 });
 
 test("file-tools 和 shell-tools 加载后保留稳定的 taskId", () => {
-	const fileCases = loadSuite("file-tools");
-	const shellCases = loadSuite("shell-tools");
+	const fileCases = loadSingleCases("file-tools");
+	const shellCases = loadSingleCases("shell-tools");
 	assert.equal(fileCases.length, 9);
 	assert.equal(shellCases.length, 9);
 	assert.ok(fileCases.some(({ taskId }) => taskId === "read-package-json"));
@@ -42,7 +37,7 @@ test("file-tools 和 shell-tools 加载后保留稳定的 taskId", () => {
 });
 
 test("拒绝无效 taskId、未知工具和不在候选列表中的目标工具", () => {
-	const [example] = loadSuite("file-tools");
+	const [example] = loadSingleCases("file-tools");
 	assert.ok(example);
 	assert.throws(() => parseEvalCases([example, example]), /用例 ID 重复/);
 	assert.throws(() => parseEvalCases([{ ...example, taskId: " " }]), /taskId/);
@@ -70,9 +65,9 @@ test("模型请求失败时，runLocalSuite 立即停止本地评估", async () 
 	assert.deepEqual(output, ["\nfile-tools\n"]);
 });
 
-test("统一 CLI 默认运行两套评估，也支持指定单套", async (context) => {
+test("统一 CLI 默认运行三套评估，也支持指定单套", async (context) => {
 	const calls: string[] = [];
-	context.mock.module(new URL("../src/eval/suite.ts", import.meta.url), {
+	context.mock.module(new URL("../src/eval/runLocalSuite.ts", import.meta.url), {
 		namedExports: {
 			runLocalSuite: async (suite: TEvalSuite) => {
 				calls.push(`local:${suite}`);
@@ -97,10 +92,12 @@ test("统一 CLI 默认运行两套评估，也支持指定单套", async (conte
 			LMNR_PROJECT_API_KEY: "test-project-key",
 		};
 		const scenarios = [
-			{ args: [], expected: ["local:file-tools", "local:shell-tools"] },
+			{ args: [], expected: ["local:file-tools", "local:shell-tools", "local:agent-multiturn"] },
 			{ args: ["file-tools"], expected: ["local:file-tools"] },
-			{ args: ["--lmnr"], expected: ["laminar:file-tools", "laminar:shell-tools"] },
+			{ args: ["agent-multiturn"], expected: ["local:agent-multiturn"] },
+			{ args: ["--lmnr"], expected: ["laminar:file-tools", "laminar:shell-tools", "laminar:agent-multiturn"] },
 			{ args: ["--lmnr", "shell-tools"], expected: ["laminar:shell-tools"] },
+			{ args: ["--lmnr", "agent-multiturn"], expected: ["laminar:agent-multiturn"] },
 		];
 		for (const [index, { args, expected }] of scenarios.entries()) {
 			process.argv = [...argv.slice(0, 2), "eval", ...args];
@@ -132,7 +129,7 @@ function createMockModel(): MockLanguageModelV2 {
 }
 
 test("Laminar 上报的分数与本地一致，并区分 SDK 错误与零分", async (context) => {
-	const cases = loadSuite("file-tools");
+	const cases = loadSingleCases("file-tools");
 	const laminarConfig = readLaminarConfig({ LMNR_PROJECT_API_KEY: " test-project-key " });
 	assert.ok(laminarConfig);
 	const runOptions = { modelName: "mock-model", laminarConfig };
