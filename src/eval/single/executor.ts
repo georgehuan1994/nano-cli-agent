@@ -1,22 +1,29 @@
-import { APICallError, generateText, type GenerateTextResult, type LanguageModel, stepCountIs, type ToolSet } from "ai";
+import {
+	APICallError,
+	generateText,
+	type GenerateTextResult,
+	type LanguageModel,
+	stepCountIs,
+	type TelemetrySettings,
+	type ToolSet,
+} from "ai";
 
-import { EVAL_SYSTEM_PROMPT } from "../system/prompt.js";
-import { evaluationTools, type TEvalToolName } from "./registry.js";
-
-type TEvalTelemetry = NonNullable<Parameters<typeof generateText>[0]["experimental_telemetry"]>;
+import { SYSTEM_PROMPT } from "../../agent/system/prompt.js";
+import { evaluationTools, type TEvalToolName } from "./tools.js";
 
 /**
  * 选择工具
  * @param model 使用的语言模型
  * @param prompt 提示词
  * @param tools 可用工具列表
+ * @param telemetry 可选的 AI SDK 追踪配置
  * @returns 模型选择的工具集合
  */
 export async function selectTools(
 	model: LanguageModel,
 	prompt: string,
 	tools: readonly TEvalToolName[],
-	telemetry?: TEvalTelemetry,
+	telemetry?: TelemetrySettings,
 ): Promise<Set<string>> {
 	const available: ToolSet = {};
 	for (const name of tools) {
@@ -26,13 +33,18 @@ export async function selectTools(
 	try {
 		const { toolCalls }: GenerateTextResult<ToolSet, never> = await generateText({
 			model,
-			system: EVAL_SYSTEM_PROMPT,
+			system: SYSTEM_PROMPT,
 			prompt,
 			tools: available,
 			stopWhen: stepCountIs(1),
 			...(telemetry === undefined ? {} : { experimental_telemetry: telemetry }),
 		});
-		return new Set(toolCalls.map(({ toolName }): string => toolName));
+		const selected: Set<string> = new Set();
+		for (const { toolName } of toolCalls) {
+			selected.add(toolName);
+		}
+
+		return selected;
 	} catch (error) {
 		const status: number | undefined = APICallError.isInstance(error) ? error.statusCode : undefined;
 		const message: string =

@@ -1,10 +1,7 @@
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 
-/**
- * 评估工具注册表
- * 包含所有可用于评估的工具及其描述和输入模式
- */
+/** 单轮工具选择评估使用的工具声明 */
 export const evaluationTools = {
 	readFile: tool({
 		description: "读取指定文件的内容。",
