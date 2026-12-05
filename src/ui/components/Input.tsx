@@ -1,7 +1,7 @@
 import { Box, type Key, Text, useInput } from "ink";
 import { type ReactElement, type RefObject, useRef, useState } from "react";
 
-import { readInputHistory } from "../inputHistory.js";
+import { deduplicateInputHistory, readInputHistory } from "../inputHistory.js";
 import type { TState } from "../types.js";
 
 interface IInputProps {
@@ -93,7 +93,7 @@ export function Input({ onSubmit, disabled }: IInputProps): ReactElement | undef
 		const { value, cursor }: IInputDraft = latestDraft.current;
 		if (key.return || input === "\n") {
 			if (value.trim() !== "") {
-				history.entries.push(value);
+				history.entries = deduplicateInputHistory([...history.entries, value]);
 				history.position = history.entries.length;
 				history.unsent = emptyDraft;
 				update("", 0);
