@@ -7,16 +7,19 @@ import {
 	streamText,
 	type StreamTextResult,
 	type TextStreamPart,
+	type ToolSet,
 } from "ai";
 
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { createOpenAIModel } from "./config.js";
 import { filterCompatibleMessages } from "./system/filterMessages.js";
-import { SYSTEM_PROMPT } from "./system/prompt.js";
-import { tools } from "./tools/registry.js";
+import { INTERACTIVE_SYSTEM_PROMPT } from "./system/prompt.js";
+import { createTools } from "./tools/registry.js";
 
 /** 工具调用及其执行结果或错误 */
-export type TToolEvent = Extract<TextStreamPart<typeof tools>, { type: "tool-call" | "tool-result" | "tool-error" }>;
+export type TToolEvent = Extract<TextStreamPart<ToolSet>, { type: "tool-call" | "tool-result" | "tool-error" }>;
+
+type TPrepareStep = NonNullable<Parameters<typeof streamText<ToolSet>>[0]["prepareStep"]>;
 
 interface IRunOptions {
 	/** 每当模型生成新的文本时的回调 */
@@ -33,6 +36,20 @@ export interface IRunResult {
 	/** token 用量 */
 	usage: ITokenUsageInfo;
 }
+
+/**
+ * 搜索执行完毕后将剩余的模型步骤用于回答，包括向用户说明搜索失败
+ * @param options SDK 提供的已完成步骤和下一步设置
+ */
+const prepareSearchAnswer: TPrepareStep = (options): ReturnType<TPrepareStep> => {
+	for (const call of options.steps.at(-1)?.toolCalls ?? []) {
+		if (call.toolName === "webSearch") {
+			return { toolChoice: "none" };
+		}
+	}
+
+	return undefined;
+};
 
 /**
  * 运行 Agent 并返回模型生成的文本及 token 使用情况
@@ -52,18 +69,18 @@ export async function runAgent(
 	{ onToken, onToolEvent, abortSignal }: IRunOptions,
 ): Promise<IRunResult> {
 	try {
-		const result: StreamTextResult<typeof tools, never> = streamText({
+		const result: StreamTextResult<ToolSet, never> = streamText({
 			model: createOpenAIModel(config),
-			system: SYSTEM_PROMPT,
+			system: INTERACTIVE_SYSTEM_PROMPT,
 			messages: filterCompatibleMessages(messages),
 			// 模型看到的是工具名、描述和参数 schema，只能请求调用工具
 			// SDK 校验参数后，在本地调用对应工具的 execute，例如 getCurrentDateTime
-			tools,
+			tools: createTools(config.apiKey),
 			// stepCountIs(2) 为 stopWhen 创建停止条件：完成两个模型步骤后不再继续
 			// 一步指一次模型生成，从首次调用开始计数；工具执行不单独计步，同一步可调用多个工具
-			// 第二步 SDK 把工具请求和结果一起交回模型
-			// 如果模型直接回答，只用一步；如果第二步又执行了工具，也不会开启第三步读取新结果
+			// SDK 将第一步的工具请求与结果交回模型，搜索后的第二步只生成回答
 			stopWhen: stepCountIs(2),
+			prepareStep: prepareSearchAnswer,
 			...(Laminar.initialized()
 				? {
 						experimental_telemetry: {
