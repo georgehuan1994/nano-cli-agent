@@ -60,6 +60,9 @@ web_modules/
 .node_repl_history
 /.nano-cli-agent-history.jsonl
 
+# Local evaluation reports
+/evals/reports/*.md
+
 # Output of 'npm pack'
 *.tgz
 

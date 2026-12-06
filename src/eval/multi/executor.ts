@@ -11,13 +11,22 @@ import {
 import { z } from "zod";
 
 import { SYSTEM_PROMPT } from "../../agent/system/prompt.js";
-import type { TMultiturnCase } from "./cases.js";
+import type { TMockToolName, TMultiturnCase } from "./cases.js";
+import { mockShell, readWorkspace } from "./workspace.js";
+
+const parameterNames = {
+	readFile: "path",
+	listFiles: "directory",
+	shell: "command",
+} satisfies Record<TMockToolName, string>;
 
 interface IMultiturnStep {
 	/** 当前步骤生成的文本 */
 	text: string;
 	/** 当前步骤中模型请求的工具及参数，按调用顺序排列 */
 	toolCalls: {
+		/** 将本次调用与对应的工具结果关联 */
+		toolCallId: string;
 		/** 数据集中定义的工具名 */
 		toolName: string;
 		/** 模型提交给工具的参数 */
@@ -25,10 +34,14 @@ interface IMultiturnStep {
 	}[];
 	/** 工具执行后交还给模型的结果 */
 	toolResults: {
+		/** 与模型发出的工具调用 ID 一致 */
+		toolCallId: string;
 		/** 返回结果的工具名 */
 		toolName: string;
 		/** 模拟工具返回的内容 */
-		result: unknown;
+		result?: unknown;
+		/** 工具失败时反馈给模型的错误说明 */
+		error?: string;
 	}[];
 }
 
@@ -44,23 +57,28 @@ export interface IMultiturnResult {
 }
 
 /**
- * 根据用例的参数定义构造仅返回固定结果的工具
- * @param mockTools 本条用例可用的工具及模拟结果
+ * 为用例声明的工具绑定独立的模拟工作区
+ * @param data 本条用例的工具和项目目录树
  */
-function buildMockTools(mockTools: TMultiturnCase["data"]["mockTools"]): ToolSet {
+function buildMockTools(data: TMultiturnCase["data"]): ToolSet {
 	const tools: ToolSet = {};
-	for (const [name, fixture] of Object.entries(mockTools)) {
-		const parameters: Record<string, z.ZodString> = {};
-		for (const key of Object.keys(fixture.parameters)) {
-			parameters[key] = z.string();
+	for (const [key, mockTool] of Object.entries(data.mockTools)) {
+		const name: TMockToolName = key as TMockToolName;
+		const parameter: string = parameterNames[name];
+		/**
+		 * 用模型传入的路径或命令查询模拟目录树
+		 * @param input 通过工具 schema 校验的请求参数
+		 */
+		function execute(input: Record<string, string>): string {
+			const value: string = input[parameter] ?? "";
+			return name === "shell" ? mockShell(data.workspace, value) : readWorkspace(data.workspace, name, value);
 		}
 
-		/** 返回此用例配置的工具结果 */
-		function execute(): string {
-			return fixture.mockReturn;
-		}
-
-		tools[name] = tool({ description: fixture.description, inputSchema: z.object(parameters), execute });
+		tools[name] = tool({
+			description: mockTool.description,
+			inputSchema: z.object({ [parameter]: z.string() }),
+			execute,
+		});
 	}
 
 	return tools;
@@ -85,7 +103,7 @@ export async function runMultiturnCase(
 			...(data.messages === undefined
 				? { system: SYSTEM_PROMPT, prompt: data.prompt }
 				: { messages: data.messages }),
-			tools: buildMockTools(data.mockTools),
+			tools: buildMockTools(data),
 			stopWhen: stepCountIs(data.config.maxSteps),
 			...(telemetry === undefined ? {} : { experimental_telemetry: telemetry }),
 		});
@@ -99,15 +117,21 @@ export async function runMultiturnCase(
 	const toolCallOrder: string[] = [];
 	const steps: IMultiturnStep[] = [];
 	// result.toolCalls 只含最后一步，需逐步保留重复调用及中间的模拟结果
-	for (const { text, toolCalls, toolResults } of result.steps) {
+	for (const { text, toolCalls, content } of result.steps) {
 		const step: IMultiturnStep = { text, toolCalls: [], toolResults: [] };
 		for (const call of toolCalls) {
-			step.toolCalls.push({ toolName: call.toolName, args: call.input });
+			step.toolCalls.push({ toolCallId: call.toolCallId, toolName: call.toolName, args: call.input });
 			toolCallOrder.push(call.toolName);
 		}
 
-		for (const output of toolResults) {
-			step.toolResults.push({ toolName: output.toolName, result: output.output });
+		// SDK 的 toolResults 只含成功结果，路径错误需从步骤内容中一并记录
+		for (const part of content) {
+			if (part.type === "tool-result") {
+				step.toolResults.push({ toolCallId: part.toolCallId, toolName: part.toolName, result: part.output });
+			} else if (part.type === "tool-error") {
+				const error: string = part.error instanceof Error ? part.error.message : "模拟工具调用失败";
+				step.toolResults.push({ toolCallId: part.toolCallId, toolName: part.toolName, error });
+			}
 		}
 
 		steps.push(step);

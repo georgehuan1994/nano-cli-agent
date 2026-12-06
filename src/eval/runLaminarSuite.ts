@@ -63,7 +63,7 @@ function runMetadata(
 		suite,
 		model,
 		datasetVersion: createHash("sha256").update(JSON.stringify(cases)).digest("hex"),
-		scoringVersion: suite === "agent-multiturn" ? "multiturn-v1" : "selection-v1",
+		scoringVersion: suite === "agent-multiturn" ? "multiturn-v2" : "selection-v1",
 	};
 }
 
@@ -93,12 +93,17 @@ export async function runLaminarSuite(
 			}
 
 			/**
-			 * 由同一模型按任务和工具结果评价最终回复
+			 * 由同一模型结合本条输入对话和执行记录评价最终回复
 			 * @param output 本轮执行记录
 			 * @param target 用例的评分目标
+			 * @param data Laminar 为本条用例传入的原始数据
 			 */
-			function judgeReply(output: IMultiturnResult, target?: TMultiturnTarget): Promise<number> {
-				return outputQuality(model, output, target, getEvalTelemetry("agent-multiturn-judge"));
+			function judgeReply(
+				output: IMultiturnResult,
+				target?: TMultiturnTarget,
+				data?: TMultiturnCase["data"],
+			): Promise<number> {
+				return outputQuality(model, output, target, data, getEvalTelemetry("agent-multiturn-judge"));
 			}
 
 			result = await evaluate({

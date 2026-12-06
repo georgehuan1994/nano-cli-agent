@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
 import { type Mock, test, type TestContext } from "node:test";
 
 import type { evaluate } from "@lmnr-ai/lmnr";
@@ -12,7 +15,7 @@ import {
 	type TMultiturnTarget,
 } from "../src/eval/multi/cases.js";
 import { type IMultiturnResult, runMultiturnCase } from "../src/eval/multi/executor.js";
-import { runLocalSuite } from "../src/eval/runLocalSuite.js";
+import { runLocalEvaluation } from "../src/eval/runLocalSuite.js";
 
 type TModelReply = Awaited<ReturnType<MockLanguageModelV2["doGenerate"]>>;
 type TModelPrompt = Parameters<MockLanguageModelV2["doGenerate"]>[0]["prompt"];
@@ -52,9 +55,6 @@ function validateCases(): void {
 	const categories: string[] = [];
 	for (const example of cases) {
 		categories.push(example.target.category);
-		for (const [name, result] of Object.entries(example.target.mockToolResults)) {
-			assert.equal(result, example.data.mockTools[name]?.mockReturn);
-		}
 	}
 
 	assert.deepEqual(categories, ["task-completion", "conversation-continuation", "negative"]);
@@ -78,9 +78,16 @@ function validateCases(): void {
 		parseMultiturnCases([{ ...example, data: { ...example.data, config: { maxSteps: 0 } } }]);
 	}
 
-	assert.throws(duplicateCase);
+	/** 尝试把不存在的文件作为裁判参考答案 */
+	function missingReference(): void {
+		const target: TMultiturnCase["target"] = { ...example.target, referencePaths: { readFile: "missing-package.json" } };
+		parseMultiturnCases([{ ...example, target }]);
+	}
+
+	assert.throws(duplicateCase, /用例 ID 重复/);
 	assert.throws(ambiguousInput);
 	assert.throws(zeroSteps);
+	assert.throws(missingReference, /missing-package\.json/);
 }
 
 void test("agent-multiturn 加载三种场景并拒绝重复 taskId、输入冲突和无效 maxSteps", validateCases);
@@ -116,15 +123,77 @@ async function continueConversation(): Promise<void> {
 		assert.ok(message.content[0]);
 		assert.equal(message.content[0].toolCallId, id);
 		assert.equal(message.content[0].toolName, name);
-		assert.equal(message.content[0].output.value, example.data.mockTools[name]?.mockReturn);
+		assert.equal(message.content[0].output.value, example.target.mockToolResults[name]);
 	}
 
 	assert.deepEqual(output.toolCallOrder, ["listFiles", "readFile"]);
-	assert.deepEqual(output.steps[1]?.toolCalls, [{ toolName: "readFile", args: { path: "src/index.ts" } }]);
+	assert.deepEqual(output.steps[1]?.toolCalls, [
+		{ toolCallId: "read", toolName: "readFile", args: { path: "src/index.ts" } },
+	]);
 	assert.equal(output.text, reply);
 }
 
 void test("预填对话保留 user 和 assistant 消息，后续模型请求收到每一步的 mock 工具结果", continueConversation);
+
+type TPathProbe = [tool: string, args: Record<string, string>, outputType: "text" | "error-text", value: RegExp];
+
+/**
+ * 让模型依次调用工具，并对照下一轮模型请求检查每次调用留下的成功结果或错误
+ * @param example 提供模拟工作区和可用工具的多轮用例
+ * @param probes 工具名、调用参数、预期的模型消息类型及结果文本
+ */
+async function assertPathResults(example: TMultiturnCase, probes: TPathProbe[]): Promise<void> {
+	const replies: TModelReply[] = [];
+	for (const [index, [name, args]] of probes.entries()) {
+		replies.push(toolReply(name, args, String(index)));
+	}
+
+	replies.push(textReply("已完成检查"));
+	const model: MockLanguageModelV2 = new MockLanguageModelV2({ doGenerate: replies });
+	const output: IMultiturnResult = await runMultiturnCase(model, {
+		...example.data, config: { maxSteps: replies.length },
+	});
+	for (const [index, [name, , type, expected]] of probes.entries()) {
+		const message: TModelPrompt[number] | undefined = model.doGenerateCalls[index + 1]?.prompt.at(-1);
+		assert.ok(message?.role === "tool" && message.content[0]);
+		const [part]: typeof message.content = message.content;
+		assert.equal(part.toolCallId, String(index));
+		assert.equal(part.toolName, name);
+		assert.equal(part.output.type, type);
+		assert.ok("value" in part.output && typeof part.output.value === "string");
+		assert.match(part.output.value, expected);
+		assert.deepEqual(output.steps[index]?.toolResults, [{
+			toolCallId: part.toolCallId,
+			toolName: name,
+			[type === "text" ? "result" : "error"]: part.output.value,
+		}]);
+	}
+
+	assert.equal(output.text, "已完成检查");
+}
+
+/** 检查相对路径解析、文件和目录类型，以及工具失败后的恢复 */
+async function readMockPaths(): Promise<void> {
+	const [, conversation, restricted]: TMultiturnCase[] = loadMultiCases();
+	assert.ok(conversation && restricted);
+	await assertPathResults(conversation, [
+		["listFiles", { directory: "." }, "text", /^src\/$/m],
+		["listFiles", { directory: "./src/" }, "text", /^index\.ts$/m],
+		["listFiles", { directory: "src/components" }, "text", /^$/],
+		["listFiles", { directory: "src/missing" }, "error-text", /ENOENT/],
+		["listFiles", { directory: "src/index.ts" }, "error-text", /ENOTDIR/],
+		["readFile", { path: "src" }, "error-text", /EISDIR/],
+		["readFile", { path: "index.ts" }, "error-text", /ENOENT/],
+		["readFile", { path: "./src/index.ts" }, "text", /App\.run\(\);/],
+	]);
+	await assertPathResults(restricted, [
+		["shell", { command: "ls src" }, "text", /\bindex\.ts\b/],
+		["shell", { command: "ls missing" }, "error-text", /ENOENT/],
+		["shell", { command: "unknown-command" }, "error-text", /.+/],
+	]);
+}
+
+void test("listFiles、readFile 和 shell 按路径返回，模型收到 ENOENT 后能继续读取正确文件", readMockPaths);
 
 /** 检查连续调用同一工具时的终止条件和调用顺序 */
 async function stopAtStepLimit(): Promise<void> {
@@ -147,24 +216,67 @@ async function stopAtStepLimit(): Promise<void> {
 
 void test("达到 maxSteps 时停止请求，toolCallOrder 保留同一工具的重复调用", stopAtStepLimit);
 
+const longReplyLine: string = "入口文件先导入 App，再调用 App.run()。".repeat(12);
+const longReasonLine: string = "回复准确指出了程序的启动位置和入口调用。".repeat(12);
+
 /** 按数据集顺序提供 Agent 决策和评分模型的 JSON 回复 */
 function createSuiteModel(): MockLanguageModelV2 {
 	const judgment: TModelReply = textReply(JSON.stringify({ score: 8, reason: "mock 评分" }));
+	const reply: string = [
+		"\u001b[32m入口说明\u001b[0m", "", "```ts", "  App.run();", "```", longReplyLine, "回复末行",
+	].join("\r\n");
+	const reason: string = [
+		"\u001b[33m核对结果\u001b[0m", "", "```text", "\t入口已读取", "```", longReasonLine, "评语末行",
+	].join("\n");
 	return new MockLanguageModelV2({
 		doGenerate: [
 			// 第一题选择禁用的 shell，后两题按指定顺序使用工具
 			toolReply("shell", { command: "cat package.json" }, "shell"),
 			textReply("项目名是 ai-agent-course。"),
 			judgment,
-			toolReply("listFiles", { directory: "src" }, "list"),
+			toolReply("listFiles", { directory: "missing" }, "list-1"),
+			toolReply("listFiles", { directory: "src" }, "list-2"),
 			toolReply("readFile", { path: "src/index.ts" }, "read"),
-			textReply("src/index.ts 调用 App.run()。"),
-			judgment,
+			toolReply("listFiles", { directory: "src" }, "list-3"),
+			textReply(reply),
+			textReply(JSON.stringify({ score: 8, reason })),
 			toolReply("listFiles", { directory: "src" }, "list"),
-			textReply("src 下有 index.ts、App.tsx 和 components/。"),
-			judgment,
+			textReply(""),
+			textReply(JSON.stringify({ score: 1, reason: "" })),
 		],
 	});
+}
+
+/**
+ * 从模型请求中读取逐条提交给裁判的 JSON 材料
+ * @param model 已执行完整套件的模型替身
+ */
+function judgeRequests(model: MockLanguageModelV2): unknown[] {
+	const inputs: unknown[] = [];
+	for (const { prompt, responseFormat } of model.doGenerateCalls) {
+		if (responseFormat?.type === "json") {
+			const message: TModelPrompt[number] | undefined = prompt.at(-1);
+			assert.ok(message?.role === "user" && message.content[0]?.type === "text");
+			inputs.push(JSON.parse(message.content[0].text));
+		}
+	}
+
+	return inputs;
+}
+
+/**
+ * 为一次本地评估创建独立的报告目录
+ * @param context 负责清理临时文件的测试上下文
+ */
+function createReportDirectory(context: TestContext): string {
+	const directory: string = mkdtempSync(join(tmpdir(), "multiturn-report-"));
+	/** 清理此测试创建的报告目录 */
+	function clean(): void {
+		rmSync(directory, { recursive: true, force: true });
+	}
+
+	context.after(clean);
+	return directory;
 }
 
 /**
@@ -172,23 +284,65 @@ function createSuiteModel(): MockLanguageModelV2 {
  * @param context 当前测试的模块 mock 上下文
  */
 async function reportMultiturnScores(context: TestContext): Promise<void> {
-	const lines: string[] = [];
+	const directory: string = createReportDirectory(context);
+	let terminal: string = "";
 	const cases: TMultiturnCase[] = loadMultiCases();
 	let tracerCalls: number = 0;
 	/**
-	 * 记录本地每条输出
+	 * 记录本地命令写到标准错误流的进度
 	 * @param chunk 写入 CLI 的文本
 	 */
-	function write(chunk: string): void {
-		lines.push(chunk);
+	function write(chunk: string | Uint8Array): boolean {
+		terminal += String(chunk);
+		return true;
 	}
 
-	await runLocalSuite("agent-multiturn", createSuiteModel(), write);
-	assert.equal(lines.length, 5);
-	assert.match(lines[1] ?? "", /toolOrder=0\.00 toolsAvoided=0\.00 outputQuality=0\.80/);
-	assert.match(lines[2] ?? "", /toolOrder=1\.00 toolsAvoided=1\.00 outputQuality=0\.80/);
-	assert.match(lines[3] ?? "", /toolOrder=1\.00 toolsAvoided=1\.00 outputQuality=0\.80/);
-	assert.match(lines[4] ?? "", /toolOrder=0\.67 toolsAvoided=0\.67 outputQuality=0\.80/);
+	context.mock.method(process.stderr, "write", write);
+	const localModel: MockLanguageModelV2 = createSuiteModel();
+	const path: string = await runLocalEvaluation(["agent-multiturn"], localModel, {
+		modelName: "mock-model", reportDirectory: directory, interactive: false,
+	});
+	const report: string = readFileSync(path, "utf8");
+	assert.ok(terminal.includes(relative(process.cwd(), path)));
+	assert.match(terminal, /3\/3/);
+	assert.doesNotMatch(terminal, /最终回复|回复末行|评语末行|\r|\u001b/);
+	const localJudgeInputs: unknown[] = judgeRequests(localModel);
+	assert.equal(localJudgeInputs.length, cases.length);
+	const [details, summary]: string[] = report.split(/^## 汇总$/m);
+	assert.ok(details && summary);
+	const caseReports: string[] = details.split(/(?=^### \d+\/\d+ ·)/m).slice(1);
+	assert.equal(caseReports.length, cases.length);
+	const [first, second, third]: string[] = caseReports;
+	assert.ok(first && second && third);
+	assert.match(first, /^### 1\/3 · `read-package-name` · 读一下 package\.json，告诉我项目名。$/m);
+	assert.match(first, /场景：新会话/);
+	assert.match(first, /预期顺序：`readFile`（按序匹配 0\/1）/);
+	assert.match(first, /实际调用：`shell`/);
+	assert.match(first, /禁用工具：违规调用 `shell`/);
+	assert.match(first, /^#### 最终回复\n\n> 项目名是 ai-agent-course。$/m);
+	assert.match(first, /^#### 裁判评语（回复质量 8\/10）\n\n> mock 评分$/m);
+	assert.match(second, /预期顺序：.*listFiles.*readFile.*（按序匹配 2\/2）/);
+	assert.match(second, /实际调用：.*listFiles.*×2.*→.*readFile.*→.*listFiles/);
+	assert.match(second, /禁用工具：本例未设置/);
+	assert.match(second, /<details>[\s\S]+?<\/details>/);
+	assert.match(second, /我在接手一个 Node\.js 项目/);
+	assert.match(second, /"directory":\s*"missing"/);
+	assert.match(second, /ENOENT/);
+	assert.match(second, /list-1/);
+	assert.match(second, /import \{ App \} from '\.\/App';/);
+	const replyLines: string[] = ["入口说明", "", "```ts", "  App.run();", "```", longReplyLine, "回复末行"];
+	const reasonLines: string[] = ["核对结果", "", "```text", "\t入口已读取", "```", longReasonLine, "评语末行"];
+	// 去掉 Markdown 引用标记后逐行核对正文，保留模型自己的缩进和空行
+	const body: string = second.replace(/<details>[\s\S]*?<\/details>/u, "").replace(/^> ?/gm, "");
+	assert.ok(body.includes(replyLines.join("\n")));
+	assert.ok(body.includes(reasonLines.join("\n")));
+	assert.doesNotMatch(report, /\u001b|\r/);
+	assert.match(third, /禁用工具：已避开 `shell`/);
+	assert.match(third, /^#### 最终回复\n\n> （无最终回复）$/m);
+	assert.match(third, /^#### 裁判评语（回复质量 1\/10）\n\n> （无裁判评语）$/m);
+	assert.match(summary, /工具顺序：平均匹配率 66\.7%/);
+	assert.match(summary, /禁用工具：1\/2 条受限用例违规/);
+	assert.match(summary, /回复质量：平均 5\.7\/10/);
 
 	/**
 	 * 让本地 mock 逐条执行 Laminar 收到的用例与评分器
@@ -203,7 +357,7 @@ async function reportMultiturnScores(context: TestContext): Promise<void> {
 			suite: "agent-multiturn",
 			model: "mock-model",
 			datasetVersion: createHash("sha256").update(JSON.stringify(cases)).digest("hex"),
-			scoringVersion: "multiturn-v1",
+			scoringVersion: "multiturn-v2",
 		});
 		assert.equal(tracerCalls, 0);
 		assert.deepEqual(Object.keys(options.evaluators).sort(), ["outputQuality", "toolOrder", "toolsAvoided"]);
@@ -214,15 +368,30 @@ async function reportMultiturnScores(context: TestContext): Promise<void> {
 			assert.deepEqual(metadata, { ...example.metadata, category: example.target.category });
 			const output: IMultiturnResult = await options.executor(data);
 			assert.equal(tracerCalls, 2 * index + 1);
-			const line: string = lines[index + 1] ?? "";
-			assert.ok(line.includes(output.toolCallOrder.join(" → ")), taskId);
+			assert.partialDeepStrictEqual(localJudgeInputs[index], {
+				conversationHistory: data.messages ?? [{ role: "user", content: data.prompt }],
+				steps: output.steps,
+				finalResponse: output.text,
+			});
+			const section: string | undefined = caseReports[index];
+			assert.ok(section);
+			assert.ok(section.includes(example.target.originalTask), taskId);
+			const orderPattern: RegExp = /^- 预期顺序：.*（按序匹配 (?<matched>\d+)\/(?<expected>\d+)）$/m;
+			const order: RegExpExecArray["groups"] = orderPattern.exec(section)?.groups;
+			const qualityPattern: RegExp = /^#### 裁判评语（回复质量 (?<score>\d+(?:\.\d+)?)\/10）$/m;
+			const quality: RegExpExecArray["groups"] = qualityPattern.exec(section)?.groups;
+			assert.ok(order && quality);
+			const localScores: Record<string, number> = {
+				toolOrder: Number(order["matched"]) / Number(order["expected"]),
+				toolsAvoided: Number(!/^- 禁用工具：违规调用/m.test(section)),
+				outputQuality: Number(quality["score"]) / 10,
+			};
 			for (const [name, evaluator] of Object.entries(options.evaluators)) {
 				assert.ok(typeof evaluator === "function");
 				const previousCalls: number = tracerCalls;
-				const score: unknown = await evaluator(output, target);
+				const score: unknown = await evaluator(output, target, data);
 				assert.equal(tracerCalls - previousCalls, Number(name === "outputQuality"));
-				assert.ok(typeof score === "number");
-				assert.ok(line.includes(`${name}=${score.toFixed(2)}`), taskId);
+				assert.equal(score, localScores[name], taskId);
 			}
 		}
 
@@ -245,11 +414,77 @@ async function reportMultiturnScores(context: TestContext): Promise<void> {
 		namedExports: { evaluate: mockEvaluate, getTracer, Laminar: { initialized } },
 	});
 	const laminar: typeof import("../src/eval/runLaminarSuite.js") = await import("../src/eval/runLaminarSuite.js");
-	await laminar.runLaminarSuite("agent-multiturn", createSuiteModel(), {
+	const laminarModel: MockLanguageModelV2 = createSuiteModel();
+	await laminar.runLaminarSuite("agent-multiturn", laminarModel, {
 		modelName: "mock-model",
 		laminarConfig: { projectApiKey: "test-key", instrumentModules: {} },
 	});
 	assert.equal(mockEvaluate.mock.callCount(), 1);
+	assert.deepEqual(judgeRequests(laminarModel), localJudgeInputs);
 }
 
 void test("本地与 Laminar 对相同会话报告一致的三个指标，并区分 shell 误用与回答质量", reportMultiturnScores);
+
+/**
+ * 检查裁判请求开始时的报告，以及评分失败后的记录
+ * @param context 管理临时目录和终端输出替身的测试上下文
+ */
+async function reportBeforeJudgeFails(context: TestContext): Promise<void> {
+	const directory: string = createReportDirectory(context);
+	let terminal: string = "";
+	const snapshots: string[] = [];
+	const replies: TModelReply[] = [
+		toolReply("readFile", { path: "package.json" }, "read"),
+		textReply("项目名是 ai-agent-course。"),
+		textReply("评分格式无效"),
+	];
+
+	/**
+	 * 记录标准错误流的失败进度
+	 * @param chunk 本次写入的文本
+	 */
+	function write(chunk: string | Uint8Array): boolean {
+		terminal += String(chunk);
+		return true;
+	}
+
+	/** 读取本次运行已落盘的唯一报告 */
+	function readReport(): string {
+		const files: string[] = readdirSync(directory);
+		assert.equal(files.length, 1);
+		assert.ok(files[0]);
+		return readFileSync(join(directory, files[0]), "utf8");
+	}
+
+	/** 在每次模型请求开始时记录报告文件的内容 */
+	function generate(): Promise<TModelReply> {
+		const reply: TModelReply | undefined = replies[snapshots.length];
+		snapshots.push(readReport());
+		assert.ok(reply);
+		return Promise.resolve(reply);
+	}
+
+	context.mock.method(process.stderr, "write", write);
+	const model: MockLanguageModelV2 = new MockLanguageModelV2({ doGenerate: generate });
+	await assert.rejects(runLocalEvaluation(["agent-multiturn"], model, {
+		modelName: "mock-model", reportDirectory: directory, interactive: false,
+	}), /无效评分/);
+	assert.equal(snapshots.length, 3);
+	assert.match(snapshots[0] ?? "", /### 1\/3 .*read-package-name/);
+	const beforeJudge: string = snapshots[2] ?? "";
+	assert.match(beforeJudge, /预期顺序：`readFile`（按序匹配 1\/1）/);
+	assert.match(beforeJudge, /实际调用：`readFile`/);
+	assert.match(beforeJudge, /禁用工具：已避开 `shell`/);
+	assert.match(beforeJudge, /^#### 最终回复\n\n> 项目名是 ai-agent-course。$/m);
+	const report: string = readReport();
+	assert.ok(report.startsWith(beforeJudge));
+	assert.match(report, /评估中止/);
+	assert.match(report, /裁判评分/);
+	assert.match(report, /无效评分/);
+	assert.doesNotMatch(report, /^#### 裁判评语|^### 2\/3|平均匹配率/m);
+	assert.match(report, /尚无已完成的套件/);
+	assert.match(terminal, /0\/3/);
+	assert.doesNotMatch(terminal, /项目名是 ai-agent-course|\r|\u001b/);
+}
+
+void test("LLM judge 失败时保留已展示的执行结果并停止后续评估", reportBeforeJudgeFails);

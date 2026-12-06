@@ -7,8 +7,9 @@ import type * as react from "react";
 
 import { createOpenAIModel, readOpenAIConfig } from "./agent/config.js";
 import { EVAL_SUITES, type TEvalSuite } from "./eval/dataset.js";
+import { openReportInViewer, shouldOpenReport } from "./eval/openReport.js";
 import type * as laminarRunner from "./eval/runLaminarSuite.js";
-import { runLocalSuite } from "./eval/runLocalSuite.js";
+import { ReportedEvaluationError, runLocalEvaluation } from "./eval/runLocalSuite.js";
 import { initializeLaminar, readLaminarConfig, shutdownLaminar, type TLaminarConfig } from "./laminar.js";
 import type { IOpenAIConfig } from "./types.js";
 import type * as ui from "./ui/App.js";
@@ -51,10 +52,14 @@ async function runEvaluation(args: readonly string[]): Promise<void> {
 		return;
 	}
 
-	for (const name of suites) {
-		await runLocalSuite(name, model, (chunk): void => {
-			process.stdout.write(chunk);
-		});
+	const reportPath: string = await runLocalEvaluation(suites, model, { modelName: config.modelName });
+	if (shouldOpenReport()) {
+		try {
+			await openReportInViewer(reportPath);
+		} catch {
+			// 评估结果已经保存，查看器启动失败时保留成功退出状态
+			process.stderr.write(`报告已保存，无法自动打开。请手动打开 ${reportPath}\n`);
+		}
 	}
 }
 
@@ -98,6 +103,7 @@ async function main(): Promise<void> {
 				"输入 exit、quit 或按 Ctrl+C 退出。",
 				"",
 				`本地评估：pnpm eval ${SUITE_USAGE}`,
+				"本地评估逐套显示进度，Markdown 报告保存在 evals/reports/，桌面环境中成功完成后自动打开。",
 				`Laminar 评估：pnpm eval:lmnr ${SUITE_USAGE}`,
 				"省略套件名时运行全部套件。",
 				"",
@@ -119,7 +125,10 @@ async function main(): Promise<void> {
 	} catch (error) {
 		const fallback: string = isEvaluation ? "评估失败。" : "启动失败。";
 		const message: string = error instanceof Error ? error.message : fallback;
-		process.stderr.write(`${message}\n`);
+		if (!(error instanceof ReportedEvaluationError)) {
+			process.stderr.write(`${message}\n`);
+		}
+
 		process.exitCode = 1;
 	}
 }
