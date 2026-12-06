@@ -5,7 +5,8 @@ import type { ModelMessage } from "ai";
 import { codeSpan, markdownText } from "../markdown.js";
 import type { TMultiturnCase, TMultiturnInput, TMultiturnTarget } from "./cases.js";
 import type { IMultiturnResult } from "./executor.js";
-import type { IToolOrderMatch, TJudgeResult } from "./scoring.js";
+import type { IOperationOrderMatch, IToolCallEfficiency, TJudgeResult } from "./scoring.js";
+import type { IWorkspaceOperation } from "./workspace.js";
 
 const categoryLabels = {
 	"task-completion": "新会话",
@@ -16,8 +17,10 @@ const categoryLabels = {
 const averageFormat: Intl.NumberFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
 
 export interface IMultiturnTotals {
-	/** 各条用例的顺序匹配率之和 */
+	/** 各条用例按顺序匹配成功操作的比例之和 */
 	orderRatioSum: number;
+	/** 各条用例工具调用效率得分之和 */
+	efficiencyScoreSum: number;
 	/** 各条用例的十分制裁判评分之和 */
 	qualityScoreSum: number;
 	/** 至少设有一种禁用工具的用例数 */
@@ -42,6 +45,14 @@ function formatToolCalls(order: readonly string[]): string {
 	}
 
 	return groups.length === 0 ? "无" : groups.join(" → ");
+}
+
+/**
+ * 在报告中同时展示操作类型与规范化后的路径
+ * @param operation 模拟工作区中的读取或列目录操作
+ */
+function formatOperation(operation: IWorkspaceOperation): string {
+	return codeSpan(`${operation.kind}(${operation.path})`);
 }
 
 /**
@@ -123,27 +134,34 @@ export function formatCaseHeader(example: TMultiturnCase, position: number, case
 }
 
 /**
- * 对照预期展示实际工具调用及 Agent 的完整回复
+ * 对照预期路径展示成功操作、实际工具调用及 Agent 的完整回复
  * @param example 提供起始对话、预期顺序和禁用工具的用例
  * @param result Agent 实际执行的结果
- * @param order 评分器按顺序匹配的调用数及比例
+ * @param order 评分器按顺序匹配的成功操作数及比例
+ * @param efficiency 工具调用总数、失败次数及效率得分
  * @param forbiddenUsed 实际命中的禁用工具
  */
 export function formatExecution(
 	example: TMultiturnCase,
 	result: IMultiturnResult,
-	order: IToolOrderMatch,
+	order: IOperationOrderMatch,
+	efficiency: IToolCallEfficiency,
 	forbiddenUsed: readonly string[],
 ): string {
 	const { data, target }: TMultiturnCase = example;
-	const expectedTools: string = target.expectedToolOrder.map(codeSpan).join(" → ");
+	const expectedOperations: string = target.expectedOperations.map(formatOperation).join(" → ");
+	const successfulOperations: string = result.successfulOperations.map(formatOperation).join(" → ");
 	const expectation: string = order.expected === 0
 		? "本例未设置"
-		: `${expectedTools}（按序匹配 ${String(order.matched)}/${String(order.expected)}）`;
+		: `${expectedOperations}（按序匹配 ${String(order.matched)}/${String(order.expected)}）`;
+	const { total, failed, score }: IToolCallEfficiency = efficiency;
+	const callCounts: string = `共 ${String(total)} 次，命中 ${String(order.matched)} 次，失败 ${String(failed)} 次`;
 	return [
 		`- 场景：${categoryLabels[target.category]}`,
-		`- 预期顺序：${expectation}`,
+		`- 预期操作：${expectation}`,
+		`- 成功操作：${successfulOperations === "" ? "无" : successfulOperations}`,
 		`- 实际调用：${formatToolCalls(result.toolCallOrder)}`,
+		`- 工具调用效率：${averageFormat.format(100 * score)}%（${callCounts}）`,
 		`- 禁用工具：${formatForbiddenTools(target.forbiddenTools ?? [], forbiddenUsed)}`,
 		"",
 		"#### 最终回复",
@@ -165,7 +183,7 @@ export function formatJudgment(quality: TJudgeResult): string {
 }
 
 /**
- * 展示多轮套件的平均匹配率、禁用工具违规数和回复均分
+ * 展示多轮套件的平均匹配率、平均调用效率、禁用工具违规数和回复均分
  * @param totals 已完成用例的评分累计值
  * @param caseCount 套件中参与平均的用例数
  */
@@ -174,7 +192,8 @@ export function formatSummary(totals: IMultiturnTotals, caseCount: number): stri
 		? "所有用例均未设置"
 		: `${String(totals.violations)}/${String(totals.restrictedCases)} 条受限用例违规`;
 	return [
-		`- 工具顺序：平均匹配率 ${averageFormat.format(100 * totals.orderRatioSum / caseCount)}%`,
+		`- 操作顺序：平均匹配率 ${averageFormat.format(100 * totals.orderRatioSum / caseCount)}%`,
+		`- 工具调用效率：平均 ${averageFormat.format(100 * totals.efficiencyScoreSum / caseCount)}%`,
 		`- 禁用工具：${restrictedSummary}`,
 		`- 回复质量：平均 ${averageFormat.format(totals.qualityScoreSum / caseCount)}/10`,
 	].join("\n");

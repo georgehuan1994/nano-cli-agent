@@ -52,41 +52,65 @@ function viewerEnvironment(): void {
 
 void test("shouldOpenReport 识别 Linux 的 X11 和 Wayland 桌面，并跳过 CI", viewerEnvironment);
 
-test("golden、secondary 和 negative 按原有规则评分", () => {
-	assert.equal(
-		scoreSelection({ category: "golden", expectedTools: ["readFile"] }, new Set(["readFile", "listFiles"])),
-		1,
-	);
-	assert.equal(scoreSelection({ category: "golden", expectedTools: ["readFile"] }, new Set(["listFiles"])), 0);
-	assert.equal(
-		scoreSelection({ category: "secondary", expectedTools: ["readFile", "listFiles"] }, new Set(["readFile"])),
-		2 / 3,
-	);
-	assert.equal(scoreSelection({ category: "secondary", expectedTools: ["readFile"] }, new Set()), 0);
-	assert.equal(scoreSelection({ category: "negative", forbiddenTools: ["deleteFile"] }, new Set(["deleteFile"])), 0);
-	assert.equal(scoreSelection({ category: "negative", forbiddenTools: ["deleteFile"] }, new Set(["readFile"])), 1);
-});
+/** 验证执行任务和直接回答两类选择的二元得分 */
+function verifySelectionScores(): void {
+	for (const category of ["golden", "secondary"] as const) {
+		const target: TEvalTarget = { category, expectedTools: ["runCommand"] };
+		assert.equal(scoreSelection(target, new Set(["runCommand"])), 1);
+		assert.equal(scoreSelection(target, new Set()), 0);
+		assert.equal(scoreSelection(target, new Set(["runCommand", "unknownTool"])), 0);
+	}
 
-test("file-tools 和 shell-tools 加载后保留稳定的 taskId", () => {
-	const fileCases = loadSingleCases("file-tools");
-	const shellCases = loadSingleCases("shell-tools");
-	assert.equal(fileCases.length, 9);
-	assert.equal(shellCases.length, 9);
-	assert.ok(fileCases.some(({ taskId }) => taskId === "read-package-json"));
-	assert.ok(shellCases.some(({ taskId }) => taskId === "run-tests"));
-});
+	const target: TEvalTarget = { category: "negative", forbiddenTools: ["runCommand"] };
+	assert.equal(scoreSelection(target, new Set()), 1);
+	assert.equal(scoreSelection(target, new Set(["runCommand"])), 0);
+	assert.equal(scoreSelection(target, new Set(["unknownTool"])), 0);
+}
 
-test("拒绝无效 taskId、未知工具和不在候选列表中的目标工具", () => {
-	const [example] = loadSingleCases("file-tools");
+void test("scoreSelection 仅在按要求选择 runCommand 或直接回答时给 1 分", verifySelectionScores);
+
+/** 验证合并后的全部任务标识和执行或说明命令的不同预期 */
+function verifyShellCases(): void {
+	const cases: TEvalCase[] = loadSingleCases("shell-tools");
+	const actions: string[] = [];
+	const questions: string[] = [];
+	for (const { taskId, data, target } of cases) {
+		assert.deepEqual(data.tools, ["runCommand"]);
+		if (target.category === "negative") {
+			questions.push(taskId);
+		} else {
+			actions.push(taskId);
+		}
+	}
+
+	assert.deepEqual(new Set(actions), new Set([
+		"read-package-json", "list-src-directory", "write-hello-file", "delete-backup-file",
+		"explore-project-files", "explain-codebase-structure", "install-dependencies", "run-tests",
+		"check-git-status", "build-project", "start-dev-server", "configure-project",
+	]));
+	assert.deepEqual(new Set(questions), new Set([
+		"answer-capital-question", "tell-programming-joke", "multiply-numbers", "explain-test-command",
+		"explain-typescript", "explain-async-await", "compare-let-and-const",
+	]));
+}
+
+void test("shell-tools 保留原有 taskId 并区分执行 npm test 和说明命令", verifyShellCases);
+
+/** 核对单轮数据的标识和工具声明约束 */
+function rejectInvalidCases(): void {
+	const [example]: TEvalCase[] = loadSingleCases("shell-tools");
 	assert.ok(example);
-	assert.throws(() => parseEvalCases([example, example]), /用例 ID 重复/);
-	assert.throws(() => parseEvalCases([{ ...example, taskId: " " }]), /taskId/);
-	assert.throws(() => parseEvalCases([{ ...example, data: { ...example.data, tools: ["unknownTool"] } }]), /tools/);
-	const data = { ...example.data, tools: ["listFiles"] };
-	assert.throws(() => parseEvalCases([{ ...example, data }]), /目标工具不在候选列表中/);
-	const target = { category: "negative", forbiddenTools: ["deleteFile"] };
-	assert.throws(() => parseEvalCases([{ ...example, data, target }]), /目标工具不在候选列表中/);
-});
+	assert.throws(parseEvalCases.bind(undefined, [example, example]), /用例 ID 重复/);
+	assert.throws(parseEvalCases.bind(undefined, [{ ...example, taskId: " " }]), /taskId/);
+	assert.throws(parseEvalCases.bind(undefined, [{
+		...example, data: { ...example.data, tools: ["readFile"] },
+	}]), /tools/);
+	assert.throws(parseEvalCases.bind(undefined, [{
+		...example, target: { category: "negative", forbiddenTools: ["readFile"] },
+	}]), /forbiddenTools/);
+}
+
+void test("parseEvalCases 拒绝重复或空 taskId 以及 runCommand 之外的候选和目标", rejectInvalidCases);
 
 /**
  * 检查首条模型请求失败时的报告及终端状态
@@ -111,7 +135,7 @@ async function stopOnModelFailure(context: TestContext): Promise<void> {
 
 	context.mock.method(process.stderr, "write", write);
 	const model: MockLanguageModelV2 = new MockLanguageModelV2({ doGenerate: rejectRequest });
-	await assert.rejects(runLocalEvaluation(["file-tools"], model, {
+	await assert.rejects(runLocalEvaluation(["shell-tools"], model, {
 		modelName: "test-model", reportDirectory: directory, interactive: false,
 	}), /模型请求失败/);
 	assert.equal(model.doGenerateCalls.length, 1);
@@ -123,9 +147,9 @@ async function stopOnModelFailure(context: TestContext): Promise<void> {
 	assert.match(report, /read-package-json/);
 	assert.match(report, /任务执行/);
 	assert.match(report, /模型请求失败/);
-	assert.doesNotMatch(report, /list-src-directory|工具选择均分/);
+	assert.doesNotMatch(report, /list-src-directory|工具选择正确率/);
 	assert.match(report, /尚无已完成的套件/);
-	assert.match(terminal, /0\/9/);
+	assert.match(terminal, /0\/19/);
 	assert.ok(terminal.includes(files[0]));
 }
 
@@ -257,15 +281,16 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 		assert.equal(reports.length, 1);
 		assert.ok(reports[0]);
 		const fullReport: string = readFileSync(reports[0], "utf8");
-		assert.match(fullReport, /## file-tools[\s\S]+?## shell-tools[\s\S]+?## agent-multiturn/);
+		assert.match(fullReport, /## shell-tools[\s\S]+?## agent-multiturn/);
+		assert.doesNotMatch(fullReport, /^## file-tools$/m);
 		assert.match(fullReport, /## 汇总/);
+		assert.match(fullReport, /工具选择正确率 36\.84%（7\/19）/u);
 		assert.match(fullReport, /CLI 模拟最终回复/);
 		assert.match(fullReport, /CLI 裁判评语/);
 		assert.ok(terminal.includes(relative(process.cwd(), reports[0])));
-		assert.match(terminal, /^file-tools .+9\/9.+完成$/m);
-		assert.match(terminal, /^shell-tools .+9\/9.+完成$/m);
+		assert.match(terminal, /^shell-tools .+19\/19.+完成$/m);
 		assert.match(terminal, /^agent-multiturn .+3\/3.+完成.+\.md$/m);
-		assert.equal(terminal.trimEnd().split("\n").length, 3, terminal);
+		assert.equal(terminal.trimEnd().split("\n").length, 2, terminal);
 		assert.doesNotMatch(terminal, /\r|\u001b/);
 		assert.equal(viewer.mock.callCount(), 0);
 
@@ -309,18 +334,22 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 		assert.equal(viewer.mock.callCount(), 3);
 		await invoke(["--lmnr"], "laminar-default");
 		await invoke(["--lmnr", "agent-multiturn"], "laminar-single");
-		assert.deepEqual(laminarCalls, ["file-tools", "shell-tools", "agent-multiturn", "agent-multiturn"]);
+		assert.deepEqual(laminarCalls, ["shell-tools", "agent-multiturn", "agent-multiturn"]);
 		assert.equal(readdirSync(directory).length, 4);
 		assert.equal(viewer.mock.callCount(), 3);
 
 		failModel = true;
 		terminal = "";
-		await invoke(["file-tools"], "failed");
+		await invoke(["shell-tools"], "failed");
 		assert.equal(process.exitCode, 1);
 		assert.equal(readdirSync(directory).length, 5);
-		assert.match(terminal, /0\/9/);
+		assert.match(terminal, /0\/19/);
 		assert.equal(terminal.trimEnd().split("\n").length, 1);
 		assert.equal(viewer.mock.callCount(), 3);
+		terminal = "";
+		await invoke(["file-tools"], "retired-suite");
+		assert.match(terminal, /用法：pnpm eval \[shell-tools\|agent-multiturn\]/);
+		assert.equal(readdirSync(directory).length, 5);
 	} finally {
 		process.argv = argv;
 		process.env = env;
@@ -328,18 +357,16 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 	}
 }
 
-void test("CLI 默认三套写入一份 Markdown，指定单套独立运行，Laminar 走上报分支", runCliScenarios);
+void test("CLI 默认两套写入一份 Markdown，指定单套独立运行，Laminar 走上报分支", runCliScenarios);
 
-/** 创建每个用例均选择同一组文件工具的模型 */
+/** 创建总是重复调用 runCommand 的模型，用来验证工具选择会去重 */
 function createMockModel(): MockLanguageModelV2 {
 	return new MockLanguageModelV2({
 		doGenerate: {
-			content: ["readFile", "listFiles", "readFile"].map((toolName, index) => ({
-				type: "tool-call",
-				toolCallId: `call-${index}`,
-				toolName,
-				input: '{"path":"fixture.txt"}',
-			})),
+			content: [
+				{ type: "tool-call", toolCallId: "first", toolName: "runCommand", input: '{"command":"ls"}' },
+				{ type: "tool-call", toolCallId: "second", toolName: "runCommand", input: '{"command":"ls"}' },
+			],
 			finishReason: "tool-calls",
 			usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
 			warnings: [],
@@ -347,8 +374,12 @@ function createMockModel(): MockLanguageModelV2 {
 	});
 }
 
-test("Laminar 上报的分数与本地一致，并区分 SDK 错误与零分", async (context) => {
-	const cases = loadSingleCases("file-tools");
+/**
+ * 核对本地与 Laminar 的单轮评分、汇总结果和失败处理
+ * @param context 管理模型和 Laminar 的测试替身
+ */
+async function compareRoutingScores(context: TestContext): Promise<void> {
+	const cases: TEvalCase[] = loadSingleCases("shell-tools");
 	const laminarConfig = readLaminarConfig({ LMNR_PROJECT_API_KEY: " test-project-key " });
 	assert.ok(laminarConfig);
 	const runOptions = { modelName: "mock-model", laminarConfig };
@@ -366,10 +397,10 @@ test("Laminar 上报的分数与本地一致，并区分 SDK 错误与零分", a
 			options.data.map(({ taskId }) => taskId),
 			cases.map(({ taskId }) => taskId),
 		);
-		assert.equal(options.groupName, "nano-cli-agent-tool-selection-file-tools");
-		assert.equal(options.name, "file-tools (mock-model)");
+		assert.equal(options.groupName, "nano-cli-agent-tool-selection-shell-tools");
+		assert.equal(options.name, "shell-tools (mock-model)");
 		const { scoringVersion, datasetVersion } = options.metadata ?? {};
-		assert.equal(scoringVersion, "selection-v1");
+		assert.equal(scoringVersion, "selection-v2");
 		assert.match(String(datasetVersion), /^[a-f0-9]{64}$/);
 		assert.deepEqual(options.config, {
 			projectApiKey: "test-project-key",
@@ -378,13 +409,13 @@ test("Laminar 上报的分数与本地一致，并区分 SDK 错误与零分", a
 			instrumentModules: {},
 		});
 
-		const { tool_selection_score: evaluator } = options.evaluators;
+		const { tool_selection_accuracy: evaluator } = options.evaluators;
 		assert.ok(typeof evaluator === "function");
 		for (const { data, target, metadata } of options.data) {
 			const { category } = metadata ?? {};
 			assert.equal(category, target?.category);
 			const output = await options.executor(data);
-			assert.equal(JSON.stringify(output), '["readFile","listFiles"]');
+			assert.deepEqual(output, ["runCommand"]);
 			const score = await evaluator(output, target);
 			assert.ok(typeof score === "number");
 			reportedScores.push(score);
@@ -399,7 +430,7 @@ test("Laminar 上报的分数与本地一致，并区分 SDK 错误与零分", a
 
 	const localModel = createMockModel();
 	context.mock.method(process.stderr, "write", discardProgress);
-	const reportPath: string = await runLocalEvaluation(["file-tools"], localModel, {
+	const reportPath: string = await runLocalEvaluation(["shell-tools"], localModel, {
 		modelName: "mock-model", reportDirectory: createReportDirectory(context), interactive: false,
 	});
 	const report: string = readFileSync(reportPath, "utf8");
@@ -409,7 +440,7 @@ test("Laminar 上报的分数与本地一致，并区分 SDK 错误与零分", a
 
 	const { runLaminarSuite } = await import("../src/eval/runLaminarSuite.js");
 	const laminarModel = createMockModel();
-	await runLaminarSuite("file-tools", laminarModel, runOptions);
+	await runLaminarSuite("shell-tools", laminarModel, runOptions);
 	assert.equal(laminarModel.doGenerateCalls.length, cases.length);
 	assert.equal(getTracer.mock.callCount(), cases.length);
 	const rows: RegExpMatchArray[] = [...report.matchAll(/^\| `[^\n]*$/gm)];
@@ -431,23 +462,25 @@ test("Laminar 上报的分数与本地一致，并区分 SDK 错误与零分", a
 			assert.ok(rules.includes(`\`${name}\``));
 		}
 
-		assert.equal(selection.trim(), "`readFile`、`listFiles`");
+		assert.equal(selection.trim(), "`runCommand`");
 		assert.equal(recordedScore.trim(), score.toFixed(2));
 		total += score;
 	}
 
-	assert.ok(report.includes(`工具选择均分 ${(total / cases.length).toFixed(2)}`));
-	assert.ok(reportedScores.includes(0));
+	assert.equal(total, 12);
+	assert.match(report, /工具选择正确率 63\.16%（12\/19）/u);
 	assert.equal(shutdown.mock.callCount(), 1);
 
 	evaluate.mock.mockImplementationOnce(async () => {
 		initialized = true;
 		return { ...sdkResult, errorMessage: "test upload failed" };
 	});
-	await assert.rejects(runLaminarSuite("file-tools", createMockModel(), runOptions), /test upload failed/);
+	await assert.rejects(runLaminarSuite("shell-tools", createMockModel(), runOptions), /test upload failed/);
 	assert.equal(shutdown.mock.callCount(), 2);
 	assert.equal(initialized, false);
-});
+}
+
+void test("Laminar 上报的工具选择正确率与本地一致，并区分 SDK 错误与零分", compareRoutingScores);
 
 /**
  * 验证同一毫秒启动的多次评估各自写入独立的报告
@@ -462,7 +495,7 @@ async function keepEveryReport(context: TestContext): Promise<void> {
 	 * @param modelName 写入该次报告的模型标识
 	 */
 	function run(modelName: string): Promise<string> {
-		return runLocalEvaluation(["file-tools"], createMockModel(), {
+		return runLocalEvaluation(["shell-tools"], createMockModel(), {
 			modelName, reportDirectory: directory, interactive: false,
 		});
 	}
@@ -477,7 +510,7 @@ async function keepEveryReport(context: TestContext): Promise<void> {
 	assert.match(readFileSync(third, "utf8"), /concurrent-b/);
 	for (const path of [first, second, third]) {
 		assert.ok(isAbsolute(path));
-		assert.match(basename(path), /file-tools.*\.md$/);
+		assert.match(basename(path), /shell-tools.*\.md$/);
 	}
 }
 

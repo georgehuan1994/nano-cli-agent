@@ -55,13 +55,13 @@ void test("TTY 进度原地刷新，ETA 根据已完成用例计算并在结束�
 /** 验证普通日志只写最终状态，失败的用例不计入已完成数 */
 function testPlainFailure(): void {
 	const chunks: string[] = [];
-	const progress: ISuiteProgress = createSuiteProgress("file-tools", 4, captureStream(chunks), false);
+	const progress: ISuiteProgress = createSuiteProgress("shell-tools", 4, captureStream(chunks), false);
 	progress.advance();
 	assert.equal(chunks.length, 0);
 	progress.finish("reports/partial.json", true);
 	progress.finish("reports/partial.json", true);
 	assert.equal(chunks.length, 1);
-	assert.match(chunks[0] ?? "", /^file-tools █+░+ 25% \| ETA -- \| 1\/4 {2}失败 {2}reports\/partial\.json\n$/u);
+	assert.match(chunks[0] ?? "", /^shell-tools █+░+ 25% \| ETA -- \| 1\/4 {2}失败 {2}reports\/partial\.json\n$/u);
 }
 
 void test("非 TTY 失败时只保留一行已完成进度与报告路径", testPlainFailure);

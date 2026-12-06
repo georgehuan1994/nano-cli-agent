@@ -1,16 +1,16 @@
 import { z } from "zod";
 
 import { readDataset, type TSingleSuite } from "../dataset.js";
-import { type TEvalToolName, toolNames } from "./tools.js";
+import type { TEvalToolName } from "./tools.js";
 
-const toolNameSchema: z.ZodType<TEvalToolName> = z.enum(toolNames);
+const commandTools: z.ZodType<[TEvalToolName]> = z.tuple([z.literal("runCommand")]);
 const schema = {
 	entry: z.object({
 		taskId: z.string().trim().min(1),
-		data: z.object({ prompt: z.string().min(1), tools: z.array(toolNameSchema).min(1) }),
+		data: z.object({ prompt: z.string().min(1), tools: commandTools }),
 		target: z.discriminatedUnion("category", [
-			z.object({ category: z.enum(["golden", "secondary"]), expectedTools: z.array(toolNameSchema).min(1) }),
-			z.object({ category: z.literal("negative"), forbiddenTools: z.array(toolNameSchema).min(1) }),
+			z.object({ category: z.enum(["golden", "secondary"]), expectedTools: commandTools }),
+			z.object({ category: z.literal("negative"), forbiddenTools: commandTools }),
 		]),
 		metadata: z.object({ description: z.string().min(1) }),
 	}),
@@ -20,25 +20,18 @@ export type TEvalCase = z.infer<typeof schema.entry>;
 export type TEvalTarget = TEvalCase["target"];
 
 /**
- * 检查用例标识唯一且目标工具都在候选范围内
+ * 检查每条用例的标识唯一
  * @param cases 通过字段校验的单轮用例
  * @param context 记录 Zod 校验错误及其数据路径
  */
 function validateCases(cases: TEvalCase[], context: z.RefinementCtx): void {
 	const taskIds: Set<string> = new Set();
-	for (const [index, { taskId, data, target }] of cases.entries()) {
+	for (const [index, { taskId }] of cases.entries()) {
 		if (taskIds.has(taskId)) {
 			context.addIssue({ code: "custom", path: [index, "taskId"], message: `用例 ID 重复：${taskId}` });
 		}
 
 		taskIds.add(taskId);
-		const targetTools: readonly TEvalToolName[] =
-			target.category === "negative" ? target.forbiddenTools : target.expectedTools;
-		for (const name of targetTools) {
-			if (!data.tools.includes(name)) {
-				context.addIssue({ code: "custom", path: [index, "target"], message: `目标工具不在候选列表中：${name}` });
-			}
-		}
 	}
 }
 
@@ -54,7 +47,7 @@ export function parseEvalCases(dataset: unknown): TEvalCase[] {
 
 /**
  * 加载单轮工具选择用例
- * @param name 文件或 Shell 工具套件的名称
+ * @param name Shell 工具选择套件的名称
  */
 export function loadSingleCases(name: TSingleSuite): TEvalCase[] {
 	return parseEvalCases(readDataset(name));

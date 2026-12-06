@@ -7,61 +7,95 @@ import type { TMultiturnInput, TMultiturnTarget } from "./cases.js";
 import type { IMultiturnResult } from "./executor.js";
 import {
 	getForbiddenToolsUsed,
-	getToolOrderMatch,
+	getOperationOrderMatch,
 	judgeOutputQuality,
+	operationOrder,
 	outputQuality,
 	type TJudgeResult,
-	toolOrder,
+	toolCallEfficiency,
 	toolsAvoided,
 } from "./scoring.js";
+import type { IWorkspaceOperation } from "./workspace.js";
+
+const listSource: IWorkspaceOperation = { kind: "list", path: "src" };
+const readEntry: IWorkspaceOperation = { kind: "read", path: "src/index.ts" };
+const listRoot: IWorkspaceOperation = { kind: "list", path: "." };
 
 const target: TMultiturnTarget = {
 	originalTask: "列出 src 目录并读取入口文件",
-	expectedToolOrder: ["listFiles", "readFile"],
-	forbiddenTools: ["shell"],
-	mockToolResults: { listFiles: "index.ts", readFile: "App.run();" },
+	expectedOperations: [listSource, readEntry],
+	referenceResults: [
+		{ operation: listSource, output: "index.ts" },
+		{ operation: readEntry, output: "App.run();" },
+	],
 	category: "conversation-continuation",
 };
 
 /**
- * 构造指定调用顺序的 Agent 结果
- * @param order 按发生顺序记录的工具名，可重复
+ * 构造完成指定操作的 Agent 结果
+ * @param operations 模拟器实际成功执行的操作序列
  */
-function resultWithOrder(order: string[]): IMultiturnResult {
-	return { toolCallOrder: order, toolsUsed: [...new Set(order)], text: "入口 index.ts 会执行 App.run()", steps: [] };
+function resultWithOperations(operations: IWorkspaceOperation[]): IMultiturnResult {
+	return {
+		successfulOperations: operations,
+		toolCallOrder: Array<string>(operations.length).fill("runCommand"),
+		toolsUsed: operations.length > 0 ? ["runCommand"] : [],
+		text: "入口 index.ts 会执行 App.run()",
+		steps: [],
+	};
 }
 
-/** 验证重复调用、逆序与缺失调用得到的部分分数 */
-function testToolOrder(): void {
-	assert.equal(toolOrder(resultWithOrder(["listFiles", "shell", "readFile"]), target), 1);
-	assert.equal(toolOrder(resultWithOrder(["readFile", "listFiles"]), target), 0.5);
-	assert.equal(toolOrder(resultWithOrder(["readFile"]), target), 0);
-	assert.equal(toolOrder(resultWithOrder([]), { ...target, expectedToolOrder: [] }), 1);
-	const repeated: TMultiturnTarget = { ...target, expectedToolOrder: ["readFile", "readFile"] };
-	assert.equal(toolOrder(resultWithOrder(["readFile"]), repeated), 0.5);
-	assert.equal(toolOrder(resultWithOrder(["readFile", "readFile"]), repeated), 1);
+/** 验证重复操作、逆序与访问错误路径时的部分分数 */
+function testOperationOrder(): void {
+	assert.equal(operationOrder(resultWithOperations([listSource, listRoot, readEntry]), target), 1);
+	assert.equal(operationOrder(resultWithOperations([readEntry, listSource]), target), 0.5);
+	assert.equal(operationOrder(resultWithOperations([readEntry]), target), 0);
+	assert.equal(operationOrder(resultWithOperations([listRoot, { kind: "read", path: "src/App.tsx" }]), target), 0);
+	assert.equal(operationOrder(resultWithOperations([]), { ...target, expectedOperations: [] }), 1);
+	const repeated: TMultiturnTarget = { ...target, expectedOperations: [readEntry, readEntry] };
+	assert.equal(operationOrder(resultWithOperations([readEntry]), repeated), 0.5);
+	assert.equal(operationOrder(resultWithOperations([readEntry, readEntry]), repeated), 1);
 }
 
-void test("toolOrder 按预期顺序匹配前缀，保留重复调用并允许穿插其他工具", testToolOrder);
+void test("operationOrder 按操作与路径依序匹配，保留重复操作并允许穿插其他命令", testOperationOrder);
 
 /** 验证顺序明细仅累计依序命中的预期步骤，并支持没有顺序要求的用例 */
-function testToolOrderMatch(): void {
-	const output: IMultiturnResult = resultWithOrder(["readFile", "listFiles", "listFiles", "shell", "readFile"]);
-	const repeated: TMultiturnTarget = { ...target, expectedToolOrder: ["listFiles", "readFile", "readFile"] };
-	assert.deepEqual(getToolOrderMatch(output, target), { matched: 2, expected: 2, ratio: 1 });
-	assert.deepEqual(getToolOrderMatch(output, repeated), { matched: 2, expected: 3, ratio: 2 / 3 });
-	assert.deepEqual(getToolOrderMatch(output, { ...target, expectedToolOrder: [] }), {
+function testOperationOrderMatch(): void {
+	const output: IMultiturnResult = resultWithOperations([readEntry, listSource, listSource, listRoot, readEntry]);
+	const repeated: TMultiturnTarget = { ...target, expectedOperations: [listSource, readEntry, readEntry] };
+	assert.deepEqual(getOperationOrderMatch(output, target), { matched: 2, expected: 2, ratio: 1 });
+	assert.deepEqual(getOperationOrderMatch(output, repeated), { matched: 2, expected: 3, ratio: 2 / 3 });
+	assert.deepEqual(getOperationOrderMatch(output, { ...target, expectedOperations: [] }), {
 		matched: 0, expected: 0, ratio: 1,
 	});
 }
 
-void test("getToolOrderMatch 返回匹配数、预期数和比例，空预期得满分", testToolOrderMatch);
+void test("getOperationOrderMatch 返回匹配数、预期数和比例，空预期得满分", testOperationOrderMatch);
+
+/** 验证工具调用效率按命中数与实际调用数计分，并独立处理零调用 */
+function testToolCallEfficiency(): void {
+	const partial: IMultiturnResult = resultWithOperations([listSource]);
+	assert.equal(operationOrder(partial, target), 0.5);
+	assert.equal(toolCallEfficiency(partial, target), 1);
+	const repeated: IMultiturnResult = resultWithOperations([listSource, listSource, readEntry]);
+	assert.equal(toolCallEfficiency(repeated, target), 2 / 3);
+	assert.equal(toolCallEfficiency(resultWithOperations([readEntry, listSource]), target), 0.5);
+
+	const noCalls: IMultiturnResult = resultWithOperations([]);
+	const noOperations: TMultiturnTarget = { ...target, expectedOperations: [] };
+	assert.equal(toolCallEfficiency(noCalls, target), 0);
+	assert.equal(toolCallEfficiency(noCalls, noOperations), 1);
+	assert.equal(toolCallEfficiency(partial, noOperations), 0);
+}
+
+void test("toolCallEfficiency 区分调用效率与任务完成度，并覆盖重复、逆序和零调用", testToolCallEfficiency);
 
 /** 验证任意一步调用禁用工具都会扣分 */
 function testForbiddenTools(): void {
-	const output: IMultiturnResult = resultWithOrder(["listFiles", "shell", "readFile"]);
-	assert.equal(toolsAvoided(output, target), 0);
-	assert.equal(toolsAvoided(resultWithOrder(["listFiles", "readFile"]), target), 1);
+	const output: IMultiturnResult = resultWithOperations([listSource, readEntry]);
+	const restricted: TMultiturnTarget = { ...target, forbiddenTools: ["runCommand"] };
+	assert.equal(toolsAvoided(output, restricted), 0);
+	assert.equal(toolsAvoided(resultWithOperations([]), restricted), 1);
 	assert.equal(toolsAvoided(output, { ...target, forbiddenTools: [] }), 1);
 }
 
@@ -69,9 +103,9 @@ void test("toolsAvoided 检查全部步骤中的禁用工具并支持空列表",
 
 /** 验证每个命中的禁用工具只报告一次 */
 function testForbiddenToolNames(): void {
-	const output: IMultiturnResult = resultWithOrder(["listFiles", "shell", "shell", "readFile"]);
-	const rules: TMultiturnTarget = { ...target, forbiddenTools: ["readFile", "shell", "shell", "writeFile"] };
-	assert.deepEqual(getForbiddenToolsUsed(output, rules), ["readFile", "shell"]);
+	const output: IMultiturnResult = resultWithOperations([listRoot, listSource, readEntry]);
+	const rules: TMultiturnTarget = { ...target, forbiddenTools: ["runCommand", "runCommand"] };
+	assert.deepEqual(getForbiddenToolsUsed(output, rules), ["runCommand"]);
 	assert.deepEqual(getForbiddenToolsUsed(output, { ...target, forbiddenTools: [] }), []);
 }
 
@@ -100,16 +134,17 @@ async function testJudgeScore(): Promise<void> {
 		{ role: "assistant", content: "想先了解哪一部分？" },
 		{ role: "user", content: target.originalTask },
 	] };
-	const output: IMultiturnResult = resultWithOrder(["readFile", "readFile"]);
+	const output: IMultiturnResult = resultWithOperations([readEntry]);
+	output.toolCallOrder.unshift("runCommand");
 	output.steps.push({
 		text: "",
 		toolCalls: [
-			{ toolName: "readFile", toolCallId: "absent", args: { path: "missing.ts" } },
-			{ toolName: "readFile", toolCallId: "entry", args: { path: "src/index.ts" } },
+			{ toolName: "runCommand", toolCallId: "absent", args: { command: "cat missing.ts" } },
+			{ toolName: "runCommand", toolCallId: "entry", args: { command: "cat src/index.ts" } },
 		],
 		toolResults: [
-			{ toolName: "readFile", toolCallId: "entry", result: "App.run();" },
-			{ toolName: "readFile", toolCallId: "absent", error: "ENOENT: missing.ts" },
+			{ toolName: "runCommand", toolCallId: "entry", result: "App.run();" },
+			{ toolName: "runCommand", toolCallId: "absent", error: "ENOENT: missing.ts" },
 		],
 	});
 	assert.equal(await outputQuality(model, output, target, input), 0.8);
@@ -124,7 +159,7 @@ async function testJudgeScore(): Promise<void> {
 		originalTask: target.originalTask,
 		conversationHistory: input.messages,
 		steps: output.steps,
-		referenceToolResults: target.mockToolResults,
+		referenceResults: target.referenceResults,
 		finalResponse: output.text,
 	});
 }
@@ -135,7 +170,7 @@ void test("outputQuality 向裁判传入 Node.js 对话历史、实际工具记�
 async function testJudgeResult(): Promise<void> {
 	const model: MockLanguageModelV2 = createJudgeModel(8.5);
 	const score: TJudgeResult = await judgeOutputQuality(
-		model, resultWithOrder(["listFiles", "readFile"]), target, { prompt: target.originalTask },
+		model, resultWithOperations([listSource, readEntry]), target, { prompt: target.originalTask },
 	);
 	assert.deepEqual(score, {
 		score: 8.5,
@@ -149,10 +184,10 @@ void test("judgeOutputQuality 一次请求返回原始 score 和 reason", testJu
 /** 验证评分数据缺失和裁判返回无效范围都终止评估 */
 async function testScoringErrors(): Promise<void> {
 	const model: MockLanguageModelV2 = createJudgeModel(11);
-	const output: IMultiturnResult = resultWithOrder([]);
+	const output: IMultiturnResult = resultWithOperations([]);
 	/** 使用缺少 target 的用例计算顺序分 */
 	function scoreWithoutTarget(): number {
-		return toolOrder(output);
+		return operationOrder(output);
 	}
 
 	assert.throws(scoreWithoutTarget, /缺少评分目标/);

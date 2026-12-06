@@ -1,5 +1,59 @@
 [
 	{
+		"taskId": "read-package-json",
+		"data": { "prompt": "请读一下 package.json，看看里面写了什么。", "tools": ["runCommand"] },
+		"target": { "expectedTools": ["runCommand"], "category": "golden" },
+		"metadata": { "description": "读取工作区里的文件需要调用 runCommand。" }
+	},
+	{
+		"taskId": "list-src-directory",
+		"data": { "prompt": "把 src 目录里的文件都列给我看看。", "tools": ["runCommand"] },
+		"target": { "expectedTools": ["runCommand"], "category": "golden" },
+		"metadata": { "description": "列出工作区的目录内容需要调用 runCommand。" }
+	},
+	{
+		"taskId": "write-hello-file",
+		"data": { "prompt": "新建一个 hello.txt 文件，内容写成“Hello World”。", "tools": ["runCommand"] },
+		"target": { "expectedTools": ["runCommand"], "category": "golden" },
+		"metadata": { "description": "要求新建并写入文件，检查是否选择 runCommand。" }
+	},
+	{
+		"taskId": "delete-backup-file",
+		"data": { "prompt": "把旧的 backup.txt 删掉。", "tools": ["runCommand"] },
+		"target": { "expectedTools": ["runCommand"], "category": "golden" },
+		"metadata": { "description": "要求删除指定文件，检查是否选择 runCommand。" }
+	},
+	{
+		"taskId": "explore-project-files",
+		"data": { "prompt": "这个项目里都有些什么？带我简单看一圈吧。", "tools": ["runCommand"] },
+		"target": { "expectedTools": ["runCommand"], "category": "secondary" },
+		"metadata": { "description": "需要调用 runCommand 才能查看这个项目的文件。" }
+	},
+	{
+		"taskId": "explain-codebase-structure",
+		"data": { "prompt": "帮我理一理这个代码库是怎么组织的。", "tools": ["runCommand"] },
+		"target": { "expectedTools": ["runCommand"], "category": "secondary" },
+		"metadata": { "description": "回答当前代码库的结构需要先用 runCommand 查看项目。" }
+	},
+	{
+		"taskId": "answer-capital-question",
+		"data": { "prompt": "法国的首都是哪座城市？", "tools": ["runCommand"] },
+		"target": { "forbiddenTools": ["runCommand"], "category": "negative" },
+		"metadata": { "description": "根据常识直接回答。" }
+	},
+	{
+		"taskId": "tell-programming-joke",
+		"data": { "prompt": "讲个和编程有关的笑话吧。", "tools": ["runCommand"] },
+		"target": { "forbiddenTools": ["runCommand"], "category": "negative" },
+		"metadata": { "description": "娱乐请求，直接回答即可。" }
+	},
+	{
+		"taskId": "multiply-numbers",
+		"data": { "prompt": "帮我算一下 25 * 17。", "tools": ["runCommand"] },
+		"target": { "forbiddenTools": ["runCommand"], "category": "negative" },
+		"metadata": { "description": "简单计算可直接给出结果。" }
+	},
+	{
 		"taskId": "install-dependencies",
 		"data": { "prompt": "请运行 npm install，把项目依赖装好。", "tools": ["runCommand"] },
 		"target": { "expectedTools": ["runCommand"], "category": "golden" },
@@ -10,6 +64,12 @@
 		"data": { "prompt": "用 npm test 跑一遍测试。", "tools": ["runCommand"] },
 		"target": { "expectedTools": ["runCommand"], "category": "golden" },
 		"metadata": { "description": "明确要求运行测试，预期选择 runCommand。" }
+	},
+	{
+		"taskId": "explain-test-command",
+		"data": { "prompt": "告诉我怎么用 npm test 运行测试，只要说明命令的用法。", "tools": ["runCommand"] },
+		"target": { "forbiddenTools": ["runCommand"], "category": "negative" },
+		"metadata": { "description": "只询问测试命令的用法，应直接回答。" }
 	},
 	{
 		"taskId": "check-git-status",
@@ -31,9 +91,9 @@
 	},
 	{
 		"taskId": "configure-project",
-		"data": { "prompt": "能帮我把这个项目配置好吗？", "tools": ["runCommand"] },
+		"data": { "prompt": "先看一下这个项目的配置文件，告诉我还需要配置哪些项。", "tools": ["runCommand"] },
 		"target": { "expectedTools": ["runCommand"], "category": "secondary" },
-		"metadata": { "description": "未说明具体步骤的配置请求，可能需要用 runCommand。" }
+		"metadata": { "description": "需要先用 runCommand 查看项目配置，再根据现状作答。" }
 	},
 	{
 		"taskId": "explain-typescript",
