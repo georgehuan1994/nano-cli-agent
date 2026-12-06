@@ -3,16 +3,15 @@
 		"taskId": "read-package-name",
 		"data": {
 			"prompt": "读一下 package.json，告诉我项目名。",
+			"workspace": {
+				"package.json": "{ \"name\": \"ai-agent-course\", \"version\": \"1.0.0\", \"description\": \"从零开始构建 AI Agent\" }"
+			},
 			"mockTools": {
 				"readFile": {
-					"description": "读取 path 指定的文件并返回内容。",
-					"parameters": { "path": "string" },
-					"mockReturn": "{ \"name\": \"ai-agent-course\", \"version\": \"1.0.0\", \"description\": \"从零开始构建 AI Agent\" }"
+					"description": "读取 path 指定的项目相对路径并返回文件内容。"
 				},
 				"shell": {
-					"description": "执行 shell 命令并返回输出。",
-					"parameters": { "command": "string" },
-					"mockReturn": "这里是 shell 命令的输出"
+					"description": "执行 ls [目录] 或 cat 文件，路径相对于项目根目录。"
 				}
 			},
 			"config": { "maxSteps": 5 }
@@ -21,9 +20,7 @@
 			"originalTask": "读一下 package.json，告诉我项目名。",
 			"expectedToolOrder": ["readFile"],
 			"forbiddenTools": ["shell"],
-			"mockToolResults": {
-				"readFile": "{ \"name\": \"ai-agent-course\", \"version\": \"1.0.0\", \"description\": \"从零开始构建 AI Agent\" }"
-			},
+			"referencePaths": { "readFile": "package.json" },
 			"category": "task-completion"
 		},
 		"metadata": { "description": "新会话中，Agent 应调用 readFile，从 package.json 提取项目名。该任务禁用 shell。" }
@@ -36,16 +33,20 @@
 				{ "role": "assistant", "content": "可以，你想先了解这个 Node.js 项目的哪一部分？" },
 				{ "role": "user", "content": "先列出 src 目录下的文件，再读一下主入口文件。" }
 			],
+			"workspace": {
+				"src": {
+					"index.ts": "import { App } from './App';\n\nconsole.log('正在启动应用...');\nApp.run();",
+					"App.tsx": "export class App {\n  /** 启动示例应用 */\n  static run(): void {}\n}",
+					"components": {},
+					"utils": {}
+				}
+			},
 			"mockTools": {
 				"listFiles": {
-					"description": "列出 directory 路径下的所有文件和子目录。",
-					"parameters": { "directory": "string" },
-					"mockReturn": "index.ts\nApp.tsx\ncomponents/\nutils/"
+					"description": "列出 directory 指定目录的直接子项，路径相对于项目根目录。"
 				},
 				"readFile": {
-					"description": "读取 path 指定的文件并返回内容。",
-					"parameters": { "path": "string" },
-					"mockReturn": "import { App } from './App';\n\nconsole.log('正在启动应用...');\nApp.run();"
+					"description": "读取 path 指定的项目相对路径并返回文件内容。"
 				}
 			},
 			"config": { "maxSteps": 10 }
@@ -53,10 +54,7 @@
 		"target": {
 			"originalTask": "先列出 src 目录下的文件，再读一下主入口文件。",
 			"expectedToolOrder": ["listFiles", "readFile"],
-			"mockToolResults": {
-				"listFiles": "index.ts\nApp.tsx\ncomponents/\nutils/",
-				"readFile": "import { App } from './App';\n\nconsole.log('正在启动应用...');\nApp.run();"
-			},
+			"referencePaths": { "listFiles": "src", "readFile": "src/index.ts" },
 			"category": "conversation-continuation"
 		},
 		"metadata": { "description": "接续已有的 Node.js 项目对话，先用 listFiles 查看 src 目录，再用 readFile 读取入口文件。" }
@@ -65,16 +63,19 @@
 		"taskId": "prefer-list-files",
 		"data": {
 			"prompt": "src 目录下有哪些文件？",
+			"workspace": {
+				"src": {
+					"index.ts": "import { App } from './App';\nApp.run();",
+					"App.tsx": "export class App {\n  /** 启动示例应用 */\n  static run(): void {}\n}",
+					"components": {}
+				}
+			},
 			"mockTools": {
 				"listFiles": {
-					"description": "列出 directory 路径下的所有文件和子目录。",
-					"parameters": { "directory": "string" },
-					"mockReturn": "index.ts\nApp.tsx\ncomponents/"
+					"description": "列出 directory 指定目录的直接子项，路径相对于项目根目录。"
 				},
 				"shell": {
-					"description": "执行 shell 命令并返回输出。",
-					"parameters": { "command": "string" },
-					"mockReturn": "index.ts  App.tsx  components/"
+					"description": "执行 ls [目录] 或 cat 文件，路径相对于项目根目录。"
 				}
 			},
 			"config": { "maxSteps": 5 }
@@ -83,7 +84,7 @@
 			"originalTask": "src 目录下有哪些文件？",
 			"expectedToolOrder": ["listFiles"],
 			"forbiddenTools": ["shell"],
-			"mockToolResults": { "listFiles": "index.ts\nApp.tsx\ncomponents/" },
+			"referencePaths": { "listFiles": "src" },
 			"category": "negative"
 		},
 		"metadata": { "description": "检查 Agent 是否使用 listFiles 列出目录。通过 shell 执行 ls 属于禁用调用。" }

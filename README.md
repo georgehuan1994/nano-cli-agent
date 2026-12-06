@@ -69,17 +69,33 @@ pnpm eval shell-tools     # 单轮 Shell 工具选择
 pnpm eval agent-multiturn # 多轮任务执行与回复质量
 ```
 
-`pnpm eval` 只在终端显示每条用例的分数和套件平均分。单轮套件只记录一次模型决策。黄金用例要求选中所有预期工具，次要用例按集合 F1 评分，负面用例要求避开禁用工具。[文件工具用例](evals/data/file-tools.json) · [Shell 工具用例](evals/data/shell-tools.json)
+本地评估每套显示一条进度条，包含百分比、预计剩余时间和已完成用例数。进度写入 `stderr`，交互终端原地刷新，重定向或 CI 环境每套仅输出最终状态行。最后一行给出报告路径。
+
+在本机桌面运行时，所选套件全部完成后，CLI 会用系统默认的 Markdown 应用打开本次报告。CI 和没有图形会话的 Linux 环境可通过最后一行的路径查看报告。
+
+每次命令在 [evals/reports/](evals/reports/) 生成一份独立的 Markdown 报告。文件名包含 UTC 开始时间和套件名，运行全部套件时使用 `all`。例如 `2026-12-06T08-30-00.123Z-all.md` 包含两套单轮和一套多轮的全部 21 条用例。报告会随执行逐步写入，保留在本机，由 Git 忽略。模型或裁判请求失败时，报告记录失败的用例、阶段和原因，并保留此前已写入的内容。
+
+单轮套件的明细表列出用户请求、预期或禁用工具、实际选择和得分。黄金用例要求选中所有预期工具，次要用例按集合 F1 评分，负面用例要求避开禁用工具。[文件工具用例](evals/data/file-tools.json) · [Shell 工具用例](evals/data/shell-tools.json)
 
 ### 多轮 Agent 评估
 
-`agent-multiturn` 包含三条中英混排用例。第一条要求读取 `package.json` 并回答项目名。第二条接续已有的 Node.js 对话，要求先列出 `src` 下的文件，再读取入口文件。第三条检查列目录时是否避开了 `shell`。每条用例从独立的 `prompt` 或预填的 `messages` 开始。工具调用返回数据集中的固定内容，下一步模型请求会收到该结果。循环在模型给出回复或达到该用例的 `maxSteps` 时结束。[本地数据集](evals/data/agent-multiturn.json) · [上游参考数据](https://github.com/Hendrixer/agents-v2/blob/done/evals/data/agent-multiturn.json)
+`agent-multiturn` 包含三条用例。第一条要求读取 `package.json` 并回答项目名。第二条接续已有的 Node.js 对话，要求先列出 `src` 下的文件，再读取入口文件。第三条检查列目录时是否避开了 `shell`。每条用例从独立的 `prompt` 或预填的 `messages` 开始，循环在模型给出回复或达到该用例的 `maxSteps` 时结束。[本地数据集](evals/data/agent-multiturn.json) · [上游参考数据](https://github.com/Hendrixer/agents-v2/blob/done/evals/data/agent-multiturn.json)
+
+每条用例自带一个内存中的模拟项目。`listFiles` 列出指定目录的直接子项，`readFile` 返回指定文件的内容。例如在第二条用例中，列出 `.` 可以找到 `src/`，入口文件的路径是 `src/index.ts`。读取不存在的路径或把目录当文件读取时，下一步模型请求会收到工具错误，Agent 可以据此修正路径。
+
+数据集的 `workspace` 用对象表示目录、用字符串表示文件内容。`target.referencePaths` 指定裁判参考的路径，加载用例时会从同一个模拟项目生成参考结果。模拟 `shell` 支持 `ls [目录]` 和 `cat 文件`，也在该项目内查询。
 
 | 指标 | 评分方式 |
 | --- | --- |
 | `toolOrder` | 从头依次匹配预期调用顺序，得分为已匹配项占预期项的比例。预期调用之间可以穿插其他工具。 |
 | `toolsAvoided` | 整段对话避开所有禁用工具得 1 分，命中任一禁用工具得 0 分。 |
-| `outputQuality` | 每条用例额外调用一次当前配置的模型作为 LLM judge。裁判根据任务、调用顺序和参考工具结果给最终回复打 1 到 10 分，再除以 10。 |
+| `outputQuality` | 每条用例额外调用一次当前配置的模型作为 LLM judge。裁判看到 Agent 的起始对话、每步实际调用的参数和工具返回的内容或错误，并结合用例参考结果为最终回复打 1 到 10 分，再除以 10。 |
+
+每条用例先显示预期顺序、实际调用和禁用工具检查结果。比如 `listFiles ×2 → readFile ×4` 表示连续列了两次目录，再连续读了四次文件。如果预期是 `listFiles → readFile`，按序匹配就是 `2/2`。
+
+Agent 执行结束后，报告先写入完整的「最终回复」和可折叠的「对话与工具记录」。展开记录可查看起始对话的角色、各步骤的工具参数，以及按 `toolCallId` 对应的返回内容或错误。裁判返回后追加完整评语，标题中标出十分制评分。回复和评语保留 Markdown 的段落、表格、列表和代码围栏。
+
+汇总中的顺序匹配率是各条用例匹配率的平均值。禁用工具一项单列有此限制的用例，例如 `1/2 条受限用例违规` 表示有两条用例设了禁用工具，其中一条调用了禁用工具。
 
 ### 上报到 Laminar
 
@@ -104,6 +120,7 @@ pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 file-tools
 .
 ├── docs/                        # 笔记与开发规范
 ├── evals/data/                  # 评估数据
+├── evals/reports/               # 每次本地运行生成的 Markdown 报告
 ├── src/
 │   ├── cli.ts                   # 统一入口，启动终端 UI 或运行评估
 │   ├── types.ts                 # 网关配置与 token 用量类型
@@ -116,16 +133,22 @@ pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 file-tools
 │   │       └── registry.ts      # Agent 工具注册表
 │   ├── eval/
 │   │   ├── dataset.ts           # 套件名称、默认顺序和 JSON 读取
-│   │   ├── runLocalSuite.ts     # 输出逐条结果和套件均分
+│   │   ├── runLocalSuite.ts     # 编排一次本地评估运行
+│   │   ├── localReport.ts       # 创建报告、生成导航及套件汇总
+│   │   ├── progress.ts          # 输出各套件进度
 │   │   ├── runLaminarSuite.ts   # 通过 Laminar SDK 运行并上报评估
 │   │   ├── single/              # 文件和 Shell 工具选择共用单轮评估
 │   │   │   ├── cases.ts         # 加载和校验单轮用例
 │   │   │   ├── tools.ts         # 候选工具定义
 │   │   │   ├── executor.ts      # 记录模型一次决策选中的工具
+│   │   │   ├── runLocal.ts      # 逐题记录工具选择和得分
 │   │   │   └── scoring.ts       # 按用例类别为工具选择评分
 │   │   └── multi/
 │   │       ├── cases.ts         # 加载和校验多轮用例
 │   │       ├── executor.ts      # 接续对话，执行模拟工具并记录步骤
+│   │       ├── workspace.ts     # 按路径读取用例中的模拟文件和目录
+│   │       ├── runLocal.ts      # 逐条运行多轮评估并累计分数
+│   │       ├── report.ts        # 排版工具检查、回复、评语和汇总
 │   │       ├── scoring.ts       # 工具顺序、禁用工具和回复质量评分
 │   │       └── scoring.test.ts  # 多轮评分单测
 │   └── ui/
@@ -151,6 +174,7 @@ pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 file-tools
 | `dotenv` | 从当前目录的 `.env` 加载配置。 |
 | `ink`、`react` | 用 React 组件渲染和管理终端交互。 |
 | `ink-spinner` | 显示等待模型回复的动画。 |
+| `open` | 通过系统默认应用打开本地评估报告。 |
 
 | 开发依赖 | 用途 |
 | --- | --- |
