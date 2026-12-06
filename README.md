@@ -13,7 +13,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 pnpm start
 ```
 
-已有 `.env` 时直接运行 `pnpm start`。输入消息后按 Enter 发送，输入 `exit`、`quit` 或按 Ctrl+C 退出。
+已有 `.env` 时直接运行 `pnpm start`。输入消息后按 Enter 发送，运行中按 Esc 取消本轮并继续当前会话，输入 `exit`、`quit` 或按 Ctrl+C 退出。
 
 按 ↑ / ↓ 可回翻已发送的输入，回到最新位置时恢复未发送的草稿。相同的输入只保留一条，再次发送时会移到历史末尾；旧文件里的重复记录会在下一次发送时整理。输入历史以明文保存在启动目录的 `.nano-cli-agent-history.jsonl` 中，重启后仍可使用，Git 默认忽略该文件。删除此文件即可清除已保存的历史。
 
@@ -38,7 +38,7 @@ node dist/cli.js  # 从项目根目录启动编译后的 CLI
 | `OPENAI_API_KEY` | 模型网关与 DeepSeek 网页搜索共用的 Bearer 密钥。运行搜索时，CLI 会将此密钥直接发送到 `api.deepseek.com`。 |
 | `OPENAI_MODEL` | 网关支持的模型 ID。 |
 | `OPENAI_REASONING_EFFORT` | 可选，交互和评估共用的推理强度，默认 `medium`。可选 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；实际支持值取决于模型和网关。 |
-| `OPENAI_CONTEXT_WINDOW` | 可选，模型的上下文窗口大小，单位为 token。网关返回用量时，CLI 会一起显示。 |
+| `OPENAI_CONTEXT_WINDOW` | 可选，填入所用模型的实际上下文窗口大小（token），启用本地输入估算与自动摘要。留空时仍可使用会话历史和回查工具。 |
 
 请选择支持 Chat Completions 和工具调用的模型。
 
@@ -51,6 +51,14 @@ node dist/cli.js  # 从项目根目录启动编译后的 CLI
 在交互式 CLI 中输入“请联网查一下 Node.js 最新 LTS 版本，并给出官方链接”。模型调用 `webSearch({ query })` 时，CLI 向 DeepSeek 独立 Search API 发送查询，取前 5 条结果的标题、链接和摘要。模型根据这些结果回答并引用来源，终端会显示搜索的参数、结果或错误。
 
 搜索和模型调用使用同一个 `OPENAI_API_KEY`，因此该密钥需要同时被模型网关和 DeepSeek 接受。如果搜索返回 HTTP 401，请检查当前密钥能否访问 DeepSeek 官方 API。搜索请求的超时时间为 10 秒。[DeepSeek Search API 文档](https://api-docs.deepseek.com/zh-cn/guides/search/)
+
+## 会话历史与上下文窗口
+
+同一次 CLI 运行中，Agent 按顺序保存用户输入、助手答复、工具调用及其结果或错误。搜索后可以直接问“刚才第二条结果的 URL 是什么？”，即使上一条答复只提到第一条，也可以核对当时返回的记录。要求查看最新结果时，再次发起搜索。
+
+当原文已移出模型窗口，Agent 可以用 `searchHistory` 按关键词、角色或工具名定位记录，再用 `readHistoryItem` 按 ID 和字符偏移读取。每条工具输出最多保存 1 MiB，超出时记录截断状态。一次默认读取 4,000 个 Unicode 码点，预算较紧时缩短，可连续翻页。完整会话档案位于内存中，随 CLI 退出释放；磁盘上的输入历史仅供方向键回翻。
+
+配置 `OPENAI_CONTEXT_WINDOW` 后，每次请求前都在本地估算系统提示、工具声明和实际消息的 token 数。输入超过窗口的 80% 时，Agent 优先压缩较早的完整轮次，以 60% 为目标，并尽量保留近期原文。摘要由当前网关和模型生成，会产生额外的请求、延迟和 token 用量。压缩更新发送给模型的内容，会话档案仍可回查。未知模型使用 `o200k_base` 近似估算，终端用量取自网关实际报告。
 
 ## Laminar 追踪
 
@@ -66,7 +74,7 @@ pnpm dlx lmnr-cli@0.5.10 sql query "SELECT id, start_time, session_id FROM trace
 
 ## 运行评估
 
-两套评估面向计划中的 `runCommand({ command })` 接口。交互式 CLI 提供时间和网页搜索工具。评估复用上文的网关配置，要求模型支持工具调用，多轮评估还需要模型支持结构化 JSON 输出。
+两套评估面向计划中的 `runCommand({ command })` 接口。交互式 CLI 提供时间、网页搜索和会话回查工具。评估复用上文的网关配置，要求模型支持工具调用，多轮评估还需要模型支持结构化 JSON 输出。
 
 ```powershell
 pnpm eval                 # 依次运行两套评估
@@ -131,9 +139,10 @@ pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 shell-tool
 │   ├── agent/
 │   │   ├── config.ts            # 读取和校验网关配置
 │   │   ├── runAgent.ts          # 向模型发送消息并读取流式响应
-│   │   ├── context/             # 上下文窗口配置
+│   │   ├── context/             # 会话档案、窗口估算与滚动摘要
 │   │   ├── system/              # 系统提示词
 │   │   └── tools/
+│   │       ├── history.ts       # 搜索会话记录并分页读取原文
 │   │       ├── registry.ts      # Agent 工具注册表
 │   │       └── webSearch.ts     # DeepSeek 网页搜索工具
 │   ├── eval/

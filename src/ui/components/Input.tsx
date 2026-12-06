@@ -7,6 +7,8 @@ import type { TState } from "../types.js";
 interface IInputProps {
 	/** 提交非空输入的回调 */
 	onSubmit: (value: string) => void;
+	/** 在运行期间取消当前轮次 */
+	onCancel: () => void;
 	/** 当前是否禁止输入 */
 	disabled: boolean;
 }
@@ -34,7 +36,7 @@ const emptyDraft: IInputDraft = { value: "", cursor: 0 };
  * 处理终端输入和项目内的输入历史
  * @param props 提交回调与禁用状态
  */
-export function Input({ onSubmit, disabled }: IInputProps): ReactElement | undefined {
+export function Input({ onSubmit, onCancel, disabled }: IInputProps): ReactElement | undefined {
 	const [draft, setDraft]: TState<IInputDraft> = useState(emptyDraft);
 	// Terminal input events can arrive before React commits the updated draft.
 	const latestDraft: RefObject<IInputDraft> = useRef(draft);
@@ -87,6 +89,10 @@ export function Input({ onSubmit, disabled }: IInputProps): ReactElement | undef
 	 */
 	function handleInput(input: string, key: Key): void {
 		if (disabled) {
+			if (key.escape) {
+				onCancel();
+			}
+
 			return;
 		}
 
