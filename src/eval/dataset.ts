@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 
-export type TSingleSuite = "file-tools" | "shell-tools";
+export type TSingleSuite = "shell-tools";
 export type TEvalSuite = TSingleSuite | "agent-multiturn";
 
-export const EVAL_SUITES: readonly TEvalSuite[] = ["file-tools", "shell-tools", "agent-multiturn"];
+export const EVAL_SUITES: readonly TEvalSuite[] = ["shell-tools", "agent-multiturn"];
 
 /**
  * 读取套件的原始 JSON，交给对应的用例 schema 校验

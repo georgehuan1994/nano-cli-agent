@@ -12,8 +12,10 @@ import {
 } from "./report.js";
 import {
 	getForbiddenToolsUsed,
-	getToolOrderMatch,
-	type IToolOrderMatch,
+	getOperationOrderMatch,
+	getToolCallEfficiency,
+	type IOperationOrderMatch,
+	type IToolCallEfficiency,
 	judgeOutputQuality,
 	type TJudgeResult,
 } from "./scoring.js";
@@ -29,22 +31,26 @@ export async function runLocalMultiturn(
 	cases: readonly TMultiturnCase[],
 	output: ILocalSuiteOutput,
 ): Promise<string> {
-	const totals: IMultiturnTotals = { orderRatioSum: 0, qualityScoreSum: 0, restrictedCases: 0, violations: 0 };
+	const totals: IMultiturnTotals = {
+		orderRatioSum: 0, efficiencyScoreSum: 0, qualityScoreSum: 0, restrictedCases: 0, violations: 0,
+	};
 	for (const [index, example] of cases.entries()) {
 		const { data, target, taskId }: TMultiturnCase = example;
 		output.beginCase(taskId);
 		await output.write(formatCaseHeader(example, index + 1, cases.length));
 		const result: IMultiturnResult = await runMultiturnCase(model, data);
-		const order: IToolOrderMatch = getToolOrderMatch(result, target);
+		const order: IOperationOrderMatch = getOperationOrderMatch(result, target);
+		const efficiency: IToolCallEfficiency = getToolCallEfficiency(result, order);
 		const forbiddenUsed: string[] = getForbiddenToolsUsed(result, target);
 		// 等待执行记录写入报告，裁判请求失败时仍可回看完整对话与调用过程
-		await output.write(formatExecution(example, result, order, forbiddenUsed));
+		await output.write(formatExecution(example, result, order, efficiency, forbiddenUsed));
 
 		output.beginJudgment();
 		const quality: TJudgeResult = await judgeOutputQuality(model, result, target, data);
 		await output.write(formatJudgment(quality));
 		output.completeCase();
 		totals.orderRatioSum += order.ratio;
+		totals.efficiencyScoreSum += efficiency.score;
 		totals.qualityScoreSum += quality.score;
 		totals.restrictedCases += Number((target.forbiddenTools?.length ?? 0) > 0);
 		totals.violations += Number(forbiddenUsed.length > 0);

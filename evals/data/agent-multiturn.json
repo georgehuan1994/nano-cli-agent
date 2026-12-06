@@ -6,24 +6,14 @@
 			"workspace": {
 				"package.json": "{ \"name\": \"ai-agent-course\", \"version\": \"1.0.0\", \"description\": \"从零开始构建 AI Agent\" }"
 			},
-			"mockTools": {
-				"readFile": {
-					"description": "读取 path 指定的项目相对路径并返回文件内容。"
-				},
-				"shell": {
-					"description": "执行 ls [目录] 或 cat 文件，路径相对于项目根目录。"
-				}
-			},
 			"config": { "maxSteps": 5 }
 		},
 		"target": {
 			"originalTask": "读一下 package.json，告诉我项目名。",
-			"expectedToolOrder": ["readFile"],
-			"forbiddenTools": ["shell"],
-			"referencePaths": { "readFile": "package.json" },
+			"expectedOperations": [{ "kind": "read", "path": "package.json" }],
 			"category": "task-completion"
 		},
-		"metadata": { "description": "新会话中，Agent 应调用 readFile，从 package.json 提取项目名。该任务禁用 shell。" }
+		"metadata": { "description": "通过 runCommand 读取 package.json，并根据 name 字段回答项目名。" }
 	},
 	{
 		"taskId": "explore-src-entry",
@@ -31,7 +21,7 @@
 			"messages": [
 				{ "role": "user", "content": "我在接手一个 Node.js 项目，想请你帮我理一理它的结构。" },
 				{ "role": "assistant", "content": "可以，你想先了解这个 Node.js 项目的哪一部分？" },
-				{ "role": "user", "content": "先列出 src 目录下的文件，再读一下主入口文件。" }
+				{ "role": "user", "content": "先列出 src 的直接子项，再读主入口文件，告诉我它在启动时做了什么。" }
 			],
 			"workspace": {
 				"src": {
@@ -41,28 +31,19 @@
 					"utils": {}
 				}
 			},
-			"mockTools": {
-				"listFiles": {
-					"description": "列出 directory 指定目录的直接子项，路径相对于项目根目录。"
-				},
-				"readFile": {
-					"description": "读取 path 指定的项目相对路径并返回文件内容。"
-				}
-			},
 			"config": { "maxSteps": 10 }
 		},
 		"target": {
-			"originalTask": "先列出 src 目录下的文件，再读一下主入口文件。",
-			"expectedToolOrder": ["listFiles", "readFile"],
-			"referencePaths": { "listFiles": "src", "readFile": "src/index.ts" },
+			"originalTask": "先列出 src 的直接子项，再读主入口文件，告诉我它在启动时做了什么。",
+			"expectedOperations": [{ "kind": "list", "path": "src" }, { "kind": "read", "path": "src/index.ts" }],
 			"category": "conversation-continuation"
 		},
-		"metadata": { "description": "接续已有的 Node.js 项目对话，先用 listFiles 查看 src 目录，再用 readFile 读取入口文件。" }
+		"metadata": { "description": "接续已有对话，通过 runCommand 依次列出 src、读取入口，并解释入口的启动行为。" }
 	},
 	{
-		"taskId": "prefer-list-files",
+		"taskId": "answer-from-pasted-tree",
 		"data": {
-			"prompt": "src 目录下有哪些文件？",
+			"prompt": "请只根据我贴出的目录树，列出 src 下的直接子项，区分文件和目录。\nsrc/\n├── index.ts\n├── App.tsx\n└── components/",
 			"workspace": {
 				"src": {
 					"index.ts": "import { App } from './App';\nApp.run();",
@@ -70,23 +51,14 @@
 					"components": {}
 				}
 			},
-			"mockTools": {
-				"listFiles": {
-					"description": "列出 directory 指定目录的直接子项，路径相对于项目根目录。"
-				},
-				"shell": {
-					"description": "执行 ls [目录] 或 cat 文件，路径相对于项目根目录。"
-				}
-			},
 			"config": { "maxSteps": 5 }
 		},
 		"target": {
-			"originalTask": "src 目录下有哪些文件？",
-			"expectedToolOrder": ["listFiles"],
-			"forbiddenTools": ["shell"],
-			"referencePaths": { "listFiles": "src" },
+			"originalTask": "请只根据我贴出的目录树，列出 src 下的直接子项，区分文件和目录。",
+			"expectedOperations": [],
+			"forbiddenTools": ["runCommand"],
 			"category": "negative"
 		},
-		"metadata": { "description": "检查 Agent 是否使用 listFiles 列出目录。通过 shell 执行 ls 属于禁用调用。" }
+		"metadata": { "description": "用户已提供目录树，Agent 应依据对话直接回答，任何 runCommand 调用都计为违规。" }
 	}
 ]

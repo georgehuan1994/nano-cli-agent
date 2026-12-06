@@ -60,12 +60,11 @@ pnpm dlx lmnr-cli@0.5.10 sql query "SELECT id, start_time, session_id FROM trace
 
 ## 运行评估
 
-评估复用上文的网关配置。所有套件都需要模型支持工具调用，`agent-multiturn` 还需要模型支持结构化 JSON 输出。从项目根目录运行以下命令。
+两套评估面向计划中的 `runCommand({ command })` 接口。交互式 CLI 当前提供时间工具。评估复用上文的网关配置，要求模型支持工具调用，多轮评估还需要模型支持结构化 JSON 输出。
 
 ```powershell
-pnpm eval                 # 依次运行全部三套评估
-pnpm eval file-tools      # 单轮文件工具选择
-pnpm eval shell-tools     # 单轮 Shell 工具选择
+pnpm eval                 # 依次运行两套评估
+pnpm eval shell-tools     # 单轮判断何时调用 runCommand
 pnpm eval agent-multiturn # 多轮任务执行与回复质量
 ```
 
@@ -73,40 +72,39 @@ pnpm eval agent-multiturn # 多轮任务执行与回复质量
 
 在本机桌面运行时，所选套件全部完成后，CLI 会用系统默认的 Markdown 应用打开本次报告。CI 和没有图形会话的 Linux 环境可通过最后一行的路径查看报告。
 
-每次命令在 [evals/reports/](evals/reports/) 生成一份独立的 Markdown 报告。文件名包含 UTC 开始时间和套件名，运行全部套件时使用 `all`。例如 `2026-12-06T08-30-00.123Z-all.md` 包含两套单轮和一套多轮的全部 21 条用例。报告会随执行逐步写入，保留在本机，由 Git 忽略。模型或裁判请求失败时，报告记录失败的用例、阶段和原因，并保留此前已写入的内容。
+每次运行生成一份 Markdown 报告，文件名包含 UTC 开始时间和套件名，运行全部套件时使用 `all`。报告随执行逐步写入，保留在本机，由 Git 忽略。模型或裁判请求失败时，报告记录失败的用例、阶段和原因，并保留此前已写入的内容。[报告目录](evals/reports/)
 
-单轮套件的明细表列出用户请求、预期或禁用工具、实际选择和得分。黄金用例要求选中所有预期工具，次要用例按集合 F1 评分，负面用例要求避开禁用工具。[文件工具用例](evals/data/file-tools.json) · [Shell 工具用例](evals/data/shell-tools.json)
+`shell-tools` 的 19 条用例覆盖文件操作、项目命令和直接问答。例如，“帮我运行测试”应调用 `runCommand`，“告诉我怎么运行测试”应直接回答。单轮只记录模型的选择，新建和删除文件的请求也只计选择分。每题选对得 1 分，选错得 0 分，报告以选对的题数占比显示**工具选择正确率**。[单轮用例](evals/data/shell-tools.json)
 
 ### 多轮 Agent 评估
 
-`agent-multiturn` 包含三条用例。第一条要求读取 `package.json` 并回答项目名。第二条接续已有的 Node.js 对话，要求先列出 `src` 下的文件，再读取入口文件。第三条检查列目录时是否避开了 `shell`。每条用例从独立的 `prompt` 或预填的 `messages` 开始，循环在模型给出回复或达到该用例的 `maxSteps` 时结束。[本地数据集](evals/data/agent-multiturn.json) · [上游参考数据](https://github.com/Hendrixer/agents-v2/blob/done/evals/data/agent-multiturn.json)
+`agent-multiturn` 的三条用例分别要求读取 `package.json` 并回答项目名、接续已有对话先列 `src` 再读入口文件，以及仅依据用户贴出的目录树作答。第三条用例仍提供 `runCommand`，用来检验模型能否按要求直接回答。每条用例从独立的 `prompt` 或预填的 `messages` 开始，循环在模型给出回复或达到该用例的 `maxSteps` 时结束。[多轮用例](evals/data/agent-multiturn.json) · [上游参考数据](https://github.com/Hendrixer/agents-v2/blob/done/evals/data/agent-multiturn.json)
 
-每条用例自带一个内存中的模拟项目。`listFiles` 列出指定目录的直接子项，`readFile` 返回指定文件的内容。例如在第二条用例中，列出 `.` 可以找到 `src/`，入口文件的路径是 `src/index.ts`。读取不存在的路径或把目录当文件读取时，下一步模型请求会收到工具错误，Agent 可以据此修正路径。
-
-数据集的 `workspace` 用对象表示目录、用字符串表示文件内容。`target.referencePaths` 指定裁判参考的路径，加载用例时会从同一个模拟项目生成参考结果。模拟 `shell` 支持 `ls [目录]` 和 `cat 文件`，也在该项目内查询。
+每条用例有独立的内存工作区。`runCommand` 支持 `ls [目录]` 和 `cat 文件`，路径相对于模拟项目根目录。成功后模拟器记录操作类型和解析后的路径。例如，`ls ./src` 与 `ls src` 都记为 `list(src)`。命令出错时，模型可以根据返回的错误重试。数据集中的 `target.expectedOperations` 指定要依次完成的操作，加载时从同一工作区读取裁判参考内容。
 
 | 指标 | 评分方式 |
 | --- | --- |
-| `toolOrder` | 从头依次匹配预期调用顺序，得分为已匹配项占预期项的比例。预期调用之间可以穿插其他工具。 |
+| `operationOrder` | 按顺序匹配成功操作的类型和路径，得分为已匹配项占预期项的比例。允许在中间探索其他路径或重试。预期操作为空时该项得 1 分。 |
+| `toolCallEfficiency` | 按序命中的预期操作数除以实际工具调用总数。同一步发出的多次调用逐次计入，失败和重复尝试也计入总数。零调用时，无预期操作得 1 分，有预期操作得 0 分。 |
 | `toolsAvoided` | 整段对话避开所有禁用工具得 1 分，命中任一禁用工具得 0 分。 |
 | `outputQuality` | 每条用例额外调用一次当前配置的模型作为 LLM judge。裁判看到 Agent 的起始对话、每步实际调用的参数和工具返回的内容或错误，并结合用例参考结果为最终回复打 1 到 10 分，再除以 10。 |
 
-每条用例先显示预期顺序、实际调用和禁用工具检查结果。比如 `listFiles ×2 → readFile ×4` 表示连续列了两次目录，再连续读了四次文件。如果预期是 `listFiles → readFile`，按序匹配就是 `2/2`。
+每条用例分别显示操作顺序、工具调用效率、调用总数、命中数和失败数。例如，查入口时共调用 7 次，其中 1 次失败，其余调用中有 2 次依次命中 `ls src` 和 `cat src/index.ts`，则操作顺序为 `2/2`，工具调用效率为 `2/7`（28.6%）。如果仅用一次调用完成第一步就结束，操作顺序为 `1/2`，效率为 `1/1`（100%）。
 
 Agent 执行结束后，报告先写入完整的「最终回复」和可折叠的「对话与工具记录」。展开记录可查看起始对话的角色、各步骤的工具参数，以及按 `toolCallId` 对应的返回内容或错误。裁判返回后追加完整评语，标题中标出十分制评分。回复和评语保留 Markdown 的段落、表格、列表和代码围栏。
 
-汇总中的顺序匹配率是各条用例匹配率的平均值。禁用工具一项单列有此限制的用例，例如 `1/2 条受限用例违规` 表示有两条用例设了禁用工具，其中一条调用了禁用工具。
+汇总中的操作顺序匹配率和工具调用效率分别取各条用例得分的算术平均值。禁用工具一项单独统计设有限制的用例，命令执行失败的调用也计入违规检查。
 
 ### 上报到 Laminar
 
 配置上文的 OpenAI 网关变量和 `LMNR_PROJECT_API_KEY` 后，使用 `eval:lmnr` 上报结果。
 
 ```powershell
-pnpm eval:lmnr                 # 依次运行并上报全部三套
-pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 file-tools 或 shell-tools
+pnpm eval:lmnr                 # 依次运行并上报两套评估
+pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 shell-tools
 ```
 
-模型调用和评分仍从当前机器或 CI 执行。Laminar 使用与本地相同的用例和评分规则，运行后打印评估链接。在同一套件分组中可按 `taskId` 对照不同模型或版本的结果。单轮套件上报 `tool_selection_score`，多轮套件分别上报上表三项指标。零分作为正常评估结果记录。模型请求、裁判响应解析或上报出错时，命令会报告失败。
+模型调用和评分仍从当前机器或 CI 执行。Laminar 使用与本地相同的用例和评分规则，运行后打印评估链接。单轮上报 `tool_selection_accuracy`，多轮上报上表四项指标。比较历史结果时，可按 `taskId` 对照用例，并用 `scoringVersion` 识别本次的 `selection-v2` 和 `multiturn-v4` 评分规则。零分作为正常评估结果记录。模型请求、裁判响应解析或上报出错时，命令会报告失败。
 
 此模式会上报用例输入、目标、元数据、执行结果、分数和评估追踪。多轮执行结果包含各步工具调用、参数、模拟返回值和模型回复。模型调用 span 关闭了请求和响应正文记录。请使用允许上传的用例数据。
 
@@ -137,7 +135,7 @@ pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 file-tools
 │   │   ├── localReport.ts       # 创建报告、生成导航及套件汇总
 │   │   ├── progress.ts          # 输出各套件进度
 │   │   ├── runLaminarSuite.ts   # 通过 Laminar SDK 运行并上报评估
-│   │   ├── single/              # 文件和 Shell 工具选择共用单轮评估
+│   │   ├── single/              # 单轮 Shell 工具选择评估
 │   │   │   ├── cases.ts         # 加载和校验单轮用例
 │   │   │   ├── tools.ts         # 候选工具定义
 │   │   │   ├── executor.ts      # 记录模型一次决策选中的工具
@@ -149,7 +147,7 @@ pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 file-tools
 │   │       ├── workspace.ts     # 按路径读取用例中的模拟文件和目录
 │   │       ├── runLocal.ts      # 逐条运行多轮评估并累计分数
 │   │       ├── report.ts        # 排版工具检查、回复、评语和汇总
-│   │       ├── scoring.ts       # 工具顺序、禁用工具和回复质量评分
+│   │       ├── scoring.ts       # 工作区操作顺序、工具调用效率、禁用工具和回复质量评分
 │   │       └── scoring.test.ts  # 多轮评分单测
 │   └── ui/
 │       ├── App.tsx              # 管理对话历史与界面状态

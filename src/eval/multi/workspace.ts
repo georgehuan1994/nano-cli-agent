@@ -5,6 +5,27 @@ export interface IMockDirectory {
 	readonly [name: string]: string | IMockDirectory;
 }
 
+export interface IWorkspaceOperation {
+	/** 成功列出目录或读取文件的操作种类 */
+	kind: "list" | "read";
+	/** 相对于模拟项目根目录的路径，根目录用 . 表示 */
+	path: string;
+}
+
+export interface IWorkspaceResult {
+	/** 在模拟目录树上实际完成的操作及其规范路径 */
+	operation: IWorkspaceOperation;
+	/** 交给模型的命令输出 */
+	output: string;
+}
+
+interface IResolvedEntry {
+	/** 走到目标后得到的文件内容或子目录 */
+	node: string | IMockDirectory;
+	/** 消除多余路径段后的工作区相对路径 */
+	path: string;
+}
+
 const entryName: z.ZodString = z.string().min(1).regex(/^(?!\.{1,2}$)[^/\\\0]+$/u);
 
 /** 按层校验目录树，每个键只表示一个文件或目录名 */
@@ -17,13 +38,14 @@ export function directorySchema(): z.ZodType<IMockDirectory> {
  * @param root 模拟项目的目录树
  * @param path 工具请求的项目相对路径
  */
-function lookup(root: IMockDirectory, path: string): string | IMockDirectory {
+function lookup(root: IMockDirectory, path: string): IResolvedEntry {
 	const parts: string[] = path.replaceAll("\\", "/").split("/");
 	if (path === "" || parts[0] === "" || /^[a-z]:/iu.test(path)) {
 		throw new Error(`EINVAL：需要项目相对路径：${path}`);
 	}
 
 	const parents: IMockDirectory[] = [];
+	const names: string[] = [];
 	let node: string | IMockDirectory = root;
 	for (const part of parts) {
 		if (typeof node === "string") {
@@ -42,6 +64,7 @@ function lookup(root: IMockDirectory, path: string): string | IMockDirectory {
 			}
 
 			node = parent;
+			names.pop();
 			continue;
 		}
 
@@ -51,26 +74,27 @@ function lookup(root: IMockDirectory, path: string): string | IMockDirectory {
 		}
 
 		parents.push(node);
+		names.push(part);
 		node = child;
 	}
 
-	return node;
+	return { node, path: names.length === 0 ? "." : names.join("/") };
 }
 
 /**
  * 根据操作读取模拟文件或列出目录的直接子项
  * @param root 模拟项目的目录树
- * @param name 用来读取路径的工具名
- * @param path 工具请求的项目相对路径
+ * @param requested 需要完成的操作和目标路径
  */
-export function readWorkspace(root: IMockDirectory, name: "readFile" | "listFiles", path: string): string {
-	const node: string | IMockDirectory = lookup(root, path);
-	if (name === "readFile") {
+export function readWorkspace(root: IMockDirectory, requested: IWorkspaceOperation): IWorkspaceResult {
+	const { node, path }: IResolvedEntry = lookup(root, requested.path);
+	const operation: IWorkspaceOperation = { kind: requested.kind, path };
+	if (operation.kind === "read") {
 		if (typeof node !== "string") {
 			throw new Error(`EISDIR：路径是目录：${path}`);
 		}
 
-		return node;
+		return { operation, output: node };
 	}
 
 	if (typeof node === "string") {
@@ -82,7 +106,7 @@ export function readWorkspace(root: IMockDirectory, name: "readFile" | "listFile
 		entries.push(typeof child === "string" ? childName : `${childName}/`);
 	}
 
-	return entries.join("\n");
+	return { operation, output: entries.join("\n") };
 }
 
 /**
@@ -90,15 +114,15 @@ export function readWorkspace(root: IMockDirectory, name: "readFile" | "listFile
  * @param root 模拟项目的目录树
  * @param command 模型传入的命令及可选路径
  */
-export function mockShell(root: IMockDirectory, command: string): string {
+export function mockShell(root: IMockDirectory, command: string): IWorkspaceResult {
 	const [name, path, ...extra]: string[] = command.trim().split(/\s+/u);
 	if (extra.length === 0 && path?.startsWith("-") !== true) {
 		if (name === "ls") {
-			return readWorkspace(root, "listFiles", path ?? ".");
+			return readWorkspace(root, { kind: "list", path: path ?? "." });
 		}
 
 		if (name === "cat" && path !== undefined) {
-			return readWorkspace(root, "readFile", path);
+			return readWorkspace(root, { kind: "read", path });
 		}
 	}
 

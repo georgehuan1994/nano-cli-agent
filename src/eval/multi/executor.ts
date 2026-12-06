@@ -11,14 +11,13 @@ import {
 import { z } from "zod";
 
 import { SYSTEM_PROMPT } from "../../agent/system/prompt.js";
-import type { TMockToolName, TMultiturnCase } from "./cases.js";
-import { mockShell, readWorkspace } from "./workspace.js";
+import type { TMultiturnCase } from "./cases.js";
+import { type IMockDirectory, type IWorkspaceOperation, type IWorkspaceResult, mockShell } from "./workspace.js";
 
-const parameterNames = {
-	readFile: "path",
-	listFiles: "directory",
-	shell: "command",
-} satisfies Record<TMockToolName, string>;
+interface ICommandInput {
+	/** 模型请求在当前模拟项目执行的命令 */
+	command: string;
+}
 
 interface IMultiturnStep {
 	/** 当前步骤生成的文本 */
@@ -27,7 +26,7 @@ interface IMultiturnStep {
 	toolCalls: {
 		/** 将本次调用与对应的工具结果关联 */
 		toolCallId: string;
-		/** 数据集中定义的工具名 */
+		/** 模型请求调用的工具名 */
 		toolName: string;
 		/** 模型提交给工具的参数 */
 		args: unknown;
@@ -54,40 +53,40 @@ export interface IMultiturnResult {
 	toolsUsed: string[];
 	/** 跨步骤的完整工具调用顺序，保留重复项 */
 	toolCallOrder: string[];
+	/** 模拟器成功完成的操作，按执行顺序保留规范路径和重复项 */
+	successfulOperations: IWorkspaceOperation[];
 }
 
 /**
- * 为用例声明的工具绑定独立的模拟工作区
- * @param data 本条用例的工具和项目目录树
+ * 将 runCommand 绑定到本轮独立的工作区和成功操作记录
+ * @param workspace 本条用例的模拟项目目录树
+ * @param successfulOperations 当前执行的操作记录
  */
-function buildMockTools(data: TMultiturnCase["data"]): ToolSet {
-	const tools: ToolSet = {};
-	for (const [key, mockTool] of Object.entries(data.mockTools)) {
-		const name: TMockToolName = key as TMockToolName;
-		const parameter: string = parameterNames[name];
-		/**
-		 * 用模型传入的路径或命令查询模拟目录树
-		 * @param input 通过工具 schema 校验的请求参数
-		 */
-		function execute(input: Record<string, string>): string {
-			const value: string = input[parameter] ?? "";
-			return name === "shell" ? mockShell(data.workspace, value) : readWorkspace(data.workspace, name, value);
-		}
-
-		tools[name] = tool({
-			description: mockTool.description,
-			inputSchema: z.object({ [parameter]: z.string() }),
-			execute,
-		});
+function buildMockTools(workspace: IMockDirectory, successfulOperations: IWorkspaceOperation[]): ToolSet {
+	/**
+	 * 执行模拟命令并记录成功解析的操作
+	 * @param input 通过工具 schema 校验的命令
+	 */
+	function execute(input: ICommandInput): string {
+		const { operation, output }: IWorkspaceResult = mockShell(workspace, input.command);
+		// 模拟器抛错时由 SDK 产生 tool-error，只有完成的操作才能作为评分依据
+		successfulOperations.push(operation);
+		return output;
 	}
 
-	return tools;
+	return {
+		runCommand: tool({
+			description: "执行一条模拟 shell 命令，支持 ls [目录] 和 cat 文件，路径相对于项目根目录。",
+			inputSchema: z.object({ command: z.string() }),
+			execute,
+		}),
+	};
 }
 
 /**
  * 从新任务或预填历史进入 Agent 循环，记录每次模型决策及其工具结果
  * @param model 网关提供的语言模型
- * @param data 用例的初始输入、工具和步数限制
+ * @param data 用例的初始输入、模拟工作区和步数限制
  * @param telemetry 启用 Laminar 时使用的 AI SDK 追踪配置
  */
 export async function runMultiturnCase(
@@ -95,6 +94,7 @@ export async function runMultiturnCase(
 	data: TMultiturnCase["data"],
 	telemetry?: TelemetrySettings,
 ): Promise<IMultiturnResult> {
+	const successfulOperations: IWorkspaceOperation[] = [];
 	let result: GenerateTextResult<ToolSet, never>;
 	try {
 		result = await generateText({
@@ -103,7 +103,7 @@ export async function runMultiturnCase(
 			...(data.messages === undefined
 				? { system: SYSTEM_PROMPT, prompt: data.prompt }
 				: { messages: data.messages }),
-			tools: buildMockTools(data),
+			tools: buildMockTools(data.workspace, successfulOperations),
 			stopWhen: stepCountIs(data.config.maxSteps),
 			...(telemetry === undefined ? {} : { experimental_telemetry: telemetry }),
 		});
@@ -137,5 +137,5 @@ export async function runMultiturnCase(
 		steps.push(step);
 	}
 
-	return { text: result.text, steps, toolsUsed: [...new Set(toolCallOrder)], toolCallOrder };
+	return { text: result.text, steps, toolsUsed: [...new Set(toolCallOrder)], toolCallOrder, successfulOperations };
 }

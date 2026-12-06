@@ -41,7 +41,7 @@ function formatSelection(example: TEvalCase, selected: ReadonlySet<string>, scor
 }
 
 /**
- * 执行单轮工具选择，逐条写入报告后返回套件均分
+ * 执行单轮工具选择，逐条写入报告后返回正确率
  * @param model 评估使用的语言模型
  * @param cases 当前套件校验过的用例
  * @param output 写报告和更新进度的接口
@@ -52,15 +52,15 @@ export async function runLocalSingle(
 	output: ILocalSuiteOutput,
 ): Promise<string> {
 	await output.write("| 用例 ID | 类别 | 用户请求 | 预期或禁用工具 | 实际选择 | 得分 |\n| --- | --- | --- | --- | --- | ---: |\n");
-	let total: number = 0;
+	let correct: number = 0;
 	for (const example of cases) {
 		output.beginCase(example.taskId);
 		const selected: Set<string> = await selectTools(model, example.data.prompt, example.data.tools);
 		const score: number = scoreSelection(example.target, selected);
 		await output.write(formatSelection(example, selected, score));
-		total += score;
+		correct += score;
 		output.completeCase();
 	}
 
-	return `工具选择均分 ${(total / cases.length).toFixed(2)}（${String(cases.length)} 条用例，满分 1）`;
+	return `工具选择正确率 ${(100 * correct / cases.length).toFixed(2)}%（${String(correct)}/${String(cases.length)}）`;
 }

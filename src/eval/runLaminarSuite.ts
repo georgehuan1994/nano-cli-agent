@@ -7,7 +7,7 @@ import { shutdownLaminar, type TLaminarConfig } from "../laminar.js";
 import type { TEvalSuite } from "./dataset.js";
 import { loadMultiCases, type TMultiturnCase, type TMultiturnTarget } from "./multi/cases.js";
 import { type IMultiturnResult, runMultiturnCase } from "./multi/executor.js";
-import { outputQuality, toolOrder, toolsAvoided } from "./multi/scoring.js";
+import { operationOrder, outputQuality, toolCallEfficiency, toolsAvoided } from "./multi/scoring.js";
 import { loadSingleCases, type TEvalCase, type TEvalTarget } from "./single/cases.js";
 import { selectTools } from "./single/executor.js";
 import { scoreSelection } from "./single/scoring.js";
@@ -63,7 +63,7 @@ function runMetadata(
 		suite,
 		model,
 		datasetVersion: createHash("sha256").update(JSON.stringify(cases)).digest("hex"),
-		scoringVersion: suite === "agent-multiturn" ? "multiturn-v2" : "selection-v1",
+		scoringVersion: suite === "agent-multiturn" ? "multiturn-v4" : "selection-v2",
 	};
 }
 
@@ -86,7 +86,7 @@ export async function runLaminarSuite(
 			const cases: TMultiturnCase[] = loadMultiCases();
 			/**
 			 * 执行单条模拟工具对话
-			 * @param data 用例的起始对话、工具定义和步数上限
+			 * @param data 用例的起始对话、模拟工作区和步数上限
 			 */
 			function executeConversation(data: TMultiturnCase["data"]): Promise<IMultiturnResult> {
 				return runMultiturnCase(model, data, getEvalTelemetry("agent-multiturn-eval"));
@@ -111,7 +111,7 @@ export async function runLaminarSuite(
 				config,
 				data: cases.map(withCategory),
 				executor: executeConversation,
-				evaluators: { toolOrder, toolsAvoided, outputQuality: judgeReply },
+				evaluators: { operationOrder, toolCallEfficiency, toolsAvoided, outputQuality: judgeReply },
 				groupName: "nano-cli-agent-multiturn",
 				metadata: runMetadata(suite, modelName, cases),
 			});
@@ -130,7 +130,7 @@ export async function runLaminarSuite(
 				config,
 				data: cases.map(withCategory),
 				executor: executeSelection,
-				evaluators: { tool_selection_score: scoreToolSelection },
+				evaluators: { tool_selection_accuracy: scoreToolSelection },
 				groupName: `nano-cli-agent-tool-selection-${suite}`,
 				metadata: runMetadata(suite, modelName, cases),
 			});
