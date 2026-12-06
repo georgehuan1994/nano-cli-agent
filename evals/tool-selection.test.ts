@@ -483,12 +483,12 @@ async function compareRoutingScores(context: TestContext): Promise<void> {
 void test("Laminar 上报的工具选择正确率与本地一致，并区分 SDK 错误与零分", compareRoutingScores);
 
 /**
- * 验证同一毫秒启动的多次评估各自写入独立的报告
+ * 验证报告按 UTC+8 跨年命名，同一毫秒启动的多次评估各自保留
  * @param context 管理时钟替身及临时目录的测试上下文
  */
 async function keepEveryReport(context: TestContext): Promise<void> {
 	const directory: string = createReportDirectory(context);
-	context.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 6) });
+	context.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 31, 16, 5, 6, 123) });
 	context.mock.method(process.stderr, "write", discardProgress);
 	/**
 	 * 使用不同模型名称区分文件内容
@@ -502,16 +502,18 @@ async function keepEveryReport(context: TestContext): Promise<void> {
 
 	const first: string = await run("first-run");
 	const before: string = readFileSync(first, "utf8");
+	const stem: string = "2027-01-01T00-05-06.123+0800-shell-tools";
+	assert.equal(basename(first), `${stem}.md`);
+	assert.ok(before.includes("- **开始时间** 2027-01-01T00:05:06.123+08:00\n"));
 	const [second, third]: [string, string] = await Promise.all([run("concurrent-a"), run("concurrent-b")]);
-	assert.equal(new Set([first, second, third]).size, 3);
+	assert.deepEqual(new Set([basename(second), basename(third)]), new Set([`${stem}-1.md`, `${stem}-2.md`]));
 	assert.equal(readdirSync(directory).length, 3);
 	assert.equal(readFileSync(first, "utf8"), before);
 	assert.match(readFileSync(second, "utf8"), /concurrent-a/);
 	assert.match(readFileSync(third, "utf8"), /concurrent-b/);
 	for (const path of [first, second, third]) {
 		assert.ok(isAbsolute(path));
-		assert.match(basename(path), /shell-tools.*\.md$/);
 	}
 }
 
-void test("相同时间的串行与并发 runLocalEvaluation 分别保留各自的 Markdown 报告", keepEveryReport);
+void test("runLocalEvaluation 使用 UTC+8 命名和显示开始时间，并区分同一毫秒的报告", keepEveryReport);

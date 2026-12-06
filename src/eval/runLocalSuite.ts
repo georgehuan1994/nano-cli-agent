@@ -130,7 +130,7 @@ export async function runLocalEvaluation(
 	const loaded: TLoadedSuite[] = suites.map(loadSuite);
 	const stream: NodeJS.WriteStream = options.stderr ?? process.stderr;
 	const interactive: boolean = options.interactive ?? (stream.isTTY && !isCI(process.env));
-	const startedAt: Date = new Date(Date.now() + 8 * 60 * 60 * 1000);
+	const startedAt: Date = new Date();
 	const directory: string = resolve(options.reportDirectory ?? reportDirectory);
 	const report: ILocalReport = await openLocalReport(directory, suites, startedAt);
 	const displayPath: string = relative(process.cwd(), report.path);
