@@ -1,7 +1,9 @@
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 
-export const tools: ToolSet = {
+import { createWebSearchTool } from "./webSearch.js";
+
+const timeTools: ToolSet = {
 	/** 获取当前日期和时间 */
 	getCurrentDateTime: tool({
 		description: "获取运行环境当前的日期、时间和时区。",
@@ -22,3 +24,11 @@ export const tools: ToolSet = {
 		},
 	}),
 };
+
+/**
+ * 为本轮交互注册工具并绑定搜索所用的凭据
+ * @param apiKey 网关与 DeepSeek Search API 共用的密钥
+ */
+export function createTools(apiKey: string): ToolSet {
+	return { ...timeTools, webSearch: createWebSearchTool(apiKey) };
+}

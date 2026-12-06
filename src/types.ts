@@ -3,7 +3,7 @@ import type { OpenAIChatLanguageModelOptions } from "@ai-sdk/openai";
 export interface IOpenAIConfig {
 	/** OpenAI API 网关地址 */
 	baseURL: string;
-	/** OpenAI API 密钥 */
+	/** 模型网关和 DeepSeek 网页搜索共用的 Bearer 密钥 */
 	apiKey: string;
 	/** 模型名称 */
 	modelName: string;
