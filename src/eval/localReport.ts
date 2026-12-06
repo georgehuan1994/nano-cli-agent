@@ -12,6 +12,17 @@ export interface ILocalReport {
 }
 
 /**
+ * 将同一开始时刻格式化为带 UTC+8 偏移的报告时间
+ * @param startedAt 本次运行的实际开始时间
+ * @param target 时间用于文件名还是报告头
+ */
+function formatReportTime(startedAt: Date, target: "filename" | "header"): string {
+	// 按固定偏移取得当地日期和时间，去掉 ISO 字符串末尾的 UTC 标记
+	const wallTime: string = new Date(startedAt.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, -1);
+	return target === "filename" ? `${wallTime.replaceAll(":", "-")}+0800` : `${wallTime}+08:00`;
+}
+
+/**
  * 在报告目录独占创建文件，同一毫秒的多次运行用序号区分
  * @param directory 报告存放目录的绝对路径
  * @param suites 本次运行的套件列表
@@ -24,7 +35,7 @@ export async function openLocalReport(
 ): Promise<ILocalReport> {
 	await mkdir(directory, { recursive: true });
 	const scope: string = suites.length === EVAL_SUITES.length ? "all" : suites.join("+");
-	const stem: string = `${startedAt.toISOString().replaceAll(":", "-")}-${scope}`;
+	const stem: string = `${formatReportTime(startedAt, "filename")}-${scope}`;
 	for (let attempt: number = 0; ; attempt++) {
 		const suffix: string = attempt === 0 ? "" : `-${String(attempt)}`;
 		const path: string = join(directory, `${stem}${suffix}.md`);
@@ -57,7 +68,7 @@ export function formatReportHeader(suites: readonly TEvalSuite[], modelName: str
 		"# 本地评估报告",
 		"",
 		`- **模型** ${codeSpan(modelName)}`,
-		`- **开始时间** ${startedAt.toISOString()}`,
+		`- **开始时间** ${formatReportTime(startedAt, "header")}`,
 		`- **评估套件** ${suites.map(suiteLink).join(" · ")}`,
 		"- [汇总](#eval-summary)",
 		"",
