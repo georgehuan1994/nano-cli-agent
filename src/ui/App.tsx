@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { inspect } from "node:util";
 
 import { Laminar, observe } from "@lmnr-ai/lmnr";
-import type { ModelMessage } from "ai";
 import { Box, useApp } from "ink";
 import { type ReactElement, type RefObject, useEffect, useRef, useState } from "react";
 
+import { captureToolText, SessionHistory } from "../agent/context/sessionHistory.js";
 import { type IRunResult, runAgent, type TToolEvent } from "../agent/runAgent.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { Input } from "./components/Input.js";
@@ -26,30 +26,33 @@ import type { TState } from "./types.js";
  * @param value 工具事件中的原始值
  */
 function formatToolValue(value: unknown): string {
+	let formatted: string;
 	if (value instanceof Error) {
-		return value.message;
+		formatted = value.message;
+	} else if (typeof value === "string" && value !== "") {
+		formatted = value;
+	} else {
+		formatted = inspect(value, {
+			customInspect: false,
+			depth: Number.POSITIVE_INFINITY,
+			maxArrayLength: Number.POSITIVE_INFINITY,
+			maxStringLength: Number.POSITIVE_INFINITY,
+		});
 	}
 
-	return typeof value === "string" && value !== ""
-		? value
-		: inspect(value, {
-				customInspect: false,
-				depth: Number.POSITIVE_INFINITY,
-				maxArrayLength: Number.POSITIVE_INFINITY,
-				maxStringLength: Number.POSITIVE_INFINITY,
-			});
+	const captured: ReturnType<typeof captureToolText> = captureToolText(formatted);
+	return captured.truncated ? `${captured.text}\n[显示已截断]` : captured.text;
 }
 
 /**
  * 用最新的工具事件生成一条展示记录
  * @param event 工具调用的当前状态
- * @param isRunning 本轮请求是否仍在运行
  */
-function toToolMessage(event: TToolEvent, isRunning: boolean): IToolMessage {
+function toToolMessage(event: TToolEvent): IToolMessage {
 	const pending: IToolMessage = {
 		role: "tool",
 		name: event.toolName,
-		status: isRunning ? "执行中" : "未完成",
+		status: "执行中",
 		input: formatToolValue(event.input),
 	};
 	switch (event.type) {
@@ -70,18 +73,23 @@ function toToolMessage(event: TToolEvent, isRunning: boolean): IToolMessage {
 
 /**
  * 将当前工具状态写入本轮的最终展示记录
- * @param event 工具调用的最后一个事件
+ * @param message 该调用最后一次显示的状态
  */
-function toFinishedToolMessage(event: TToolEvent): IToolMessage {
-	return toToolMessage(event, false);
+function toFinishedToolMessage(message: IToolMessage): IToolMessage {
+	return message.status === "执行中" ? { ...message, status: "未完成" } : message;
 }
 
 /**
  * 渲染对话中仍可更新的工具记录
- * @param event 工具调用的最新事件
+ * @param entry 工具调用 ID 和已限制长度的显示记录
  */
-function renderLiveToolMessage(event: TToolEvent): ReactElement {
-	return <MessageView key={event.toolCallId} message={toToolMessage(event, true)} />;
+function renderLiveToolMessage([id, message]: [string, IToolMessage]): ReactElement {
+	return <MessageView key={id} message={message} />;
+}
+
+/** 为当前交互会话创建空档案 */
+function createSessionHistory(): SessionHistory {
+	return new SessionHistory();
 }
 
 /**
@@ -91,8 +99,8 @@ function renderLiveToolMessage(event: TToolEvent): ReactElement {
 export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 	const { exit }: ReturnType<typeof useApp> = useApp();
 
-	/** 对话历史 */
-	const history: RefObject<ModelMessage[]> = useRef<ModelMessage[]>([]);
+	/** 供 Agent 跨轮使用的会话档案 */
+	const [history]: TState<SessionHistory> = useState<SessionHistory>(createSessionHistory);
 	/** 当前活跃的请求控制器 */
 	const activeRequest: RefObject<AbortController | undefined> = useRef<AbortController>(undefined);
 
@@ -103,15 +111,27 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 	/** 当前正在流式生成的文本 */
 	const [streamingText, setStreamingText]: TState<string | undefined> = useState<string>();
 	/** 当前轮次各工具调用的最新事件，按调用顺序展示 */
-	const [toolEvents, setToolEvents]: TState<TToolEvent[]> = useState<TToolEvent[]>([]);
+	const [toolMessages, setToolMessages]: TState<[string, IToolMessage][]> = useState<[string, IToolMessage][]>([]);
 	/** 当前消息的 token 用量 */
 	const [usage, setUsage]: TState<ITokenUsageInfo | undefined> = useState<ITokenUsageInfo>();
 
-	useEffect((): (() => void) => {
-		return (): void => {
-			activeRequest.current?.abort(); // 组件卸载时中止当前活跃的请求
-		};
-	}, []);
+	/** 中止当前轮次并保留此前已完成的会话 */
+	function cancelTurn(): void {
+		activeRequest.current?.abort();
+	}
+
+	/** 在卸载时中止请求并解除其对界面状态的所有权 */
+	function bindRequestLifetime(): () => void {
+		/** 避免模型和工具在终端退出后继续执行 */
+		function dispose(): void {
+			activeRequest.current?.abort();
+			activeRequest.current = undefined;
+		}
+
+		return dispose;
+	}
+
+	useEffect(bindRequestLifetime, []);
 
 	/**
 	 * 将不再变化的消息追加到终端历史
@@ -158,8 +178,7 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 		appendInputHistory(prompt);
 		const controller: AbortController = new AbortController();
 		activeRequest.current = controller;
-		const nextHistory: ModelMessage[] = [...history.current, { role: "user", content: prompt }];
-		const turnTools: Map<string, TToolEvent> = new Map();
+		const turnTools: Map<string, IToolMessage> = new Map();
 		appendMessages({ role: "user", content: prompt });
 		setStreamingText("");
 
@@ -168,8 +187,8 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 		 * @param event 工具调用、结果或错误事件
 		 */
 		function handleToolEvent(event: TToolEvent): void {
-			turnTools.set(event.toolCallId, event);
-			setToolEvents([...turnTools.values()]);
+			turnTools.set(event.toolCallId, toToolMessage(event));
+			setToolMessages([...turnTools]);
 		}
 
 		/**
@@ -177,41 +196,59 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 		 * @param role 本轮答复的类型
 		 * @param content 本轮答复文本
 		 */
-		function appendTurnMessage(role: "assistant" | "error", content: string): void {
+		function appendTurnMessage(role: "assistant" | "error" | "cancelled", content: string): void {
 			appendMessages(...Array.from(turnTools.values(), toFinishedToolMessage), { role, content });
 		}
 
 		try {
-			// 运行代理并处理流式输出
-			const runTurn: () => Promise<IRunResult> = (): Promise<IRunResult> =>
-				runAgent(config, nextHistory, {
-					onToken: (token): void => {
-						setStreamingText((text): string => (text ?? "") + token);
-					},
+			/**
+			 * 将新 token 追加到当前显示的回复
+			 * @param token 本次流输出的文本
+			 */
+			function showToken(token: string): void {
+				/**
+				 * 合并流式更新并保留已经显示的文本
+				 * @param text 此前显示的回复
+				 */
+				function appendToken(text: string | undefined): string {
+					return (text ?? "") + token;
+				}
+
+				setStreamingText(appendToken);
+			}
+
+			/** 在当前会话运行一次可取消的对话 */
+			function runTurn(): Promise<IRunResult> {
+				return runAgent(config, history, prompt, {
+					onToken: showToken,
 					onToolEvent: handleToolEvent,
 					abortSignal: controller.signal,
 				});
+			}
 
 			// 通过 Laminar 观察运行结果（如果已初始化），否则直接运行
 			const result: IRunResult = Laminar.initialized()
 				? await observe({ name: "nano-cli-agent.turn", sessionId, ignoreInput: true, ignoreOutput: true }, runTurn)
 				: await runTurn();
 
-			if (controller.signal.aborted) {
+			if (activeRequest.current !== controller) {
 				return;
 			}
 
-			history.current = [...nextHistory, { role: "assistant", content: result.text }];
 			appendTurnMessage("assistant", result.text);
 			setUsage(result.usage);
 		} catch (error) {
-			if (!controller.signal.aborted) {
-				appendTurnMessage("error", error instanceof Error ? error.message : "请求失败，请重试。");
+			if (activeRequest.current === controller) {
+				if (controller.signal.aborted) {
+					appendTurnMessage("cancelled", "可以继续输入，先前的会话记录已保留。");
+				} else {
+					appendTurnMessage("error", error instanceof Error ? error.message : "请求失败，请重试。");
+				}
 			}
 		} finally {
-			activeRequest.current = undefined;
-			if (!controller.signal.aborted) {
-				setToolEvents([]);
+			if (activeRequest.current === controller) {
+				activeRequest.current = undefined;
+				setToolMessages([]);
 				setStreamingText(undefined);
 			}
 		}
@@ -220,12 +257,13 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 	return (
 		<Box flexDirection="column">
 			<MessageList model={config.modelName} messages={messages} />
-			{toolEvents.map(renderLiveToolMessage)}
+			{toolMessages.map(renderLiveToolMessage)}
 			{streamingText !== undefined && streamingText !== "" && (
 				<MessageView message={{ role: "assistant", content: streamingText }} />
 			)}
 			{streamingText === "" && <Spinner />}
 			<Input
+				onCancel={cancelTurn}
 				onSubmit={(prompt): void => {
 					void submit(prompt);
 				}}

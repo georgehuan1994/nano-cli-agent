@@ -1,6 +1,8 @@
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 
+import type { HistoryTurn } from "../context/sessionHistory.js";
+import { createHistoryTools } from "./history.js";
 import { createWebSearchTool } from "./webSearch.js";
 
 const timeTools: ToolSet = {
@@ -26,9 +28,15 @@ const timeTools: ToolSet = {
 };
 
 /**
- * 为本轮交互注册工具并绑定搜索所用的凭据
+ * 为本轮交互注册业务工具和会话回查工具
  * @param apiKey 网关与 DeepSeek Search API 共用的密钥
+ * @param turn 当前轮次可查询的会话档案
+ * @param pageLimit 历史工具读取一页时可用的码点数
  */
-export function createTools(apiKey: string): ToolSet {
-	return { ...timeTools, webSearch: createWebSearchTool(apiKey) };
+export function createTools(apiKey: string, turn?: HistoryTurn, pageLimit?: () => number): ToolSet {
+	return {
+		...timeTools,
+		webSearch: createWebSearchTool(apiKey),
+		...(turn === undefined ? {} : createHistoryTools(turn, pageLimit)),
+	};
 }

@@ -5,7 +5,7 @@ import type { ReactElement } from "react";
 
 interface ITextMessage {
 	/** 消息的来源或用途 */
-	role: "user" | "assistant" | "error";
+	role: "user" | "assistant" | "error" | "cancelled";
 	/** 要在终端显示的文本 */
 	content: string;
 }
@@ -48,6 +48,7 @@ const labels: Readonly<Record<ITextMessage["role"], IMessageLabel>> = {
 	user: { title: "你", color: "cyan" },
 	assistant: { title: "助手", color: "green" },
 	error: { title: "请求失败", color: "red" },
+	cancelled: { title: "已取消", color: "yellow" },
 };
 
 interface IToolValueProps {
@@ -131,7 +132,7 @@ export function MessageList({ model, messages }: IMessageListProps): ReactElemen
 				<Text bold color="cyan">
 					Nano CLI Agent · {stripVTControlCharacters(model)}
 				</Text>
-				<Text dimColor>Enter 发送 · exit、quit 或 Ctrl+C 退出</Text>
+				<Text dimColor>Enter 发送 · Esc 取消本轮 · exit、quit 或 Ctrl+C 退出</Text>
 			</Box>
 		);
 	}

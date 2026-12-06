@@ -4,6 +4,7 @@ import { test, type TestContext } from "node:test";
 import type { ModelMessage } from "ai";
 
 import type { IOpenAIConfig } from "../types.js";
+import { type HistoryTurn, SessionHistory } from "./context/sessionHistory.js";
 import { type IRunResult, runAgent, type TToolEvent } from "./runAgent.js";
 
 const config: IOpenAIConfig = {
@@ -22,12 +23,26 @@ interface IChatRequest {
 	tools?: unknown[];
 	/** 本步骤指定的工具选择策略 */
 	tool_choice?: string;
+	/** 模型请求是否使用流式响应 */
+	stream?: boolean;
 	/** 模型收到的对话及工具消息 */
 	messages: {
 		/** 消息的发送角色 */
 		role: string;
 		/** 工具结果关联的调用标识 */
 		tool_call_id?: string;
+		/** 助手请求执行的函数和参数 */
+		tool_calls?: {
+			/** 关联工具返回的标识 */
+			id: string;
+			/** 模型请求调用的函数 */
+			function: {
+				/** 注册的工具名 */
+				name: string;
+				/** 序列化的调用参数 */
+				arguments: string;
+			};
+		}[];
 		/** 工具消息中序列化的结果或错误 */
 		content: unknown;
 	}[];
@@ -55,11 +70,13 @@ function streamCompletion(delta: object, finishReason: string): Response {
  * @param context 为当前用例恢复 fetch 的测试上下文
  * @param searchReply 搜索服务返回的响应或请求处理函数
  * @param finalText 模型第二次生成的文本
+ * @param followUpReply 后续一轮使用的模型响应
  */
 function mockTurn(
 	context: TestContext,
 	searchReply: Response | ((request: Request) => Response),
 	finalText: string,
+	followUpReply?: Response,
 ): Request[] {
 	const requests: Request[] = [];
 	const call: object = {
@@ -73,6 +90,9 @@ function mockTurn(
 		searchReply,
 		streamCompletion({ role: "assistant", content: finalText }, "stop"),
 	];
+	if (followUpReply !== undefined) {
+		replies.push(followUpReply);
+	}
 
 	/**
 	 * 将每一次请求交给对应的模拟响应
@@ -112,7 +132,7 @@ async function readToolMessage(requests: Request[]): Promise<string> {
 	assert.equal(search.headers.get("Authorization"), `Bearer ${config.apiKey}`);
 	assert.equal(second.url, first.url);
 	const body: IChatRequest = await second.json() as IChatRequest;
-	assert.equal(body.tool_choice, "none");
+	assert.notEqual(body.tool_choice, "none");
 	const message: IChatRequest["messages"][number] | undefined = body.messages.at(-1);
 	assert.equal(message?.role, "tool");
 	assert.equal(message.tool_call_id, "search-1");
@@ -149,6 +169,44 @@ async function searchAndAnswer(context: TestContext): Promise<void> {
 }
 
 /**
+ * 验证用户追问时模型能看到先前答复未引用的搜索结果
+ * @param context 当前用例的 mock 上下文
+ */
+async function followUpOnSearch(context: TestContext): Promise<void> {
+	const session: SessionHistory = new SessionHistory();
+	const secondURL: string = "https://example.com/compatibility";
+	const firstAnswer: string = "已发布版本 8.7.6";
+	const followUp: string = "上次搜索第二条的 URL 是什么？";
+	const searchReply: Response = Response.json({ results: [
+		{ title: "发行说明", url: releaseURL, snippet: firstAnswer },
+		{ title: "兼容性说明", url: secondURL, snippet: "旧版本兼容" },
+	] });
+	const requests: Request[] = mockTurn(context, searchReply, firstAnswer, streamCompletion({
+		role: "assistant", content: secondURL,
+	}, "stop"));
+	const tokens: string[] = [];
+	const first: IRunResult = await runAgent(config, session, query, { onToken: tokens.push.bind(tokens) });
+	assert.equal(first.text, firstAnswer);
+	const second: IRunResult = await runAgent(config, session, followUp, { onToken: tokens.push.bind(tokens) });
+	assert.equal(second.text, secondURL);
+	assert.equal(requests.length, 4);
+	const request: Request | undefined = requests.at(-1);
+	assert.equal(request?.url, `${config.baseURL}/chat/completions`);
+	const body: IChatRequest = await request.json() as IChatRequest;
+	const [user, call, result, answer, question]: IChatRequest["messages"] = body.messages.slice(-5);
+	assert.deepEqual(user, { role: "user", content: query });
+	assert.equal(call?.role, "assistant");
+	assert.deepEqual(call.tool_calls, [{
+		id: "search-1", type: "function", function: { name: "webSearch", arguments: JSON.stringify({ query }) },
+	}]);
+	assert.equal(result?.role, "tool");
+	assert.equal(result.tool_call_id, "search-1");
+	assert.ok(typeof result.content === "string" && result.content.includes(secondURL));
+	assert.deepEqual(answer, { role: "assistant", content: firstAnswer });
+	assert.deepEqual(question, { role: "user", content: followUp });
+}
+
+/**
  * 验证搜索鉴权失败进入模型的第二步并保留错误事件
  * @param context 当前用例的 mock 上下文
  */
@@ -179,6 +237,7 @@ async function explainUnauthorizedSearch(context: TestContext): Promise<void> {
  */
 async function cancelDuringSearch(context: TestContext): Promise<void> {
 	const controller: AbortController = new AbortController();
+	const session: SessionHistory = new SessionHistory();
 
 	/**
 	 * 在搜索请求发出后模拟用户取消
@@ -192,16 +251,212 @@ async function cancelDuringSearch(context: TestContext): Promise<void> {
 
 	const requests: Request[] = mockTurn(context, abortSearch, "取消后不应生成答复");
 	const tokens: string[] = [];
-	await assert.rejects(runAgent(config, messages, {
+	await assert.rejects(runAgent(config, session, query, {
 		abortSignal: controller.signal,
 		onToken: tokens.push.bind(tokens),
 	}), /取消/);
 	assert.equal(requests.length, 2);
 	assert.equal(requests[1]?.url, searchURL);
 	assert.equal(requests[1].signal.aborted, true);
-	assert.deepEqual(tokens, []);
+	assert.equal(tokens.length, 0);
+
+	// 下一次提交复用同一会话，已取消的搜索和用户输入均不应出现在模型消息里
+	await runAgent(config, session, "重新开始", { onToken: tokens.push.bind(tokens) });
+	const next: Request | undefined = requests.at(-1);
+	assert.ok(next);
+	const body: IChatRequest = await next.json() as IChatRequest;
+	assert.ok(!JSON.stringify(body.messages).includes(query));
+	assert.ok(!JSON.stringify(body.messages).includes("search-1"));
+}
+
+interface IHistoryMatch {
+	/** 命中条目的稳定标识 */
+	id: string;
+	/** 匹配文本开头的码点位置 */
+	offset: number;
+}
+
+interface IHistoryToolResult {
+	/** 搜索工具按匹配顺序返回的条目 */
+	items?: IHistoryMatch[];
+	/** 本页内容 */
+	text?: string;
+	/** 有下一页时的码点位置 */
+	nextOffset?: number;
+}
+
+/**
+ * 生成模拟模型对本地历史工具的调用
+ * @param index 同一步并行调用的顺序
+ * @param id 关联工具结果的调用标识
+ * @param name 模型选择的工具名
+ * @param args 传给工具的参数
+ */
+function toolCall(index: number, id: string, name: string, args: object): object {
+	return { index, id, type: "function", function: { name, arguments: JSON.stringify(args) } };
+}
+
+/**
+ * 从实际发给网关的消息中获取指定工具结果
+ * @param body 当前请求的 Chat Completions 消息
+ * @param id 工具调用标识
+ */
+function toolResult(body: IChatRequest, id: string): IHistoryToolResult {
+	for (const message of body.messages) {
+		if (message.role === "tool" && message.tool_call_id === id) {
+			assert.ok(typeof message.content === "string");
+			return JSON.parse(message.content) as IHistoryToolResult;
+		}
+	}
+
+	return assert.fail(`未找到工具结果 ${id}`);
+}
+
+/**
+ * 模拟已归档的命令及其包含 Unicode 字符的长日志
+ * @param session 后续交互会复用的会话
+ * @param quote 用户最初给出的原话
+ * @param expected 供历史工具精确定位的断言
+ */
+function recordCommand(session: SessionHistory, quote: string, expected: string): void {
+	const turn: HistoryTurn = session.begin(quote);
+	const toolCallId: string = "command-1";
+	const toolName: string = "runCommand";
+	turn.stage([
+		{ role: "assistant", content: [{ type: "tool-call", toolCallId, toolName, input: { command: "pnpm test" } }] },
+		{ role: "tool", content: [{
+			type: "tool-result", toolCallId, toolName,
+			output: { type: "text", value: "通过 ✅\n".repeat(1_200) + expected },
+		}] },
+		{ role: "assistant", content: "有一条断言失败" },
+	]);
+	turn.commit({ summary: "", through: 0 });
+}
+
+/**
+ * 连续压缩后模拟模型检索原始用户消息并分两页找回命令输出
+ * @param context 当前用例的 mock 上下文
+ */
+async function recoverAfterCompaction(context: TestContext): Promise<void> {
+	const session: SessionHistory = new SessionHistory();
+	const limited: IOpenAIConfig = { ...config, contextWindow: 8_000 };
+	const quote: string = "校验规约：输出时保留原始徽标 🧪";
+	const prefix: string = "Expected:🔬";
+	const expected: string = `${prefix} actual:🧬`;
+	recordCommand(session, quote, expected);
+
+	const tokens: string[] = [];
+	const onToken: (value: string) => number = tokens.push.bind(tokens);
+	const filler: string = " mango".repeat(4_500);
+	const summary: string = "已完成先前的验证，具体日志和要求保存在会话档案";
+	const summaryTurns: Set<string> = new Set();
+	let currentInput: string = "";
+	let rejectSummary: boolean = false;
+	let recalling: boolean = false;
+	let recallSteps: number = 0;
+	let logID: string = "";
+
+	/**
+	 * 依次模拟定位记录、读取两条记录、续读长日志和给出最终答复
+	 * @param body 提交给模型的实际消息
+	 */
+	function recallResponse(body: IChatRequest): Response {
+		recallSteps++;
+		if (recallSteps === 1) {
+			const visible: string = JSON.stringify(body.messages);
+			assert.ok(visible.includes(summary));
+			assert.ok(!visible.includes(quote));
+			assert.ok(!visible.includes(expected));
+			assert.ok(!visible.includes("这轮摘要应失败"));
+			return streamCompletion({ role: "assistant", tool_calls: [
+				toolCall(0, "find-user", "searchHistory", { role: "user", query: "校验规约" }),
+				toolCall(1, "find-log", "searchHistory", { role: "tool", toolName: "runCommand", query: prefix }),
+			] }, "tool_calls");
+		}
+
+		if (recallSteps === 2) {
+			const user: IHistoryMatch | undefined = toolResult(body, "find-user").items?.[0];
+			const log: IHistoryMatch | undefined = toolResult(body, "find-log").items?.[0];
+			assert.ok(user && log && log.offset > 1_000);
+			logID = log.id;
+			return streamCompletion({ role: "assistant", tool_calls: [
+				toolCall(0, "read-user", "readHistoryItem", { id: user.id }),
+				toolCall(1, "read-log", "readHistoryItem", {
+					id: log.id, offset: log.offset, limit: Array.from(prefix).length,
+				}),
+			] }, "tool_calls");
+		}
+
+		if (recallSteps === 3) {
+			const user: IHistoryToolResult = toolResult(body, "read-user");
+			const log: IHistoryToolResult = toolResult(body, "read-log");
+			assert.ok(user.text?.includes(quote) === true);
+			assert.equal(log.text, prefix);
+			assert.ok(typeof log.nextOffset === "number");
+			return streamCompletion({ role: "assistant", tool_calls: [
+				toolCall(0, "read-more", "readHistoryItem", { id: logID, offset: log.nextOffset }),
+			] }, "tool_calls");
+		}
+
+		assert.equal(recallSteps, 4);
+		const page: IHistoryToolResult = toolResult(body, "read-more");
+		assert.ok(typeof page.text === "string");
+		assert.ok((prefix + page.text).includes(expected));
+		return streamCompletion({ role: "assistant", content: expected }, "stop");
+	}
+
+	/**
+	 * 分别模拟流式主模型与非流式摘要请求，并拦截意外的外部网络调用
+	 * @param input HTTP 请求目标
+	 * @param init HTTP 请求选项
+	 */
+	async function mockFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+		const request: Request = new Request(input, init);
+		assert.equal(request.url, `${config.baseURL}/chat/completions`);
+		const body: IChatRequest = await request.json() as IChatRequest;
+		if (body.stream === true) {
+			assert.equal(rejectSummary, false);
+			return recalling ? recallResponse(body) : streamCompletion({ role: "assistant", content: filler }, "stop");
+		}
+
+		assert.equal(body.tools?.length ?? 0, 0);
+		if (rejectSummary) {
+			return Response.json({ error: { message: "模拟摘要失败" } }, { status: 400 });
+		}
+
+		summaryTurns.add(currentInput);
+		return Response.json({
+			id: "summary", created: 1, model: config.modelName,
+			choices: [{ index: 0, message: { role: "assistant", content: summary }, finish_reason: "stop" }],
+			usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+		});
+	}
+
+	context.mock.method(globalThis, "fetch", mockFetch);
+	// 先用宽松预算写入完整历史，再让小窗口通过同一个网关生成摘要
+	await runAgent(config, session, "继续分析", { onToken });
+	const beforeFailure: HistoryTurn = session.begin([]);
+	rejectSummary = true;
+	await assert.rejects(runAgent(limited, session, "这轮摘要应失败", { onToken }), /摘要/);
+	const afterFailure: HistoryTurn = session.begin([]);
+	assert.deepEqual(afterFailure.entries, beforeFailure.entries);
+	assert.deepEqual(afterFailure.checkpoint, beforeFailure.checkpoint);
+	rejectSummary = false;
+	for (let iteration: number = 0; iteration < 4; iteration++) {
+		currentInput = `记录第 ${String(iteration)} 轮分析`;
+		await runAgent(limited, session, currentInput, { onToken });
+	}
+
+	recalling = true;
+	currentInput = "最早的约束原话和当时断言的期望值、实际值分别是什么？";
+	const answer: IRunResult = await runAgent(limited, session, currentInput, { onToken });
+	assert.ok(summaryTurns.size >= 2);
+	assert.equal(answer.text, expected);
+	assert.equal(recallSteps, 4);
 }
 
 void test("runAgent 将 webSearch 的版本和 URL 交回模型生成流式答复", searchAndAnswer);
+void test("runAgent 保留 webSearch 调用顺序和第二条 URL 供下一轮直接追问", followUpOnSearch);
 void test("runAgent 在 webSearch 返回 HTTP 401 后转发鉴权错误并继续答复", explainUnauthorizedSearch);
 void test("runAgent 在 webSearch 期间取消时中止本轮请求", cancelDuringSearch);
+void test("runAgent 连续压缩后能回查用户原话并通过 readHistoryItem 分页核对旧命令日志", recoverAfterCompaction);
