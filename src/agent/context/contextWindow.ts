@@ -370,9 +370,9 @@ export class ContextWindow {
 		}
 
 		const encoding: GptEncoding = this.encoding;
-		// 超过 80% 才尝试压缩，以 60% 为目标，给后续模型输出和工具结果留空间
+		// 超过 80% 才尝试压缩，以 25% 为目标，给后续模型输出和工具结果留空间
 		const high: number = Math.floor(size * 0.8);
-		const low: number = Math.floor(size * 0.6);
+		const low: number = Math.floor(size * 0.25);
 		const currentTurn: number = this.turn.currentTurn;
 
 		/**
@@ -451,10 +451,10 @@ export class ContextWindow {
 		let messages: ModelMessage[] = buildMessages(summary, suffix);
 		let total: number = measure(messages);
 
-		// 如果本次输入的估算 token 数超过窗口的 80%，先给新摘要预留空间，再找第一个能让剩余输入降到 60% 或以下的合法切点：
+		// 如果本次输入的估算 token 数超过窗口的 80%，先给新摘要预留空间，再找第一个能让剩余输入降到 25% 或以下的合法切点：
 		// - 旧轮次只能整轮压缩，切点在两轮之间
 		// - 本轮次只能在一组工具结果之后、下一条 assistant 消息之前切，避免把工具调用和结果拆开
-		// 如果所有合法切点都达不到 60%，就用最后一个合法切点；没有合法切点，through 就不动
+		// 如果所有合法切点都达不到 25%，就用最后一个合法切点；没有合法切点，through 就不动
 		if (total > high) {
 			const outputLimit: number = Math.max(1, Math.min(2048, Math.floor(size / 8),
 				high - pinnedWeight - 24));

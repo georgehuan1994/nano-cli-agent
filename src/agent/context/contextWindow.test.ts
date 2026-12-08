@@ -102,6 +102,36 @@ async function longToolTurn(): Promise<void> {
 
 void test("ContextWindow 在同一轮溢出时预览工具结果并按完整 tool 交互压缩", longToolTurn);
 
+/** 验证超过触发线后选用满足 25% 目标的最早切点 */
+async function compactToQuarter(): Promise<void> {
+	const model: MockLanguageModelV2 = summaryModel();
+	const history: ModelMessage[] = [
+		{ role: "user", content: "检查第一项" },
+		{ role: "assistant", content: " first".repeat(4_000) },
+		{ role: "user", content: "检查第二项" },
+		{ role: "assistant", content: " second".repeat(1_800) },
+		{ role: "user", content: "检查第三项" },
+	];
+	const turn: HistoryTurn = new SessionHistory().begin(history);
+	const window: ContextWindow = new ContextWindow({ ...config, contextWindow: 10_000 }, {}, model, turn);
+	assert.deepEqual(await window.prepare(), history);
+	assert.equal(model.doGenerateCalls.length, 0);
+
+	const recent: ModelMessage[] = [
+		{ role: "user", content: "检查第四项" },
+		{ role: "assistant", content: " fourth".repeat(600) },
+		{ role: "user", content: "继续检查" },
+	];
+	turn.stage([{ role: "assistant", content: " third".repeat(2_000) }, ...recent]);
+	assert.deepEqual(await window.prepare(), [
+		{ role: "assistant", content: "[历史会话摘要]\n保留用户的版本约束" },
+		...recent,
+	]);
+	assert.equal(window.checkpoint.through, 6);
+}
+
+void test("ContextWindow 超过 80% 后按 25% 的 token 目标保留近期轮次", compactToQuarter);
+
 /** 验证合并失败时仍可从先前的检查点重试 */
 async function emptySummary(): Promise<void> {
 	const model: MockLanguageModelV2 = new MockLanguageModelV2({
