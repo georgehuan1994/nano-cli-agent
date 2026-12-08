@@ -244,6 +244,7 @@ export class ContextWindow {
 	 * 估算一条结构化消息，避免重复编码仍在当前窗口中的工具输出
 	 * @param message 模型可见的消息和工具调用字段
 	 * @param encoding 当前模型的本地编码器
+	 * @returns 估算的消息权重（码点数）
 	 */
 	private weight(message: ModelMessage, encoding: GptEncoding): number {
 		let weight: number | undefined = this.weights.get(message);
@@ -375,26 +376,20 @@ export class ContextWindow {
 		const low: number = Math.floor(size * 0.25);
 		const currentTurn: number = this.turn.currentTurn;
 
-		/**
-		 * 找到本轮需要持续保留的用户请求
-		 * @param entry 按原始顺序排列的档案消息
-		 */
-		function isQuestion(entry: IHistoryEntry): boolean {
-			return entry.turn === currentTurn && entry.message.role === "user";
-		}
-
-		const question: IHistoryEntry | undefined = entries.find(isQuestion);
+		// 找到本轮需要持续保留的用户请求
+		const currentUserRequest: IHistoryEntry | undefined = entries.find((e: IHistoryEntry): boolean =>
+			e.turn === currentTurn && e.message.role === "user");
 
 		/**
 		 * 保留显式 system 指令和本轮原始问题
 		 * @param entry 待检查的归档消息
 		 */
-		function isPinned(entry: IHistoryEntry): boolean {
-			return entry === question || entry.message.role === "system";
+		function isCurrentRequestOrSystem(entry: IHistoryEntry): boolean {
+			return entry === currentUserRequest || entry.message.role === "system";
 		}
 
-		const pinned: IHistoryEntry[] = entries.filter(isPinned);
 		let pinnedWeight: number = this.fixedTokens;
+		const pinned: IHistoryEntry[] = entries.filter(isCurrentRequestOrSystem);
 		for (const entry of pinned) {
 			pinnedWeight += this.weight(entry.message, encoding);
 		}
@@ -427,8 +422,8 @@ export class ContextWindow {
 				result.push(summaryMessage(historySummary));
 			}
 
-			if (question !== undefined && !uncoveredEntries.includes(question)) {
-				result.push(question.message);
+			if (currentUserRequest !== undefined && !uncoveredEntries.includes(currentUserRequest)) {
+				result.push(currentUserRequest.message);
 			}
 
 			return filterCompatibleMessages([...result, ...uncoveredEntries.map(messageOf)]);
@@ -461,7 +456,7 @@ export class ContextWindow {
 			// 先按摘要的最大长度预留空间，再估算还要用摘要代替多少旧消息
 			let remaining: number = pinnedWeight + outputLimit + 16;
 			for (const entry of suffix) {
-				if (!isPinned(entry)) {
+				if (!isCurrentRequestOrSystem(entry)) {
 					remaining += this.weight(entry.message, encoding);
 				}
 			}
@@ -474,7 +469,7 @@ export class ContextWindow {
 					break;
 				}
 
-				if (!isPinned(entry)) {
+				if (!isCurrentRequestOrSystem(entry)) {
 					remaining -= this.weight(entry.message, encoding);
 				}
 

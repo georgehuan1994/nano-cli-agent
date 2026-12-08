@@ -113,6 +113,8 @@ export async function runAgent(
 		// 历史工具从 turn 回查原始记录；ContextWindow 只决定这一次请求要发哪些消息
 		const tools: ToolSet = createTools(config.apiKey, turn, pageLimit);
 		const context: ContextWindow = new ContextWindow(config, tools, model, turn, abortSignal, recordUsage);
+
+		// 开始循环处理每一步模型请求
 		for (;;) {
 			abortSignal?.throwIfAborted();
 
@@ -153,14 +155,18 @@ export async function runAgent(
 				}
 			}
 
-			const { messages: generated }: Awaited<typeof result.response> = await result.response;
+			const { messages: responseMessages }: Awaited<typeof result.response> = await result.response;
+
 			const stepUsage: LanguageModelUsage = await result.usage;
 			recordUsage(stepUsage);
+
 			abortSignal?.throwIfAborted();
+
 			// SDK 已执行本地工具，并把调用和结果放在消息里，先存入本轮供下一步使用
-			turn.stage(generated);
+			turn.stage(responseMessages);
+
 			// 最后一条是工具结果时，模型还没看过它，回到 prepare 再组装一次输入
-			if (generated.at(-1)?.role === "tool") {
+			if (responseMessages.at(-1)?.role === "tool") {
 				continue;
 			}
 
@@ -169,8 +175,9 @@ export async function runAgent(
 				break;
 			}
 
-			// 最终答复有效才一起写回本轮消息和摘要，失败或取消不会提交暂存内容
 			abortSignal?.throwIfAborted();
+
+			// 最终答复有效才一起写回本轮消息和摘要，失败或取消不会提交暂存内容
 			turn.commit(context.checkpoint);
 			return { text, usage: { ...usage, contextTokens: stepUsage.totalTokens } };
 		}

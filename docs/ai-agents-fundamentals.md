@@ -57,11 +57,9 @@
 
 工具调用（tool calling）是 LLM 与外部世界交互的机制。模型可以要求系统执行函数、获取最新信息或访问外部资源。
 
-### 定义一个工具需要哪三个主要组件？
+### 工具定义包含哪些信息？
 
-1. 工具描述（tool description）：说明工具的功能和适用场景。
-2. 输入结构（input schema）：定义函数接受的参数及其类型。
-3. 执行函数（`execute`）：工具被选中时实际执行的函数。
+模型通过注册名、用途描述和输入 schema 选择工具并构造参数。应用可以在 AI SDK 中提供 `execute` 处理调用，也可以只声明工具，由其他组件执行，或像选择评估一样只观察模型的调用。schema 校验参数结构，是否允许执行由应用的策略和授权流程决定。 [AI SDK v5 工具调用](https://ai-sdk.dev/v5/docs/ai-sdk-core/tools-and-tool-calling)
 
 ### 当 LLM 决定使用工具时，系统如何处理？
 
@@ -246,12 +244,9 @@ $$
 
 一次用户提问可以触发多次模型请求。例如，先定位历史记录，再读取两页日志，最后给出答复。每一步的工具调用和结果都按顺序加入本轮历史；整轮成功后，这些消息连同最终答复一起保存在会话里。下一次用户追问时，Agent 就能利用上一轮的工具结果。
 
-### 在 agent 循环的一次迭代中，LLM 可以给出哪两种可能的响应？
+### 一次模型请求可以产生多少个工具调用？
 
-在一次迭代中，LLM 可以给出两种可能的响应：
-
-1. 工具调用请求：模型希望调用某个工具，返回的 `assistant` 消息包含工具调用信息。
-2. 最终答复：模型直接给出答复，不请求更多工具。
+一次模型请求可以返回文本和零个、一个或多个工具调用。流式传回的参数片段可用于展示进度，执行器收到完整参数并通过校验和授权后，才启动对应操作。应用用 `toolCallId` 把并行返回的结果与原调用配对。 [AI SDK v5 工具调用](https://ai-sdk.dev/v5/docs/ai-sdk-core/tools-and-tool-calling)
 
 ### 智能体循环什么时候停止？
 
@@ -323,9 +318,9 @@ $$
 3. 列出目录（listFiles）：获取指定目录下的文件和子目录列表。
 4. 删除文件或目录（deleteFile）：移除指定路径的文件或目录。
 
-### 在 AI agent 开发中，函数调用与原生工具的关键区别是什么？
+### 怎样判断工具由谁执行？
 
-函数调用在你自己的基础设施（你的机器或服务器）上执行代码，而原生工具在提供商的基础设施（如 OpenAI 的服务器）上运行。使用函数调用时，你需要自行编写和维护这些函数。使用原生工具时，提供商执行相应功能并返回结果，类似于向其服务发起 API 调用。
+工具的定义方和执行方可以不同。客户端工具由应用运行，应用负责权限和结果回传。服务端工具由模型提供商运行。Anthropic 定义的 API Bash 工具仍由客户端实现，Code Execution 则由 Anthropic 的容器执行。OpenAI 的 Shell 工具也同时支持客户端执行和托管执行。 [Claude 工具文档](https://platform.claude.com/docs/en/agents-and-tools/tool-use/overview) · [OpenAI Shell](https://developers.openai.com/api/docs/guides/tools-shell)
 
 ### 在 LLM 和网络搜索的语境中，什么是“grounding”？
 
@@ -396,27 +391,101 @@ RAG 将内容转换为嵌入（以十进制数字数组表示的多维向量）�
 
 ## Shell & Code Execution
 
-### 哪三个基础工具能让智能体在计算机上执行几乎任何任务？
+### Shell 如何让智能体完成反馈闭环？
 
-文件系统访问、终端/Shell 访问和互联网访问。借助这三个工具，智能体几乎可以执行工程师能够完成的任何虚拟任务。
+文件工具让 Agent 定位、读取和修改目标。Shell 让它用当前环境的工具链验证修改。比如先编辑一个函数，再运行 `pnpm test`，读到失败的断言后修正实现。相同的闭环也适用于整理目录、转换文档和批量处理数据。为读文件、搜索和编辑提供结构化工具，可以直接表达意图和目标路径。涉及管道、项目脚本或现有 CLI 时，再用 Shell。
 
-### 在构建编码代理时，除了文件系统访问权限之外，再赋予代理 shell 访问权限有什么优势？
+```mermaid
+flowchart LR
+    Model["模型生成工具调用"] --> Policy["宿主校验参数和权限"]
+    Policy --> Runner["本机执行器启动进程"]
+    Runner --> UI["终端界面显示增量输出"]
+    Runner --> Result["结构化结果或执行会话 ID"]
+    Result --> Model
+```
 
-Shell 访问权限使代理能够自主完成反馈闭环。它可以修改代码、运行 lint 命令检查错误、启动服务器以验证其运行无错误，并根据结果进行修正——整个过程无需用户在每一步进行干预。
+应用端的 `execute` 函数源码不会随工具声明自动发送给模型。执行端需要把可用于下一步决策的事实写入结果，比如实际 shell、工作目录、退出码、截断状态或会话 ID。文件内容、网页和命令输出都可能带有指令形状的文本，权限决定应来自用户或宿主策略。 [AI SDK v5 工具调用](https://ai-sdk.dev/v5/docs/ai-sdk-core/tools-and-tool-calling)
 
-### 让 LLM 访问终端命令有哪些主要安全风险？
+### 「代码执行」可能指什么？
 
-主要风险包括：执行破坏性命令（如 rm -rf 或删除数据库表）、陷入可能损坏系统的无限循环、泄露环境变量或 bash 配置文件中的敏感信息，以及如果 agent 拥有 sudo/管理员权限，可能会危及受保护的系统资源。
+| 能力 | 执行方式 | 适用场景 |
+| --- | --- | --- |
+| 工作区 Shell | CLI 启动 PowerShell、Bash 等 shell，由 shell 解释命令文本。 | 运行构建、Git、测试、管道和已有项目脚本。 [Codex Shell 设计](https://openai.com/index/inside-the-codex-sandbox/#how-the-harness-leverages-the-sandbox) |
+| 本地脚本执行 | Agent 将源码保存为脚本，执行器直接以程序路径和 `argv` 启动本机解释器。Shell 字符不会在启动层被解释，程序仍受执行环境的权限约束。 | 临时运行 Python 或 JavaScript，复用同一套输出、超时与取消。 [Node.js 子进程](https://nodejs.org/api/child_process.html) |
+| 托管解释器 | 提供商准备容器，接收输入文件并返回输出或制品。 | 分析上传的数据、生成图表或文件。 [OpenAI Code Interpreter](https://developers.openai.com/api/docs/guides/tools-code-interpreter) · [Claude API Code Execution](https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool) |
+| Code Mode | 模型生成 JavaScript 来编排已经注册的工具。比如并行读十个文件，在脚本内筛选后只把相关行交回模型。脚本能调用哪些工具由宿主决定。 | 减少多步工具调用的模型往返和中间结果。 [Claude Code Mode](https://code.claude.com/docs/en/code-mode) · [Codex Code Mode 运行时](https://github.com/openai/codex/blob/main/codex-rs/code-mode-runtime/src/runtime/globals.rs) |
 
-### 赋予智能体执行命令能力的两种主要方法是什么？
+本地执行与模型推理可以分别部署。CLI 可以保留模型网关，同时把命令和脚本留在用户自己的机器上。仍要明确哪些输出被送回模型、保存为会话记录或记录到遥测服务。本地模型是另一项选择，采用时要单独验证工具调用和结果回传。
 
-1. 为智能体提供一个直接执行终端/shell 命令的工具；
-2. 赋予智能体执行自身代码的能力。
+### 成熟 CLI 怎样组织命令和后台进程？
 
-这两种方法相似但并不相同，且可以同时实现。
+| 产品 | 命令接口和状态 | 输出与 Windows 行为 |
+| --- | --- | --- |
+| Pi | 内置命令使用独立的非交互进程，适合启动后等待结束的一次性调用。 | Windows 默认可解析 Git Bash，也提供 PowerShell 工具。执行继承启动账户的权限，隔离由外部环境提供。 [Windows 文档](https://docs.pi.dev/latest/windows) · [安全模型](https://docs.pi.dev/latest/security) |
+| DeepSeek Harness（DSH） | `pwsh` 和 `bash` 将命令交给独立执行器。长命令可登记为任务，通过 `job_output`、`job_list` 和 `job_kill` 管理。持久 PowerShell 和交互式终端有专门的工具。 | Windows 的普通进程由 Job Object 管理，受限执行器另行应用 ACL 策略。 [PowerShell 工具](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/shell/tool-pwsh/README.md) · [任务工具](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/jobs/tool-jobs/README.md) · [本地子进程](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/subprocess/subprocess-local/README.md) |
+| Codex CLI | `exec_command` 在等待窗口内返回退出结果，仍在运行时返回 `session_id`。`write_stdin` 可轮询输出，也可向支持输入的进程写入内容。 | 同一个入口可以使用普通管道或显式请求 PTY。进程管理与操作系统隔离分层。 [Shell 工具定义](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/shell_spec.rs) · [进程管理器](https://github.com/openai/codex/blob/main/codex-rs/core/src/unified_exec/process_manager.rs) |
+| Claude Code | Bash 使用独立的非交互进程，成功的前台调用可在符合条件时保留工作目录。长任务可以显式后台运行，在特定配置中前台超时也会转后台。 | 运行时将输出写入工作文件，短结果直接返回，部分长结果提供预览和路径。也有原生 PowerShell 工具。 [Bash 行为](https://code.claude.com/docs/en/tools-reference#bash-tool-behavior) · [PowerShell 工具](https://code.claude.com/docs/en/tools-reference#powershell-tool) |
 
-### 在使用具有终端访问权限的智能体时，用什么安全类比来描述适当的监督程度？
+一次性工具的接口最小。任务式接口让模型显式控制后台运行，并可以用同一组查询工具管理多种任务。可续接进程接口让模型从短命令自然过渡到长任务，代价是要管理会话归属、输出游标和可靠的进程回收。
 
-使用了自动驾驶汽车的类比——正如即使汽车在自动驾驶，驾驶员也必须留在驾驶座上、保持注意力并随时准备接管控制一样，用户也应主动监控具有终端访问权限的智能体，即使它能够自主执行任务。
+### 命令结束、等待结束和输出结束有什么区别？
+
+- **等待窗口**决定本次工具调用何时返回。如果窗口结束时进程还在运行，可以返回会话 ID 和已收集的输出。
+- **执行期限**决定何时请求终止进程。默认是否设硬超时、后台任务可以存活多久，都要单独定义。
+- **输出预算**决定保留和回传多少数据。达到上限后仍需排空管道，避免进程被未读取的输出阻塞。模型可按游标读取增量，界面可以独立查看同一段输出。
+- **进程退出与进程树清理**是不同的事件。根进程退出后，继承管道的后代仍可能输出。停止操作应等待后端确认，结果应区分退出、启动失败、超时、取消和权限拒绝。取消也不会撤销已落盘的改动。 [Node.js 子进程事件](https://nodejs.org/api/child_process.html#event-close) · [DSH 子进程契约](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/subprocess.md)
+
+### 普通管道、PTY 和 TUI 各解决什么问题？
+
+普通管道适合批处理，可以分别采集 stdout 和 stderr。PTY（伪终端）让程序感知终端，接收键盘输入、Ctrl+C 和窗口尺寸变化。Windows 的 PTY 接口叫 ConPTY。启动开发服务器或等待构建可以直接用管道。运行交互式调试器时，程序通常需要 PTY。
+
+TUI 负责用户看到的对话、输入框、审批和进程列表。Codex CLI 使用 Rust 的 Ratatui、Crossterm 和自有终端渲染逻辑。本项目选用 TypeScript 的 OpenTUI Core 保持现有应用结构，并用 node-pty 提供子进程端的 ConPTY。OpenTUI 的嵌入式终端解析子进程 VT 输出，并将聚焦时的键盘输入交给 PTY。普通文本日志仍由界面控件渲染。 [Codex TUI 源码](https://github.com/openai/codex/blob/main/codex-rs/tui/src/tui.rs) · [OpenTUI 嵌入式终端](https://opentui.com/docs/components/embedded-terminal/) · [node-pty](https://github.com/microsoft/node-pty)
+
+全屏界面由应用维护对话的滚动区域，便于同时显示审批和运行中的进程。内联界面可以把已完成的对话写入外层终端的滚动历史，并保留底部输入区，但调整窗口宽度和重绘时需要额外处理。OpenTUI 提供全屏与 `split-footer` 两种对应的渲染模式。本项目计划首发全屏，重点验证 Windows Terminal 和 VS Code 集成终端中的中文输入、多行粘贴和退出恢复。 [OpenTUI 渲染模式](https://opentui.com/docs/core-concepts/renderer/#choose-a-screen-mode) · [Codex 历史插入源码](https://github.com/openai/codex/blob/main/codex-rs/tui/src/insert_history.rs)
 
 ## Sandboxed Execution
+
+### 批准、工作目录、进程管理和沙箱各约束什么？
+
+| 机制 | 作用 |
+| --- | --- |
+| 参数校验和审批 | 校验工具请求，决定是否按所申请的权限启动。 |
+| 工作目录 `cwd` | 决定命令解析相对路径的起点。文件系统访问由进程权限与执行策略决定。 |
+| 进程树管理 | 跟踪、取消并回收该命令拥有的进程。Windows Job Object 可以统一管理一组进程。 |
+| 沙箱 | 在进程实际访问资源时执行约束。文件读取、写入、网络和资源配额都需要各自的实施机制。 |
+
+这些控制可以组合。例如，用户批准运行构建，执行器用工作区权限启动命令，系统检查它的写入，Job Object 负责在取消后回收进程树。把模型凭据排除在子进程环境之外可以减少一类泄露途径，工作区内的 `.env` 文件仍由文件读取权限控制。 [Codex 权限与沙箱](https://openai.com/index/inside-the-codex-sandbox/) · [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+
+### 本机写入限制、容器、VM 和语言运行时怎样选？
+
+| 方案 | 取舍 |
+| --- | --- |
+| 本机操作系统约束 | 直接利用现有工具链和工作副本。macOS 可用 Seatbelt，Linux 可用 bubblewrap 等机制，Windows 需要自己的后端。要分别核对每个平台对文件和网络的保证。 [Codex 沙箱实现](https://openai.com/index/inside-the-codex-sandbox/#codex-sandbox-implementation) · [Claude 沙箱](https://code.claude.com/docs/en/sandboxing#os-level-enforcement) |
+| WSL2 或自托管 Linux 容器 | 适合 Linux 项目和可复现的工具链。WSL2 提供 Linux 执行环境，文件挂载、Windows 互操作和网络仍需按目标权限配置。容器的挂载和控制 socket 决定它能触及哪些宿主资源。 [WSL 配置](https://learn.microsoft.com/en-us/windows/wsl/wsl-config) · [Docker 安全模型](https://docs.docker.com/engine/security/) |
+| 独立 VM 加隔离副本 | 在来宾系统安装工具并处理副本，通过受控回写带回改动。可以收紧宿主文件和网络的暴露范围，代价是多维护一份运行环境。 [Windows Sandbox 配置](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file) |
+| 语言运行时 | 适合局限在特定语言和开放接口里的任务，例如 Code Mode 的工具编排。隔离能力取决于宿主暴露的接口和外层约束。Node.js 明确要求用其他机制隔离不受信任的代码。 [Node.js `vm` 文档](https://nodejs.org/api/vm.html) |
+
+### 原生 Windows 能复用哪些执行组件？
+
+- `codex sandbox` 可以让其他程序本地运行受约束的命令。Codex App Server 另有沙箱命令执行协议，可通过标准流连接。接入者需要维护 Codex 二进制和对应的协议版本。 [Codex 沙箱复用](https://openai.com/index/inside-the-codex-sandbox/#using-the-codex-sandbox-command) · [Codex App Server](https://learn.chatgpt.com/docs/app-server#command-execution)
+- Microsoft Execution Containers（MXC）提供 Node SDK，适合直接集成 Windows 原生隔离。采用前要探测当前 Windows 构建、SDK 和 Node 的组合，尤其要验证标准流和 PTY。 [MXC Node SDK](https://github.com/microsoft/mxc/blob/main/sdk/node/README.md)
+- DSH 的 `AclSandbox` 可由其他 Node 程序直接调用。它负责初始化和执行写入约束。Agent 可以另行实现命令接口、审批和输出策略，保留对执行生命周期的控制。 [DSH Windows ACL API](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sandbox/sandbox-windows-acl/README.md#direct-api)
+
+### DSH 的 Windows 工作区限制有哪些边界？
+
+DSH 的受限后端组合了受限令牌、NTFS ACL 和 Low 完整性标签。它将 Windows 模式标记为部分写入隔离。宿主文件读取、联网和进程可见性仍受原有权限控制，NTFS 硬链接共享底层文件对象，存在路径边界的例外。工作区 ACL 和标签可以在进程退出后保留。上游的私有临时目录是单独授权，本项目计划使用工作区内临时目录。 [DSH Windows ACL 后端](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sandbox/sandbox-windows-acl/README.md#verified-boundaries)
+
+需要在工作区外安装工具或修改文件时，审批界面应展示实际命令或文件操作、工作目录和理由。一次批准用于当前操作，会话批准可用于后续工具请求，撤销时恢复工作区模式并处理还在运行的本机权限进程。已有命令的权限在启动时确定。对于单次批准启动的本机权限 PTY，之后由模型发送的输入是新的操作。Windows 管理员权限继续由 UAC 管理。 [DSH 单次授权](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sandbox/sandbox/README.md#denied-calls-and-escalation) · [Codex 终端输入审批](https://github.com/openai/codex/blob/main/codex-rs/core/src/unified_exec/stdin_approval.rs) · [Windows UAC](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/how-it-works)
+
+## 本项目的执行方案取舍
+
+| 决策问题 | 讨论过的路线 | 选定方案与原因 |
+| --- | --- | --- |
+| 执行在哪里发生？ | 托管执行 API、自托管容器、本机执行、复用其他 Agent CLI。 | Windows 原生执行，沿用本机 PowerShell、文件和工具链。现有模型网关继续负责推理。复用 DSH 的执行组件，以 Codex CLI 作为接口与交互参考。未来通过执行后端适配 macOS 和 Linux。 |
+| 默认允许改哪些文件？ | 直接使用本机权限、在原目录约束写入、隔离副本后审查回写。 | 启动目录就是工作区，默认启用 DSH 式写入约束。选择直接操作原目录以保留工作流，并接受 ACL 和完整性标签的持久变化及部分隔离边界。用户可显式使用本机权限。 |
+| 工作中需要扩大权限怎么办？ | 启动另一会话、单次批准、批准后用于当前会话。 | 同一界面提供「仅允许本次」「允许本会话」「拒绝」。安装器可以在启动前申请，用户可恢复工作区权限。同一会话的结果和上下文仍可继续使用。 |
+| 怎样重构 `runCommand`？ | Pi 式一次性调用、DSH 式命令加显式任务、Codex 式可续接进程。 | 选 Codex 式交互。`execCommand` 统一启动短命令和长进程，`writeStdin` 续读或写入，列表和停止工具管理会话。`runCode` 走相同的执行层，结构化文件工具专注路径和编辑。 |
+| 怎样替换 Ink？ | 保留或扩展 Ink、用 Rust Ratatui 写薄前端、用 OpenTUI 保留 TypeScript。 | 选 OpenTUI Core 与 node-pty。Ratatui 路线需要单独维护 Rust 产物和与 Agent 的进程协议。OpenTUI 支持继续用 TypeScript 和 Node，只需升级到 Node 26.4 及以上并为交互入口准备 FFI。相比保留 Node 24 再加 Bun 前端，我们选用单一 Node 运行时。 [OpenTUI 运行时支持](https://opentui.com/docs/getting-started/runtime-support/) |
+| 受限模式也开放 PTY 吗？ | 两种权限模式都接 PTY，或先验证本机权限模式的 ConPTY。 | 首版在本机权限模式开放 PTY，默认受限模式先提供可续接管道。受限 PTY 要额外验证受限令牌、终端启动方式和后代进程回收的组合。 |
+
+当前交互工具注册表还未注册真实 Shell。单轮 `shell-tools` 目前只评估是否选择 `runCommand`，多轮评估使用内存工作区模拟 `ls` 和 `cat`。迁移后，选择评估应检验模型能否在 Shell、文件工具和直接回答之间正确路由。模拟评估检验多步行为，Windows 本机集成测试检验真实写入、权限审批、输出截断、PTY 和进程回收。执行契约、依赖验证和每个阶段的完成条件见实施计划。 [当前工具注册表](../src/agent/tools/registry.ts) · [现有评估说明](../README.md#运行评估) · [分阶段实施计划](local-execution-implementation-plan.md)
