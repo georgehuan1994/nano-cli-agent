@@ -67,8 +67,8 @@ interface IReadPage extends THistoryMetadata {
 const surrogatePair: RegExp = /[\u{10000}-\u{10FFFF}]/u;
 
 /**
- * 从当前事务中按最新顺序遍历可读取的分段
- * @param entries 包含已提交和暂存消息的有序档案
+ * 从最新一条消息开始遍历可读分段，查的是会话档案，不是模型收到的消息列表
+ * @param entries 包含已提交和暂存消息的档案，包含被摘要覆盖的记录
  */
 function* recentItems(entries: readonly IHistoryEntry[]): Generator<IHistoryItem> {
 	for (let index: number = entries.length - 1; index >= 0; index--) {
@@ -143,7 +143,8 @@ function matchOffset(item: IHistoryItem, input: ISearchInput): number {
 }
 
 /**
- * 分页检索原始业务记录，跳过历史工具生成的引用副本
+ * 先用原文筛出匹配条目，只返回短预览、记录 ID 和命中位置
+ * 跳过历史工具自己生成的副本，避免把同一段原文重复列为来源
  * @param turn 提供稳定消息顺序的当前轮次
  * @param input 文本、角色、工具及游标条件
  * @param budget 所有预览合计可返回的最大码点数
@@ -184,7 +185,7 @@ export function searchHistory(turn: HistoryTurn, input: ISearchInput, budget: nu
 }
 
 /**
- * 按稳定编号定位原文并返回一页
+ * 用摘要、工具预览或搜索结果里的 ID 找回档案中的原文，再按预算返回一页
  * @param turn 包含当前可读取消息的轮次
  * @param input 记录 ID 与请求的码点区间
  * @param budget 当前上下文允许的最大返回长度，单位为码点
@@ -201,9 +202,10 @@ export function readHistoryItem(turn: HistoryTurn, input: IReadInput, budget: nu
 }
 
 /**
- * 创建共享本轮工作档案的本地只读工具
+ * 把回查工具绑定到本轮档案，让 SDK 可以执行模型发出的工具调用
+ * 回查结果和其他工具结果一样，在下一步跟随消息一起交给模型
  * @param turn 绑定到工具生命周期的当前轮次
- * @param pageLimit 依据当前模型窗口计算的可用返回长度
+ * @param pageLimit 执行回查时取得当前步骤的返回长度上限
  */
 export function createHistoryTools(turn: HistoryTurn, pageLimit?: () => number): ToolSet {
 	/**

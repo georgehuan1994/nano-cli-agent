@@ -28,10 +28,10 @@ const timeTools: ToolSet = {
 };
 
 /**
- * 为本轮交互注册业务工具和会话回查工具
+ * 为模型提供业务工具，有会话档案时再附上搜索和回读工具
  * @param apiKey 网关与 DeepSeek Search API 共用的密钥
- * @param turn 当前轮次可查询的会话档案
- * @param pageLimit 历史工具读取一页时可用的码点数
+ * @param turn 当前轮次的档案，包含历轮记录和本轮已暂存的消息
+ * @param pageLimit 在回查工具执行时读取当前步骤允许的返回码点数
  */
 export function createTools(apiKey: string, turn?: HistoryTurn, pageLimit?: () => number): ToolSet {
 	return {

@@ -46,14 +46,24 @@ function addTokens(previous: number | undefined, current: number | undefined): n
 	return current === undefined ? previous : (previous ?? 0) + current;
 }
 
-type TTurnArguments = [messages: ModelMessage[], options: IRunOptions]
-	| [session: SessionHistory, prompt: string, options: IRunOptions];
+type TMessageTurnArguments = [messages: ModelMessage[], options: IRunOptions];
+type TSessionTurnArguments = [session: SessionHistory, prompt: string, options: IRunOptions];
+type TTurnArguments = TMessageTurnArguments | TSessionTurnArguments;
+
+/**
+ * 区分传入已有会话和直接传入消息数组的调用，不判断会话是否已有历史
+ * @param args 本轮输入和运行选项
+ */
+function usesSession(args: TTurnArguments): args is TSessionTurnArguments {
+	return args[0] instanceof SessionHistory;
+}
 
 /** 流错误由消费 fullStream 的调用方处理 */
 function handleStreamError(): void {}
 
 /**
- * 在会话中运行一个用户轮次，或使用调用方提供的消息运行独立轮次
+ * 完成一条用户请求，有工具结果就带着它再问模型，直到拿到最终答复
+ * 一轮可以包含多个模型步骤，只有整轮成功才把原始消息和摘要写回会话
  * @param config OpenAI 配置
  * @param args 会话与本轮输入或独立消息数组，以及流式回调与取消信号
  * @returns 最终答复及本轮用量
@@ -62,10 +72,20 @@ export async function runAgent(
 	config: IOpenAIConfig,
 	...args: TTurnArguments
 ): Promise<IRunResult> {
-	const turn: HistoryTurn = args.length === 3
-		? args[0].begin(args[1])
-		: new SessionHistory().begin(filterCompatibleMessages(args[0]));
-	const options: IRunOptions = args.length === 3 ? args[2] : args[1];
+	let turn: HistoryTurn;
+	let options: IRunOptions;
+
+	// 有会话时直接在原会话上开启本轮；传入消息数组时则创建临时会话
+	if (usesSession(args)) {
+		const [session, prompt, runOptions]: TSessionTurnArguments = args;
+		turn = session.begin(prompt);
+		options = runOptions;
+	} else {
+		const [messages, runOptions]: TMessageTurnArguments = args;
+		turn = new SessionHistory().begin(filterCompatibleMessages(messages));
+		options = runOptions;
+	}
+
 	const { abortSignal }: IRunOptions = options;
 	const usage: ITokenUsageInfo = {
 		inputTokens: undefined, outputTokens: undefined, totalTokens: undefined, contextTokens: undefined,
@@ -84,16 +104,21 @@ export async function runAgent(
 	try {
 		const model: LanguageModel = createOpenAIModel(config);
 		let readLimit: number;
-		/** 在实际读取历史时使用最近一次预算检查给出的分页上限 */
+
+		/** 历史工具执行时才读取本步骤的最大页长，因为每一步的剩余空间都可能不同 */
 		function pageLimit(): number {
 			return readLimit;
 		}
 
+		// 历史工具从 turn 回查原始记录；ContextWindow 只决定这一次请求要发哪些消息
 		const tools: ToolSet = createTools(config.apiKey, turn, pageLimit);
 		const context: ContextWindow = new ContextWindow(config, tools, model, turn, abortSignal, recordUsage);
 		for (;;) {
 			abortSignal?.throwIfAborted();
+
+			// 每一步发请求前都重算输入预算，因为上一步的工具结果可能很长
 			const messages: ModelMessage[] = await context.prepare();
+
 			readLimit = context.pageLimit;
 			const result: StreamTextResult<ToolSet, never> = streamText({
 				model,
@@ -115,6 +140,7 @@ export async function runAgent(
 				onError: handleStreamError,
 			});
 
+			// 流事件用于实时显示，等该步骤结束后才把完整的消息存入历史
 			for await (const part of result.fullStream) {
 				if (part.type === "text-delta") {
 					options.onToken(part.text);
@@ -131,8 +157,9 @@ export async function runAgent(
 			const stepUsage: LanguageModelUsage = await result.usage;
 			recordUsage(stepUsage);
 			abortSignal?.throwIfAborted();
+			// SDK 已执行本地工具，并把调用和结果放在消息里，先存入本轮供下一步使用
 			turn.stage(generated);
-			// 单次 streamText 生成一个步骤，SDK 执行的本地工具已将配对结果追加在消息末尾
+			// 最后一条是工具结果时，模型还没看过它，回到 prepare 再组装一次输入
 			if (generated.at(-1)?.role === "tool") {
 				continue;
 			}
@@ -142,6 +169,7 @@ export async function runAgent(
 				break;
 			}
 
+			// 最终答复有效才一起写回本轮消息和摘要，失败或取消不会提交暂存内容
 			abortSignal?.throwIfAborted();
 			turn.commit(context.checkpoint);
 			return { text, usage: { ...usage, contextTokens: stepUsage.totalTokens } };

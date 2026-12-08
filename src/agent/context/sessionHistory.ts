@@ -25,13 +25,15 @@ export function captureToolText(text: string): ICapturedText {
 	return { text: prefix.toString("utf8", 0, bytes), truncated: true };
 }
 
+/** 标记旧消息在模型输入中可以用哪份摘要代替，不会删除档案里的消息 */
 export interface IHistoryCheckpoint {
-	/** 供后续模型请求使用的旧记录摘要 */
+	/** 用来代表这段历史的滚动摘要，尚未压缩时为空 */
 	readonly summary: string;
-	/** 已纳入摘要的原始消息前缀长度 */
+	/** 已覆盖的消息条数，也是第一条未覆盖消息在 entries 中的下标，0 表示尚未覆盖 */
 	readonly through: number;
 }
 
+/** 一条消息中可单独搜索或分页读取的部分，例如一段正文或一次工具结果 */
 export interface IHistoryItem {
 	/** 可跨多次压缩使用的记录 ID */
 	readonly id: string;
@@ -51,19 +53,20 @@ export interface IHistoryItem {
 	readonly truncated: boolean;
 }
 
+/** 一条会话消息的档案，既有发给模型用的结构，也有摘要和回查用的可读分段 */
 export interface IHistoryEntry {
 	/** 原始消息编号，第一条可读分段沿用该编号 */
 	readonly id: string;
 	/** 记录所属的用户轮次 */
 	readonly turn: number;
-	/** 保留调用及其结果关系的 SDK 消息 */
+	/** 保留角色和工具调用配对关系的 SDK 消息，单条工具输出受采集上限约束 */
 	readonly message: ModelMessage;
-	/** 可按稳定编号分别读取的正文、调用和结果 */
+	/** 按稳定编号读取的正文、调用和结果，一条消息可能包含多个分段 */
 	readonly items: readonly IHistoryItem[];
 }
 
 /**
- * 将 SDK 消息与独立可查的分段一起写入本轮档案
+ * 将一条 SDK 消息整理成会话档案，保留消息结构并为可读部分分配 ID
  * @param id 本条消息的稳定 ID
  * @param turn 本条消息所属的用户轮次
  * @param message SDK 生成的原始消息
@@ -117,6 +120,7 @@ function captureEntry(id: string, turn: number, message: ModelMessage): IHistory
 		return { ...part, output: { type, value: `${text}\n[会话采集已截断，记录 ${itemId}]` } };
 	}
 
+	// 显式 system 消息只保存结构供模型使用，不把它当作可摘要或回查的对话正文
 	let stored: ModelMessage = message;
 	if (typeof message.content === "string") {
 		if (message.role !== "system") {
@@ -161,6 +165,7 @@ interface ISessionSnapshot {
 	readonly checkpoint: IHistoryCheckpoint;
 }
 
+/** 本轮的暂存区，下一步可以读到新增消息，但只有 commit 才会更新会话 */
 export class HistoryTurn {
 	private readonly records: IHistoryEntry[];
 	private readonly start: number;
@@ -178,6 +183,7 @@ export class HistoryTurn {
 		private readonly serial: number,
 		private readonly publish: (snapshot: ISessionSnapshot) => void,
 	) {
+		// 复制消息列表，确保 stage 追加新消息时不会改变上一次成功提交的快照
 		this.records = [...base.entries];
 		this.start = this.records.length;
 		this.turnNumber = base.turn + 1;
@@ -193,13 +199,13 @@ export class HistoryTurn {
 		return this.turnNumber;
 	}
 
-	/** 读取开始本轮时使用的摘要和覆盖位置 */
+	/** 读取上一轮提交的摘要和覆盖位置，供 ContextWindow 从这里继续压缩 */
 	public get checkpoint(): IHistoryCheckpoint {
 		return this.base.checkpoint;
 	}
 
 	/**
-	 * 按 SDK 顺序暂存新增消息，使后续工具步骤可立即读取
+	 * 按 SDK 顺序暂存新增消息，让下一步既能沿用调用与结果，也能按 ID 回查它们
 	 * @param messages 尚未纳入档案的用户或模型步骤消息
 	 */
 	public stage(messages: readonly ModelMessage[]): void {
@@ -220,7 +226,7 @@ export class HistoryTurn {
 	}
 
 	/**
-	 * 一次发布完整轮次和对应摘要
+	 * 把本轮消息和对应的摘要位置一起写回，避免下一轮读到不同步的数据
 	 * @param checkpoint 成功使用的摘要及原始记录覆盖位置
 	 */
 	public commit(checkpoint: IHistoryCheckpoint): void {
@@ -233,12 +239,14 @@ export class HistoryTurn {
 	}
 }
 
+/** 持有最近成功提交的会话快照，下一轮从这个快照开始 */
 export class SessionHistory {
 	private snapshot: ISessionSnapshot = { entries: [], turn: 0, checkpoint: { summary: "", through: 0 } };
 	private serial: number = 0;
 
 	/**
-	 * 创建独立的轮次，失败或取消时可直接放弃
+	 * 从已提交的会话开始新一轮，并先存入用户输入
+	 * 后续步骤可立即看到输入，失败或取消时放弃本轮即可，旧快照不受影响
 	 * @param input 当前用户原文或已有调用者提供的结构化消息序列
 	 */
 	public begin(input: string | readonly ModelMessage[]): HistoryTurn {
