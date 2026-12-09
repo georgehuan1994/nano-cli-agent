@@ -1,0 +1,409 @@
+export type TWriteScope = "workspace" | "host";
+export type TInputMode = "none" | "pipe" | "pty";
+export type TCodeLanguage = "javascript" | "python";
+export type TOutputChannel = "stdout" | "stderr" | "terminal";
+export type TJobStatus = "running" | "stopping" | "exited" | "timed_out" | "stopped" |
+	"denied" | "unavailable" | "spawn_failed";
+
+interface ILaunchOptions {
+	/** 面向用户的操作说明 */
+	description: string;
+	/** 相对会话根的目录或绝对目录 */
+	cwd?: string | undefined;
+	/** 返回首份状态前最多等待的毫秒数 */
+	yieldTimeMs?: number | undefined;
+	/** 从启动成功后计算的进程期限，单位为毫秒 */
+	timeoutMs?: number | undefined;
+	/** 子进程标准输入形态 */
+	inputMode?: TInputMode | undefined;
+	/** 请求使用宿主权限的原因 */
+	hostReason?: string | undefined;
+}
+
+export interface IExecCommandInput extends ILaunchOptions {
+	/** 交给 shell 解释的原始命令 */
+	command: string;
+}
+
+export interface IRunCodeInput extends ILaunchOptions {
+	/** 直接处理源码的语言 */
+	language: TCodeLanguage;
+	/** 由后端写入临时文件的原始源码 */
+	source: string;
+}
+
+export interface ISessionIdInput {
+	/** 本次会话内的作业编号 */
+	sessionId: string;
+}
+
+export interface IWriteStdinInput extends ISessionIdInput {
+	/** 要写入的精确内容，省略或为空时只读取，除非同时关闭输入 */
+	chars?: string | undefined;
+	/** 上一页的续读字节位置 */
+	cursor?: number | undefined;
+	/** 等待新增输出或状态变化的毫秒数 */
+	waitMs?: number | undefined;
+	/** 关闭管道输入以发送 EOF */
+	closeStdin?: boolean | undefined;
+}
+
+export interface IExecutionCallContext {
+	/** 模型调用标识，用于绑定宿主审批 */
+	toolCallId?: string | undefined;
+	/** 调用所在轮次的取消信号 */
+	abortSignal?: AbortSignal | undefined;
+}
+
+export interface IExecutionFailure {
+	/** 无可操作作业或本次操作失败的原因分类 */
+	status: "denied" | "unavailable" | "spawn_failed" | "cancelled" | "not_found" | "invalid_input";
+	/** 面向调用者的失败说明 */
+	message: string;
+	/** 可以确认时提供实际使用的权限 */
+	scope?: TWriteScope | undefined;
+	/** 可以确认时提供操作目标的实际工作目录 */
+	cwd?: string | undefined;
+	/** 可以确认时提供后端实际使用的 shell 方言 */
+	shell?: string | undefined;
+}
+
+export interface IExecutionSummary {
+	/** 本次会话内的作业编号 */
+	sessionId: string;
+	/** 提交命令或源码时提供的说明 */
+	description: string;
+	/** 启动时实际使用的权限 */
+	scope: TWriteScope;
+	/** 已解析的实际工作目录 */
+	cwd: string;
+	/** 后端报告的 shell 方言 */
+	shell?: string | undefined;
+	/** 启动时选择的输入形态 */
+	inputMode: TInputMode;
+	/** 成功启动的 Unix 时间戳，单位为毫秒 */
+	startedAt: number;
+	/** 当前进程树状态 */
+	status: TJobStatus;
+	/** 当前仍可读取的第一个日志字节位置 */
+	startCursor: number;
+	/** 当前日志末尾的续读字节位置 */
+	endCursor: number;
+}
+
+export interface IExecutionOutputChunk {
+	/** 管道来源或 PTY 合流 */
+	channel: TOutputChannel;
+	/** 可安全展示的输出文本 */
+	text: string;
+}
+
+export interface IExecutionOutputPage {
+	/** 本页实际开始的字节位置 */
+	startCursor: number;
+	/** 用于继续读取日志的字节位置 */
+	nextCursor: number;
+	/** 读取时日志末尾的字节位置 */
+	endCursor: number;
+	/** 请求位置对应的旧日志已被丢弃 */
+	expired: boolean;
+	/** 已有更多输出等待下一页读取 */
+	truncated: boolean;
+	/** 依输出顺序排列的文本 */
+	chunks: IExecutionOutputChunk[];
+}
+
+export interface IExecutionReport extends IExecutionSummary {
+	/** 从启动成功开始计算的执行毫秒数 */
+	durationMs: number;
+	/** 进程正常交回的退出码，包含非零退出码 */
+	exitCode?: number | undefined;
+	/** 需要时附加平台错误或终止说明 */
+	message?: string | undefined;
+	/** 供模型读取的增量输出 */
+	output: IExecutionOutputPage;
+}
+
+export type TExecutionResult = IExecutionReport | IExecutionFailure;
+
+export type TLaunchAction = {
+	/** 由后端启动固定 shell 解释命令 */
+	kind: "command";
+	/** 原始 shell 命令 */
+	command: string;
+} | {
+	/** 由后端为解释器构造 argv 并管理临时文件 */
+	kind: "code";
+	/** 后端选择固定解释器的语言名 */
+	language: TCodeLanguage;
+	/** 直接交给解释器的源码 */
+	source: string;
+};
+
+export interface ILaunchRequest {
+	/** 启动会话时解析出的工作区根 */
+	readonly workspaceRoot: string;
+	/** 后端已经确认的实际工作目录 */
+	readonly cwd: string;
+	/** 本次准备使用的权限 */
+	readonly scope: TWriteScope;
+	/** stdin 和终端模式 */
+	readonly inputMode: TInputMode;
+	/** 面向用户的操作说明 */
+	readonly description: string;
+	/** 交给后端实现的操作 */
+	readonly action: Readonly<TLaunchAction>;
+}
+
+export interface IJobRunOptions {
+	/** 交回作业之前允许等待的毫秒数 */
+	yieldTimeMs?: number | undefined;
+	/** 进程启动成功后允许执行的毫秒数 */
+	timeoutMs?: number | undefined;
+	/** 交回作业之前由当前调用持有的取消信号 */
+	signal?: AbortSignal | undefined;
+}
+
+export type TBackendExit = {
+	/** 进程结束并且后端已经排空输出 */
+	status: "exited";
+	/** 目标程序真实退出码 */
+	exitCode: number;
+} | {
+	/** 后端确认的权限、初始化或执行故障 */
+	status: "denied" | "unavailable" | "spawn_failed";
+	/** 平台故障详情 */
+	message: string;
+};
+
+export interface IRunningProcess {
+	/** 收到最后的输出并确认进程树退出后结算 */
+	exited: Promise<TBackendExit>;
+	/**
+	 * 写入仍处于打开状态的标准输入
+	 * @param chars 原始输入字符
+	 * @param signal 轮次取消、作业终止或权限收回时失效
+	 */
+	writeStdin(chars: string, signal: AbortSignal): Promise<void>;
+	/**
+	 * 关闭管道输入并发送 EOF
+	 * @param signal 当前输入操作可用的期限
+	 */
+	closeStdin(signal: AbortSignal): Promise<void>;
+	/** 请求终止并等待确认进程树退出 */
+	stop(): Promise<void>;
+}
+
+export type TBackendStart = IExecutionFailure | {
+	/** 后端确认已经启动目标程序 */
+	status: "started";
+	/** 后端实际使用的 shell 方言 */
+	shell?: string | undefined;
+	/** 管理受控进程树的句柄 */
+	process: IRunningProcess;
+};
+
+export interface ICommandBackend {
+	/**
+	 * 确认实际 cwd 后启动命令或解释器，失败时分类并释放已创建的资源
+	 * @param request 已解析且授权的启动请求
+	 * @param onOutput 在最后一批输出前同步接收新字节的回调
+	 * @param signal 启动取消信号，后端应尽快中断尚未完成的启动
+	 */
+	start(
+		request: ILaunchRequest,
+		onOutput: (channel: TOutputChannel, bytes: Uint8Array) => void,
+		signal: AbortSignal,
+	): Promise<TBackendStart>;
+}
+
+export interface IListFilesInput {
+	/** 目录名称，省略时从工作区根开始 */
+	directory?: string | undefined;
+	/** 后端给出的续页位置 */
+	cursor?: string | undefined;
+	/** 单页目录项上限，默认 50 */
+	limit?: number | undefined;
+}
+
+export interface IReadFileInput {
+	/** 要读取的文件路径 */
+	path: string;
+	/** 从 1 开始的行号 */
+	startLine?: number | undefined;
+	/** 单页最多读取的行数，默认 100 */
+	maxLines?: number | undefined;
+}
+
+export interface ISearchFilesInput {
+	/** 区分大小写的字面量文本 */
+	query: string;
+	/** 要搜索的目录，省略时使用工作区根 */
+	directory?: string | undefined;
+	/** 后端给出的续页位置 */
+	cursor?: string | undefined;
+	/** 单页匹配数上限，默认 20 */
+	limit?: number | undefined;
+}
+
+export interface IApplyPatchInput {
+	/** 原始补丁文本，包含目标与修改上下文 */
+	patch: string;
+	/** 请求工作区外写入或宿主执行的理由 */
+	hostReason?: string | undefined;
+}
+
+interface IFileEntry {
+	/** 后端确认的目录项路径 */
+	path: string;
+	/** 条目类型 */
+	type: "file" | "directory" | "symlink" | "other";
+}
+
+interface IFileLine {
+	/** 从 1 开始的文件行号 */
+	line: number;
+	/** 此行的文本内容 */
+	text: string;
+}
+
+interface IFileMatch extends IFileLine {
+	/** 命中项所在的已解析文件路径 */
+	path: string;
+}
+
+export type TListFilesResult = IExecutionFailure | {
+	/** 目录枚举完成 */
+	status: "ok";
+	/** 枚举范围的实际目录 */
+	directory: string;
+	/** 本页目录项 */
+	entries: IFileEntry[];
+	/** 有后续目录项时提供的游标 */
+	nextCursor?: string | undefined;
+};
+
+export type TReadFileResult = IExecutionFailure | {
+	/** 文本读取完成 */
+	status: "ok";
+	/** 文件的实际路径 */
+	path: string;
+	/** 各行及其来源行号 */
+	lines: IFileLine[];
+	/** 有后续内容时提供的行号 */
+	nextLine?: number | undefined;
+} | {
+	/** 文件可访问且已识别为二进制 */
+	status: "binary";
+	/** 文件的实际路径 */
+	path: string;
+	/** 识别出的文件类型 */
+	fileType: string;
+	/** 无法按文本解析的原因 */
+	message: string;
+};
+
+export type TSearchFilesResult = IExecutionFailure | {
+	/** 搜索完成 */
+	status: "ok";
+	/** 搜索范围的实际目录 */
+	directory: string;
+	/** 本页字面量匹配 */
+	matches: IFileMatch[];
+	/** 存在后续匹配时提供的游标 */
+	nextCursor?: string | undefined;
+};
+
+interface IPatchConflict {
+	/** 发生冲突的实际目标路径 */
+	path: string;
+	/** 快照已改变或补丁上下文不匹配等原因 */
+	message: string;
+}
+
+export type TApplyPatchResult = IExecutionFailure | {
+	/** 没有冲突时为 applied，存在冲突时保留已经生效的变更 */
+	status: "applied" | "conflict";
+	/** 已发生变更的实际路径 */
+	applied: string[];
+	/** 写入前或执行期间发现的冲突 */
+	conflicts: IPatchConflict[];
+};
+
+interface IResolvedFileRequest {
+	/** 会话根，作为解析及检查的基准 */
+	readonly workspaceRoot: string;
+	/** 后端已确认的实际目录或文件路径 */
+	readonly path: string;
+}
+
+export type TPreparedPatch = IExecutionFailure | {
+	/** 补丁目标和初始上下文已验证，尚未写入 */
+	status: "prepared";
+	/** 校验后的实际目标路径，供会话检查写入范围和生成审批内容 */
+	paths: readonly string[];
+	/**
+	 * 执行绑定到此次准备结果的补丁，确认实际打开的目标和上下文后才写入
+	 * 已有部分写入时返回可核对的变更和冲突，即使操作后来取消
+	 * @param scope 本次获准使用的实际权限
+	 * @param signal 当前写入请求的取消信号
+	 */
+	apply(scope: TWriteScope, signal: AbortSignal): Promise<TApplyPatchResult>;
+};
+
+export interface IFileBackend {
+	/**
+	 * 枚举目录，操作时确认实际打开的对象
+	 * @param request 已解析目标和分页条件
+	 * @param signal 当前读取请求的取消信号
+	 */
+	listFiles(request: IResolvedFileRequest & IListFilesInput, signal: AbortSignal): Promise<TListFilesResult>;
+	/**
+	 * 确认并读取实际打开的文件
+	 * @param request 已解析目标和行号范围
+	 * @param signal 当前读取请求的取消信号
+	 */
+	readFile(request: IResolvedFileRequest & IReadFileInput, signal: AbortSignal): Promise<TReadFileResult>;
+	/**
+	 * 在实际打开的目录里按字面量搜索
+	 * @param request 已解析目标、查询文本和分页条件
+	 * @param signal 当前读取请求的取消信号
+	 */
+	searchFiles(request: IResolvedFileRequest & ISearchFilesInput, signal: AbortSignal): Promise<TSearchFilesResult>;
+	/**
+	 * 解析补丁、检查所有目标并保留用于写前复验的快照
+	 * @param workspaceRoot 会话启动时确认的工作区根
+	 * @param patch 原始补丁文本
+	 * @param signal 当前准备请求的取消信号
+	 */
+	preparePatch(workspaceRoot: string, patch: string, signal: AbortSignal): Promise<TPreparedPatch>;
+}
+
+export interface IResolvePathRequest {
+	/** 启动时确定的工作区根 */
+	readonly workspaceRoot: string;
+	/** 保留用于识别设备、重解析或相对路径语义的原始参数 */
+	readonly path: string;
+	/** 预期目标类型 */
+	readonly type: "directory" | "file";
+}
+
+export type TResolvedPath = IExecutionFailure | {
+	/** 目标类型及实际路径已经核验 */
+	status: "resolved";
+	/** 供执行及授权使用的绝对真实路径 */
+	path: string;
+};
+
+export interface IExecutionBackend {
+	/** 管理受控子进程的后端 */
+	readonly commands: ICommandBackend;
+	/** 管理结构化文件操作的后端 */
+	readonly files: IFileBackend;
+	/**
+	 * 以会话根解析相对路径，检查实际类型并拒绝不支持的路径或卷
+	 * @param request 会话根、原始路径和预期类型
+	 * @param signal 当前解析请求的取消信号
+	 */
+	resolvePath(request: IResolvePathRequest, signal: AbortSignal): Promise<TResolvedPath>;
+}

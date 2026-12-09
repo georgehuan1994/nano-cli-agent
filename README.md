@@ -4,14 +4,31 @@
 
 ## 安装和运行
 
-开发环境需要 Node.js 22.13 及以上的 22.x 版本，或 Node.js 24 及以上。本项目使用 pnpm 11.25.0，依赖版本由 `pnpm-lock.yaml` 锁定。
+本项目使用 pnpm 11.25.0，可用现有的 Node.js 22.13 及以上的 22.x 版本或 Node.js 24 及以上启动 pnpm。`pnpm install` 会为本项目安装 Node.js 26.4.0 及以上的 26.x 版本，具体版本和依赖由 `pnpm-lock.yaml` 锁定。项目脚本和 `pnpm exec` 使用这个运行时。
 
 ```powershell
 pnpm install
+pnpm exec node --version # 查看项目使用的 Node.js 版本
 # 首次配置时执行，然后按下文填写 .env
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 pnpm start
 ```
+
+交互入口以启动目录的真实路径作为本次会话固定的工作区。Windows x64 提供 PowerShell 命令、JavaScript 和已安装的 Python，以及文件读取、搜索和补丁工具。默认写入范围为 `workspace`，首次受限写入会为当前用户拥有的 NTFS 工作区设置常驻 ACL 和 Low 完整性标签。子进程退出后，工作区授予会保留。文件读取和联网继续受宿主账户原有权限控制。 [本地执行实施计划](docs/local-execution-implementation-plan.md)
+
+工作区执行要求 Nano 安装目录和项目 Node 位于工作区之外。要在另一个项目中运行，先在 Nano 仓库构建并保存入口，然后切换目录。Windows x64 的 `pnpm build` 会使用系统自带的 .NET Framework 编译器构建宿主启动器。
+
+```powershell
+pnpm build
+$nanoNode = pnpm exec node -p process.execPath
+$nanoCli = (Resolve-Path dist/cli.js).Path
+# 如需继续使用 Nano 仓库中的 .env，可在切换目录前指定它
+if (Test-Path .env) { $env:DOTENV_CONFIG_PATH = (Resolve-Path .env).Path }
+Set-Location C:\path\to\workspace
+& $nanoNode $nanoCli
+```
+
+需要以当前 Windows 账户权限执行时，启动命令可以显式加上 `--write-scope host`。输入 `/permissions workspace` 可收回该权限并停止本会话的宿主作业。当前宿主应用支持管道，交互式 PTY 等待安装产物验收。 [执行边界和验收记录](docs/local-execution-implementation-plan.md#阶段-2--实现-windows-后端)
 
 已有 `.env` 时直接运行 `pnpm start`。输入消息后按 Enter 发送，运行中按 Esc 取消本轮并继续当前会话，输入 `exit`、`quit` 或按 Ctrl+C 退出。
 
@@ -23,10 +40,16 @@ pnpm lint         # 检查 src 中的 TypeScript 和 TSX
 pnpm lint:fix     # 自动修复 ESLint 可修复的问题
 pnpm check        # 运行 ESLint 和 TypeScript 检查
 pnpm build        # 编译到 dist/
-node dist/cli.js  # 从项目根目录启动编译后的 CLI
+pnpm exec node dist/cli.js # 从项目根目录启动编译后的 CLI
 ```
 
 代码规范见 [ESLint 规则与代码检查](docs/eslint-rules.md)。
+
+### VS Code 调试
+
+执行 `pnpm install` 后，按 F5 启动「调试 Nano CLI Agent」。它使用项目的 Node 26，以 Nano 仓库为工作区，目录浏览、读取和搜索可直接使用。仓库包含 Nano 自身的运行文件，受限命令和写入在此工作区不可用。
+
+在 Windows x64 上测试 `execCommand`、`runCode` 或受限补丁时，选择「调试 Nano CLI Agent（本地执行）」。该配置自动创建 `.vscode/nano-workspace`，将其作为独立工作区，并从仓库根读取 `.env`。首次受限执行的 ACL 和 Low 完整性标签只针对这个调试工作区。 [VS Code 调试配置](.vscode/launch.json)
 
 ## 配置 OpenAI 兼容网关
 

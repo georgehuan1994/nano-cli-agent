@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { inspect } from "node:util";
+import { inspect, stripVTControlCharacters } from "node:util";
 
 import { Laminar, observe } from "@lmnr-ai/lmnr";
-import { Box, useApp } from "ink";
+import { Box, Text, useApp } from "ink";
 import { type ReactElement, type RefObject, useEffect, useRef, useState } from "react";
 
 import { captureToolText, SessionHistory } from "../agent/context/sessionHistory.js";
+import type { ExecutionSession } from "../agent/execution/session.js";
 import { type IRunResult, runAgent, type TToolEvent } from "../agent/runAgent.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { Input } from "./components/Input.js";
@@ -92,11 +93,18 @@ function createSessionHistory(): SessionHistory {
 	return new SessionHistory();
 }
 
+interface IAppProps {
+	/** OpenAI 网关配置 */
+	config: IOpenAIConfig;
+	/** 当前 CLI 管理的执行会话 */
+	executionSession?: ExecutionSession;
+}
+
 /**
  * 渲染交互式对话界面
- * @param config OpenAI 配置
+ * @param props 网关配置和可用的执行会话
  */
-export function App({ config }: { config: IOpenAIConfig }): ReactElement {
+export function App({ config, executionSession }: IAppProps): ReactElement {
 	const { exit }: ReturnType<typeof useApp> = useApp();
 
 	/** 供 Agent 跨轮使用的会话档案 */
@@ -114,6 +122,8 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 	const [toolMessages, setToolMessages]: TState<[string, IToolMessage][]> = useState<[string, IToolMessage][]>([]);
 	/** 当前消息的 token 用量 */
 	const [usage, setUsage]: TState<ITokenUsageInfo | undefined> = useState<ITokenUsageInfo>();
+	/** 最近一次本地权限命令的结果 */
+	const [permissionStatus, setPermissionStatus]: TState<string | undefined> = useState<string>();
 
 	/** 中止当前轮次并保留此前已完成的会话 */
 	function cancelTurn(): void {
@@ -159,6 +169,31 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 	}
 
 	/**
+	 * 将权限命令直接交给执行会话
+	 * @param args 权限命令的范围参数
+	 */
+	async function handlePermissionCommand(args: readonly string[]): Promise<void> {
+		if (args.length !== 1 || args[0] !== "workspace") {
+			setPermissionStatus("可用权限命令为 /permissions workspace。");
+			return;
+		}
+
+		if (executionSession === undefined) {
+			setPermissionStatus("当前会话没有可收回的执行权限。");
+			return;
+		}
+
+		try {
+			const cleanup: Promise<void> = executionSession.revokeHost();
+			setPermissionStatus("当前写入范围为 workspace，正在回收宿主作业。");
+			await cleanup;
+			setPermissionStatus("当前写入范围为 workspace，宿主权限已收回。");
+		} catch {
+			setPermissionStatus("当前写入范围为 workspace，部分宿主作业回收失败。");
+		}
+	}
+
+	/**
 	 * 提交用户输入的消息
 	 * @param prompt 用户输入
 	 */
@@ -172,6 +207,13 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 		const command: string = prompt.trim().toLowerCase();
 		if (command === "exit" || command === "quit") {
 			exit();
+			return;
+		}
+
+		const [name, ...args]: string[] = command.split(/\s+/u);
+		if (name === "/permissions") {
+			// 只由真实用户输入变更权限，控制命令留在本地界面
+			await handlePermissionCommand(args);
 			return;
 		}
 
@@ -223,6 +265,7 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 					onToken: showToken,
 					onToolEvent: handleToolEvent,
 					abortSignal: controller.signal,
+					...(executionSession === undefined ? {} : { executionSession }),
 				});
 			}
 
@@ -257,6 +300,18 @@ export function App({ config }: { config: IOpenAIConfig }): ReactElement {
 	return (
 		<Box flexDirection="column">
 			<MessageList model={config.modelName} messages={messages} />
+			{executionSession !== undefined && (
+				<Box flexDirection="column">
+					<Text dimColor>工作区 {stripVTControlCharacters(executionSession.workspaceRoot)}</Text>
+					<Text dimColor>
+						写入范围 {executionSession.scope}{executionSession.available ? "" : " · 本地执行后端不可用"}
+					</Text>
+					{executionSession.available && (
+						<Text dimColor>支持受限写入的目录在首次执行时会设置常驻 ACL 和 Low 完整性标签。</Text>
+					)}
+				</Box>
+			)}
+			{permissionStatus !== undefined && <Text dimColor>{permissionStatus}</Text>}
 			{toolMessages.map(renderLiveToolMessage)}
 			{streamingText !== undefined && streamingText !== "" && (
 				<MessageView message={{ role: "assistant", content: streamingText }} />

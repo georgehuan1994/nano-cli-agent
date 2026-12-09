@@ -14,6 +14,7 @@ import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { createOpenAIModel } from "./config.js";
 import { ContextWindow, ContextWindowError } from "./context/contextWindow.js";
 import { type HistoryTurn, SessionHistory } from "./context/sessionHistory.js";
+import type { ExecutionSession } from "./execution/session.js";
 import { filterCompatibleMessages } from "./system/filterMessages.js";
 import { INTERACTIVE_SYSTEM_PROMPT } from "./system/prompt.js";
 import { createTools } from "./tools/registry.js";
@@ -28,6 +29,8 @@ interface IRunOptions {
 	onToolEvent?: (event: TToolEvent) => void;
 	/** 中止信号，用于取消模型请求 */
 	abortSignal?: AbortSignal;
+	/** 同一 CLI 会话中跨轮持有的本地作业及权限 */
+	executionSession?: ExecutionSession;
 }
 
 export interface IRunResult {
@@ -86,7 +89,11 @@ export async function runAgent(
 		options = runOptions;
 	}
 
-	const { abortSignal }: IRunOptions = options;
+	const { abortSignal: callerSignal }: IRunOptions = options;
+	const turnLifetime: AbortController = new AbortController();
+	const abortSignal: AbortSignal = callerSignal === undefined
+		? turnLifetime.signal
+		: AbortSignal.any([callerSignal, turnLifetime.signal]);
 	const usage: ITokenUsageInfo = {
 		inputTokens: undefined, outputTokens: undefined, totalTokens: undefined, contextTokens: undefined,
 	};
@@ -111,12 +118,12 @@ export async function runAgent(
 		}
 
 		// 历史工具从 turn 回查原始记录；ContextWindow 只决定这一次请求要发哪些消息
-		const tools: ToolSet = createTools(config.apiKey, turn, pageLimit);
+		const tools: ToolSet = createTools(config.apiKey, turn, pageLimit, options.executionSession);
 		const context: ContextWindow = new ContextWindow(config, tools, model, turn, abortSignal, recordUsage);
 
 		// 开始循环处理每一步模型请求
 		for (;;) {
-			abortSignal?.throwIfAborted();
+			abortSignal.throwIfAborted();
 
 			// 每一步发请求前都重算输入预算，因为上一步的工具结果可能很长
 			const messages: ModelMessage[] = await context.prepare();
@@ -138,7 +145,7 @@ export async function runAgent(
 							},
 						}
 					: {}),
-				...(abortSignal === undefined ? {} : { abortSignal }),
+				abortSignal,
 				onError: handleStreamError,
 			});
 
@@ -160,7 +167,7 @@ export async function runAgent(
 			const stepUsage: LanguageModelUsage = await result.usage;
 			recordUsage(stepUsage);
 
-			abortSignal?.throwIfAborted();
+			abortSignal.throwIfAborted();
 
 			// SDK 已执行本地工具，并把调用和结果放在消息里，先存入本轮供下一步使用
 			turn.stage(responseMessages);
@@ -175,14 +182,14 @@ export async function runAgent(
 				break;
 			}
 
-			abortSignal?.throwIfAborted();
+			abortSignal.throwIfAborted();
 
 			// 最终答复有效才一起写回本轮消息和摘要，失败或取消不会提交暂存内容
 			turn.commit(context.checkpoint);
 			return { text, usage: { ...usage, contextTokens: stepUsage.totalTokens } };
 		}
 	} catch (error) {
-		if (abortSignal?.aborted === true) {
+		if (callerSignal?.aborted === true) {
 			throw new Error("模型请求已取消。", { cause: error });
 		}
 
@@ -196,6 +203,9 @@ export async function runAgent(
 		}
 
 		throw new Error("模型请求失败，请检查网关地址、连接和模型配置。", { cause: error });
+	} finally {
+		// 工具和流式回调可能早于 SDK 结束时失败，取消仍归本轮持有的操作
+		turnLifetime.abort();
 	}
 
 	throw new Error("网关返回了空回复。");

@@ -428,6 +428,12 @@ flowchart LR
 
 一次性工具的接口最小。任务式接口让模型显式控制后台运行，并可以用同一组查询工具管理多种任务。可续接进程接口让模型从短命令自然过渡到长任务，代价是要管理会话归属、输出游标和可靠的进程回收。
 
+### `spawn` 和 `stdio` 如何连接父子进程？
+
+`spawn` 启动一个子进程。程序路径指定要启动的可执行文件，`args` 是传给它的参数数组，`cwd` 是它解析相对路径的起点。比如从工作区启动 `git.exe`，传入 `['status', '--short']`，Git 就会从这个目录查找仓库。启动结果通常提供进程 ID，可以用它跟踪子进程，再等待退出并读取退出码。文件访问仍由子进程的权限决定。 [Node.js 子进程](https://nodejs.org/api/child_process.html#child_processspawncommand-args-options)
+
+`stdio` 指三条标准流。`stdin` 接收输入，`stdout` 输出结果，`stderr` 输出诊断。`pipe` 在父子进程之间接入字节管道，`inherit` 让子进程使用调用者已有的标准流。如果调用者的流已被上一级进程接成管道，继承后字节也会流向上一级。具体 API 可能公开可实时读写的流，也可能只在退出后返回捕获到的字节。 [Node.js 标准流配置](https://nodejs.org/api/child_process.html#optionsstdio)
+
 ### 命令结束、等待结束和输出结束有什么区别？
 
 - **等待窗口**决定本次工具调用何时返回。如果窗口结束时进程还在运行，可以返回会话 ID 和已收集的输出。
@@ -437,11 +443,21 @@ flowchart LR
 
 ### 普通管道、PTY 和 TUI 各解决什么问题？
 
-普通管道适合批处理，可以分别采集 stdout 和 stderr。PTY（伪终端）让程序感知终端，接收键盘输入、Ctrl+C 和窗口尺寸变化。Windows 的 PTY 接口叫 ConPTY。启动开发服务器或等待构建可以直接用管道。运行交互式调试器时，程序通常需要 PTY。
+普通管道适合批处理，可以分别采集 `stdout` 和 `stderr`。PTY（伪终端）为子进程提供控制台能力，例如接收键盘、查询窗口行列数、使用光标和全屏界面。Windows 的 PTY 接口叫 ConPTY。ConPTY 的宿主侧也通过字节通道通信，附着到它的程序可以像在真实控制台里一样工作。启动开发服务器或等待构建可以直接用普通管道，交互式调试器通常需要 PTY。 [Microsoft ConPTY](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session)
 
-TUI 负责用户看到的对话、输入框、审批和进程列表。Codex CLI 使用 Rust 的 Ratatui、Crossterm 和自有终端渲染逻辑。本项目选用 TypeScript 的 OpenTUI Core 保持现有应用结构，并用 node-pty 提供子进程端的 ConPTY。OpenTUI 的嵌入式终端解析子进程 VT 输出，并将聚焦时的键盘输入交给 PTY。普通文本日志仍由界面控件渲染。 [Codex TUI 源码](https://github.com/openai/codex/blob/main/codex-rs/tui/src/tui.rs) · [OpenTUI 嵌入式终端](https://opentui.com/docs/components/embedded-terminal/) · [node-pty](https://github.com/microsoft/node-pty)
+TUI 负责用户看到的对话、输入框、审批和进程列表。Codex CLI 使用 Rust 的 Ratatui、Crossterm 和自有终端渲染逻辑。Nano 选用 TypeScript 的 OpenTUI Core 保持现有应用结构，普通文本日志由界面控件渲染。 [Codex TUI 源码](https://github.com/openai/codex/blob/main/codex-rs/tui/src/tui.rs) · [OpenTUI 渲染器](https://opentui.com/docs/core-concepts/renderer/)
 
 全屏界面由应用维护对话的滚动区域，便于同时显示审批和运行中的进程。内联界面可以把已完成的对话写入外层终端的滚动历史，并保留底部输入区，但调整窗口宽度和重绘时需要额外处理。OpenTUI 提供全屏与 `split-footer` 两种对应的渲染模式。本项目计划首发全屏，重点验证 Windows Terminal 和 VS Code 集成终端中的中文输入、多行粘贴和退出恢复。 [OpenTUI 渲染模式](https://opentui.com/docs/core-concepts/renderer/#choose-a-screen-mode) · [Codex 历史插入源码](https://github.com/openai/codex/blob/main/codex-rs/tui/src/insert_history.rs)
+
+`createCliRenderer()` 将 OpenTUI 的组件树画到 Nano 所在的外层终端。`EmbeddedTerminalRenderable` 是其中负责显示子终端的一块组件。它将 VT 控制序列解析成字符、颜色和光标状态，也把用户按键编码成终端输入。`node-pty` 负责在 Windows 上创建 ConPTY、启动子进程、交换字节和调整行列数。Nano 负责把组件和 PTY 连起来，并在退出后清理两者。 [OpenTUI 渲染器](https://opentui.com/docs/core-concepts/renderer/) · [OpenTUI 嵌入终端](https://opentui.com/docs/components/embedded-terminal/) · [node-pty](https://github.com/microsoft/node-pty)
+
+### Nano 为什么保留 ESM，OpenTUI 怎样调用 Windows 原生库？
+
+ESM（ECMAScript Modules）是现代 JavaScript 的标准模块格式，用 `import` 和 `export` 声明依赖和导出。Node.js 也支持使用 `require()` 和 `module.exports` 的 CommonJS，现有库仍广泛使用它。Nano 已通过 `package.json` 的 `"type": "module"` 和 TypeScript 的 `NodeNext` 使用 ESM。OpenTUI Core 在 Node 上使用异步 ESM 模块图，同步 `require('@opentui/core')` 无法完成加载，因此项目继续保留 ESM。 [Node.js ESM](https://nodejs.org/api/esm.html) · [OpenTUI 运行时支持](https://opentui.com/docs/getting-started/runtime-support/)
+
+FFI（Foreign Function Interface）允许 JavaScript 加载原生 DLL 并调用其函数。OpenTUI 的 Node 路线要求 Node.js 26.4.0 或更高，并在启动 Node 时传入 `--experimental-ffi`。Nano 首发限定在 26.x，以 pnpm 安装仓库自己的 Node。Windows x64 需要匹配的 `@opentui/core-win32-x64` 原生包。它以可选依赖分发，其他平台可跳过，Windows x64 的原生渲染仍需实际安装。导入 Core 只验证模块加载，创建渲染器才会调用原生库。 [Node.js FFI](https://nodejs.org/download/release/v26.4.0/docs/api/ffi.html) · [OpenTUI 部署](https://opentui.com/docs/ship/deploy/)
+
+交互入口计划先检查运行时，再用 `import()` 动态加载 Core。需要补上 FFI 启动参数时，用 `process.execPath` 指向的实际 Node 可执行文件、项目确定的脚本路径和固定启动参数重启一次，并沿用原终端和退出状态。开发入口用仓库的 `tsx` 加载 TypeScript，发布入口执行 `dist` 内的 JavaScript。`--help` 和 `eval` 无需初始化 TUI。 [Node.js `process.execPath`](https://nodejs.org/api/process.html#processexecpath) · [tsx 加载方式](https://tsx.hirok.io/dev-api/node-cli) · [阶段 0 实施计划](local-execution-implementation-plan.md#阶段-0--核验运行时和进程原语)
 
 ## Sandboxed Execution
 
@@ -473,9 +489,25 @@ TUI 负责用户看到的对话、输入框、审批和进程列表。Codex CLI 
 
 ### DSH 的 Windows 工作区限制有哪些边界？
 
-DSH 的受限后端组合了受限令牌、NTFS ACL 和 Low 完整性标签。它将 Windows 模式标记为部分写入隔离。宿主文件读取、联网和进程可见性仍受原有权限控制，NTFS 硬链接共享底层文件对象，存在路径边界的例外。工作区 ACL 和标签可以在进程退出后保留。上游的私有临时目录是单独授权，本项目计划使用工作区内临时目录。 [DSH Windows ACL 后端](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sandbox/sandbox-windows-acl/README.md#verified-boundaries)
+ACL（Access Control List）是 Windows 对象的访问控制列表。每条 ACE（Access Control Entry）为 SID 标识的用户、组或其他安全身份授予或拒绝权限。DSH 的 `AclSandbox` 组合受限进程令牌、NTFS ACL 和 Low 完整性标签，将额外限制施加在文件写入和删除上。宿主文件读取、联网和进程可见性仍受原有权限控制。NTFS 硬链接共享底层文件对象，存在路径边界的例外。工作区 ACL 和标签可以在进程退出后保留。 [Windows ACL](https://learn.microsoft.com/en-us/windows/win32/secauthz/access-control-lists) · [DSH Windows ACL 后端](https://unpkg.com/@deepseek-ai/dsh-sandbox-windows-acl@0.2.2-rc.5/README.zh.md)
 
 需要在工作区外安装工具或修改文件时，审批界面应展示实际命令或文件操作、工作目录和理由。一次批准用于当前操作，会话批准可用于后续工具请求，撤销时恢复工作区模式并处理还在运行的本机权限进程。已有命令的权限在启动时确定。对于单次批准启动的本机权限 PTY，之后由模型发送的输入是新的操作。Windows 管理员权限继续由 UAC 管理。 [DSH 单次授权](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sandbox/sandbox/README.md#denied-calls-and-escalation) · [Codex 终端输入审批](https://github.com/openai/codex/blob/main/codex-rs/core/src/unified_exec/stdin_approval.rs) · [Windows UAC](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/how-it-works)
+
+### 为什么受限命令经过独立 Node helper？
+
+固定版本 `@deepseek-ai/dsh-sandbox-windows-acl@0.2.2-rc.5` 的 `spawn({ command, args, cwd, stdio })` 返回 `pid` 和 `wait()`。默认 `pipe` 捕获 `stdout` 和 `stderr`，在 `wait()` 完成后返回两个 `Buffer` 和退出码。`stdio: 'inherit'` 让受限进程共享 helper 的标准流，`wait()` 此时返回退出码和空输出缓冲区。Nano 给 helper 接入三条管道后，可以边运行边读输出，并给仍在运行的命令写入输入。独立 helper 也把底层同步等待留在子进程，主界面的事件循环可以继续工作。 [固定版本 API](https://unpkg.com/@deepseek-ai/dsh-sandbox-windows-acl@0.2.2-rc.5/lib/types/index.d.ts) · [固定版本进程源码](https://unpkg.com/@deepseek-ai/dsh-win32-process@0.2.2-rc.5/src/process.ts)
+
+`inherit` 路径使用 Windows Job Object 回收受控进程树。Job 可以把命令和它创建的后代作为一组。启用 `kill-on-close` 时，最后一个 Job 句柄关闭会终止组内仍在运行的进程。探针需要检查正常退出和 helper 异常退出时的后代存活状态。 [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+
+### `TEMP`、`TMP` 和 PowerShell 语言模式有什么关系？
+
+`TEMP` 和 `TMP` 是进程环境变量，供运行时和工具选择临时文件目录。Windows `GetTempPathW()` 优先查 `TMP`，Node.js 的 `os.tmpdir()` 在 Windows 上优先查 `TEMP`。`AclSandbox` 的 `tempDir: null` 跳过对额外临时目录的独立授权。Nano 计划将两个变量都指向已获写权限的工作区内的会话临时目录。工具从环境变量取得路径，Windows 依据 ACL 和令牌检查写入。 [Windows `GetTempPathW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppathw) · [Node.js `os.tmpdir()`](https://nodejs.org/api/os.html#ostmpdir) · [AclSandbox 固定版本说明](https://unpkg.com/@deepseek-ai/dsh-sandbox-windows-acl@0.2.2-rc.5/README.zh.md)
+
+PowerShell 的 `FullLanguage` 允许完整语言功能，`ConstrainedLanguage` 会限制 `Add-Type` 和部分 .NET 调用。固定版本使用 `tempDir: null` 时，PowerShell 的启动检查和主机策略都可能影响语言模式。受限进程启动其他程序时还可能遇到管道权限问题。探针应读取 `$ExecutionContext.SessionState.LanguageMode`，并按实际调用方式运行 PowerShell、Git、Node 和 pnpm。 [PowerShell 语言模式](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_language_modes) · [AclSandbox 兼容性说明](https://unpkg.com/@deepseek-ai/dsh-sandbox-windows-acl@0.2.2-rc.5/README.zh.md)
+
+### 阶段 0 的最小依赖探针验证什么？
+
+探针是只有必要依赖和断言的小程序。从打包产物和干净目录安装，可以核对匹配平台的原生库和运行资产是否齐全。实际创建渲染器、画一帧和销毁，用来验证渲染及外层终端恢复。真实 ConPTY 验证交互输入、输出、行列数变化、退出和清理。单独的 AclSandbox 探针验证工作区写入、流式输入输出及进程树回收。验收记录固定通过的依赖版本和发现的兼容性限制。 [阶段 0 实施计划](local-execution-implementation-plan.md#阶段-0--核验运行时和进程原语)
 
 ## 本项目的执行方案取舍
 
@@ -485,7 +517,7 @@ DSH 的受限后端组合了受限令牌、NTFS ACL 和 Low 完整性标签。�
 | 默认允许改哪些文件？ | 直接使用本机权限、在原目录约束写入、隔离副本后审查回写。 | 启动目录就是工作区，默认启用 DSH 式写入约束。选择直接操作原目录以保留工作流，并接受 ACL 和完整性标签的持久变化及部分隔离边界。用户可显式使用本机权限。 |
 | 工作中需要扩大权限怎么办？ | 启动另一会话、单次批准、批准后用于当前会话。 | 同一界面提供「仅允许本次」「允许本会话」「拒绝」。安装器可以在启动前申请，用户可恢复工作区权限。同一会话的结果和上下文仍可继续使用。 |
 | 怎样重构 `runCommand`？ | Pi 式一次性调用、DSH 式命令加显式任务、Codex 式可续接进程。 | 选 Codex 式交互。`execCommand` 统一启动短命令和长进程，`writeStdin` 续读或写入，列表和停止工具管理会话。`runCode` 走相同的执行层，结构化文件工具专注路径和编辑。 |
-| 怎样替换 Ink？ | 保留或扩展 Ink、用 Rust Ratatui 写薄前端、用 OpenTUI 保留 TypeScript。 | 选 OpenTUI Core 与 node-pty。Ratatui 路线需要单独维护 Rust 产物和与 Agent 的进程协议。OpenTUI 支持继续用 TypeScript 和 Node，只需升级到 Node 26.4 及以上并为交互入口准备 FFI。相比保留 Node 24 再加 Bun 前端，我们选用单一 Node 运行时。 [OpenTUI 运行时支持](https://opentui.com/docs/getting-started/runtime-support/) |
+| 怎样替换 Ink？ | 保留或扩展 Ink、用 Rust Ratatui 写薄前端、用 OpenTUI 保留 TypeScript。 | 选 OpenTUI Core 与 node-pty，现有 TypeScript 代码和界面可共用同一个 Node 运行时。开发时由 pnpm 安装项目级 Node 26，交互入口开启 FFI。 [OpenTUI 运行时支持](https://opentui.com/docs/getting-started/runtime-support/) |
 | 受限模式也开放 PTY 吗？ | 两种权限模式都接 PTY，或先验证本机权限模式的 ConPTY。 | 首版在本机权限模式开放 PTY，默认受限模式先提供可续接管道。受限 PTY 要额外验证受限令牌、终端启动方式和后代进程回收的组合。 |
 
 当前交互工具注册表还未注册真实 Shell。单轮 `shell-tools` 目前只评估是否选择 `runCommand`，多轮评估使用内存工作区模拟 `ls` 和 `cat`。迁移后，选择评估应检验模型能否在 Shell、文件工具和直接回答之间正确路由。模拟评估检验多步行为，Windows 本机集成测试检验真实写入、权限审批、输出截断、PTY 和进程回收。执行契约、依赖验证和每个阶段的完成条件见实施计划。 [当前工具注册表](../src/agent/tools/registry.ts) · [现有评估说明](../README.md#运行评估) · [分阶段实施计划](local-execution-implementation-plan.md)

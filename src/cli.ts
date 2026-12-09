@@ -1,15 +1,21 @@
 #!/usr/bin/env node
 import "dotenv/config";
 
+import { once } from "node:events";
+
 import type { LanguageModel } from "ai";
 import type * as ink from "ink";
 import type * as react from "react";
 
 import { createOpenAIModel, readOpenAIConfig } from "./agent/config.js";
+import { ExecutionSession } from "./agent/execution/session.js";
+import type { IExecutionBackend, TWriteScope } from "./agent/execution/types.js";
+import type * as windowsBackend from "./agent/execution/windows/backend.js";
 import { EVAL_SUITES, type TEvalSuite } from "./eval/dataset.js";
 import { openReportInViewer, shouldOpenReport } from "./eval/openReport.js";
 import type * as laminarRunner from "./eval/runLaminarSuite.js";
 import { ReportedEvaluationError, runLocalEvaluation } from "./eval/runLocalSuite.js";
+import { parseWriteScope, resolveWorkspaceRoot, WRITE_SCOPE_USAGE } from "./interactiveOptions.js";
 import { initializeLaminar, readLaminarConfig, shutdownLaminar, type TLaminarConfig } from "./laminar.js";
 import type { IOpenAIConfig } from "./types.js";
 import type * as ui from "./ui/App.js";
@@ -63,13 +69,43 @@ async function runEvaluation(args: readonly string[]): Promise<void> {
 	}
 }
 
-/** 运行交互式界面 */
-async function runInteractive(): Promise<void> {
+/** 退出时单独报告追踪刷新失败，保留会话清理的结果 */
+function reportTraceShutdownFailure(): void {
+	process.stderr.write("未能在退出前发送 Laminar 追踪数据。\n");
+}
+
+/** Windows x64 交互入口才加载本机文件与进程后端 */
+async function loadExecutionBackend(): Promise<IExecutionBackend | undefined> {
+	if (process.platform !== "win32" || process.arch !== "x64") {
+		return undefined;
+	}
+
+	try {
+		const { createWindowsExecutionBackend }: typeof windowsBackend =
+			await import("./agent/execution/windows/backend.js");
+		return createWindowsExecutionBackend();
+	} catch (error) {
+		const description: string = error instanceof Error ? error.message : "无法加载 Windows 原生依赖。";
+		process.stderr.write(`本地执行后端不可用：${description}\n`);
+		return undefined;
+	}
+}
+
+/**
+ * 运行交互式界面，生命周期内只使用启动时解析的工作区
+ * @param initialScope 用户选择的初始写入范围
+ */
+async function runInteractive(initialScope: TWriteScope): Promise<void> {
 	if (!process.stdin.isTTY) {
 		throw new Error("请在交互式终端中运行 nano-cli-agent。");
 	}
 
+	const workspaceRoot: string = resolveWorkspaceRoot(process.cwd());
+	const backend: IExecutionBackend | undefined = await loadExecutionBackend();
 	const laminarConfig: TLaminarConfig | undefined = readLaminarConfig(process.env);
+	const executionSession: ExecutionSession = new ExecutionSession({
+		workspaceRoot, initialScope, ...(backend === undefined ? {} : { backend }),
+	});
 	try {
 		await initializeLaminar(laminarConfig);
 
@@ -81,17 +117,33 @@ async function runInteractive(): Promise<void> {
 			import("react"),
 			import("./ui/App.js"),
 		]);
-		const app: ReturnType<typeof render> = render(createElement(App, { config }));
-		await app.waitUntilExit();
+		const app: ReturnType<typeof render> = render(createElement(App, { config, executionSession }));
+		const stdinLifetime: AbortController = new AbortController();
+		try {
+			// 后台作业可能继续占用事件循环，输入断开时主动结束界面
+			if (!process.stdin.readableEnded && !process.stdin.destroyed) {
+				await Promise.race([
+					app.waitUntilExit(),
+					once(process.stdin, "end", { signal: stdinLifetime.signal }),
+					once(process.stdin, "close", { signal: stdinLifetime.signal }),
+				]);
+			}
+		} finally {
+			stdinLifetime.abort();
+			app.unmount();
+		}
 	} finally {
-		if (laminarConfig !== undefined) {
-			await shutdownLaminar().catch((): void => {
-				process.stderr.write("未能在退出前发送 Laminar 追踪数据。\n");
-			});
+		try {
+			await executionSession.close();
+		} finally {
+			if (laminarConfig !== undefined) {
+				await shutdownLaminar().catch(reportTraceShutdownFailure);
+			}
 		}
 	}
 }
 
+/** 分发交互、帮助和评估命令 */
 async function main(): Promise<void> {
 	const args: string[] = process.argv.slice(2);
 	if (args.includes("--help") || args.includes("-h")) {
@@ -99,7 +151,8 @@ async function main(): Promise<void> {
 			[
 				"Nano CLI Agent",
 				"",
-				"在交互式终端运行 pnpm start。",
+				`在交互式终端运行 pnpm start ${WRITE_SCOPE_USAGE}。`,
+				"写入范围默认为 workspace，输入 /permissions workspace 可收回宿主权限。",
 				"输入 exit、quit 或按 Ctrl+C 退出。",
 				"",
 				`本地评估：pnpm eval ${SUITE_USAGE}`,
@@ -121,7 +174,7 @@ async function main(): Promise<void> {
 			return;
 		}
 
-		await runInteractive();
+		await runInteractive(parseWriteScope(args));
 	} catch (error) {
 		const fallback: string = isEvaluation ? "评估失败。" : "启动失败。";
 		const message: string = error instanceof Error ? error.message : fallback;

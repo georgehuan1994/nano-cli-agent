@@ -5,10 +5,33 @@
 			"name": "调试 Nano CLI Agent",
 			"type": "node",
 			"request": "launch",
-			"runtimeExecutable": "node",
+			"runtimeExecutable": "${workspaceFolder}/node_modules/.bin/node",
+			"windows": {
+				"runtimeExecutable": "${workspaceFolder}/node_modules/.bin/node.exe"
+			},
 			"runtimeArgs": ["--import", "tsx"],
 			"program": "${workspaceFolder}/src/cli.ts",
 			"cwd": "${workspaceFolder}",
+			"console": "integratedTerminal",
+			"internalConsoleOptions": "neverOpen",
+			"sourceMaps": true,
+			"skipFiles": ["<node_internals>/**", "**/node_modules/**"]
+		},
+		{
+			"name": "调试 Nano CLI Agent（本地执行）",
+			"type": "node",
+			"request": "launch",
+			"runtimeExecutable": "${workspaceFolder}/node_modules/.bin/node",
+			"windows": {
+				"runtimeExecutable": "${workspaceFolder}/node_modules/.bin/node.exe"
+			},
+			"runtimeArgs": ["--import", "tsx"],
+			"program": "${workspaceFolder}/src/cli.ts",
+			"cwd": "${workspaceFolder}/.vscode/nano-workspace",
+			"env": {
+				"DOTENV_CONFIG_PATH": "${workspaceFolder}/.env"
+			},
+			"preLaunchTask": "准备 Nano 本地执行调试工作区",
 			"console": "integratedTerminal",
 			"internalConsoleOptions": "neverOpen",
 			"sourceMaps": true,

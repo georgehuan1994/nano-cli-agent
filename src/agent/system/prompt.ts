@@ -13,6 +13,8 @@ export const INTERACTIVE_SYSTEM_PROMPT: string = [
 	"Cite the URLs returned by the tool next to the claims they support.",
 	"If a search fails, explain the error. If it returns no results, say so.",
 	"If the snippets do not support a conclusion, explain what you could not verify.",
+	"When local file tools are available, use listFiles to inspect directory structure, "
+		+ "readFile to read files, and searchFiles for literal text searches.",
 ].join(" ");
 
 export const SUMMARY_SYSTEM_PROMPT: string = [

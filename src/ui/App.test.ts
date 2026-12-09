@@ -10,6 +10,8 @@ import { setImmediate } from "node:timers/promises";
 import { render } from "ink";
 import { createElement } from "react";
 
+import { ExecutionSession } from "../agent/execution/session.js";
+import { resolveWorkspaceRoot } from "../interactiveOptions.js";
 import type { IOpenAIConfig } from "../types.js";
 import { App } from "./App.js";
 
@@ -17,10 +19,10 @@ import { App } from "./App.js";
 function noop(): void {}
 
 /**
- * 在交互界面提交一次、取消一次并继续对话
+ * 在交互界面收回宿主权限、取消活跃轮次并继续对话
  * @param context 用于还原 fetch 的测试上下文
  */
-async function cancelFromKeyboard(context: TestContext): Promise<void> {
+async function useLocalPermissionsAndCancelFromKeyboard(context: TestContext): Promise<void> {
 	const input: PassThrough = Object.assign(new PassThrough(), {
 		isTTY: true, setRawMode: noop, ref: noop, unref: noop,
 	});
@@ -91,18 +93,29 @@ async function cancelFromKeyboard(context: TestContext): Promise<void> {
 	output.setEncoding("utf8").on("data", onFrame);
 	const original: string = process.cwd();
 	const directory: string = mkdtempSync(join(tmpdir(), "nano-cli-ink-"));
+	const executionSession: ExecutionSession = new ExecutionSession({
+		workspaceRoot: resolveWorkspaceRoot(directory), initialScope: "host",
+	});
 	process.chdir(directory);
 	let app: ReturnType<typeof render> | undefined;
 	try {
-		app = render(createElement(App, { config }), {
+		app = render(createElement(App, { config, executionSession }), {
 			stdin: input as unknown as NodeJS.ReadStream,
 			stdout: output as unknown as NodeJS.WriteStream,
 			debug: true, patchConsole: false,
 		});
-		await waitForPrompt("Nano CLI Agent");
+		await waitForPrompt("写入范围 host");
 		await setImmediate();
 		await submit("first-turn");
 		await waitForPrompt("first-answer");
+
+		await submit("/permissions host");
+		await waitForPrompt("可用权限命令为 /permissions workspace");
+		assert.equal(executionSession.scope, "host");
+		await submit("/permissions workspace");
+		await waitForPrompt("宿主权限已收回");
+		assert.equal(executionSession.scope, "workspace");
+		assert.equal(requests.length, 1);
 
 		const running: Promise<unknown[]> = once(gateway, "running", { signal: AbortSignal.timeout(5_000) });
 		await submit("cancel-me");
@@ -115,9 +128,11 @@ async function cancelFromKeyboard(context: TestContext): Promise<void> {
 		const followUp: string | undefined = requests[2];
 		assert.ok(followUp?.includes("first-turn") === true && followUp.includes("first-answer"));
 		assert.ok(followUp.includes("follow-up") && !followUp.includes("cancel-me"));
+		assert.ok(!followUp.includes("/permissions"));
 	} finally {
 		app?.unmount();
 		app?.cleanup();
+		await executionSession.close();
 		input.destroy();
 		output.destroy();
 		process.chdir(original);
@@ -125,4 +140,4 @@ async function cancelFromKeyboard(context: TestContext): Promise<void> {
 	}
 }
 
-void test("Ink 按 Esc 能取消活跃请求并保留先前会话供下一轮追问", cancelFromKeyboard);
+void test("Ink 只在本地处理 /permissions，按 Esc 取消后能继续对话", useLocalPermissionsAndCancelFromKeyboard);

@@ -16,9 +16,37 @@
 
 ## 阶段 0 · 核验运行时和进程原语
 
-- Windows x64 发布包以 Node.js 26.4.0 及以上的 26.x 为基线，保留 ESM，交互入口使用 `--experimental-ffi`。`src/cli.ts` 先检查版本，再动态加载 `@opentui/core`。若当前 Node 需要 FFI 启动参数，由入口使用 `process.execPath`、受信任的脚本路径和固定参数重新启动一次，继承原终端与退出状态。开发入口使用本仓库解析出的 `tsx` loader，发布入口使用 `dist` 中的 JavaScript。`--help` 和 `eval` 不进入 TUI 初始化。当前开发环境使用 Node 24.19.0，未满足 OpenTUI Node 原生验收要求。 [OpenTUI 运行时支持](https://opentui.com/docs/getting-started/runtime-support/) · [Node 26.4 FFI](https://nodejs.org/download/release/v26.4.0/docs/api/ffi.html)
+- Windows x64 发布包以 Node.js 26.4.0 及以上的 26.x 为基线，保留 ESM，交互入口使用 `--experimental-ffi`。仓库通过 pnpm 安装同一范围的项目级开发运行时，用 `pnpm exec node --version` 核对版本。`src/cli.ts` 先检查版本，再动态加载 `@opentui/core`。若当前 Node 需要 FFI 启动参数，由入口使用 `process.execPath`、受信任的脚本路径和固定参数重新启动一次，继承原终端与退出状态。开发入口使用本仓库解析出的 `tsx` loader，发布入口使用 `dist` 中的 JavaScript。`--help` 和 `eval` 不进入 TUI 初始化。 [OpenTUI 运行时支持](https://opentui.com/docs/getting-started/runtime-support/) · [Node 26.4 FFI](https://nodejs.org/download/release/v26.4.0/docs/api/ffi.html)
 - 使用一次性的最小包验证原生组合，锁定通过测试的 `@opentui/core` 和 `node-pty` 版本，并验证可选原生包 `@opentui/core-win32-x64`。从干净目录安装该探针并调用 `createCliRenderer`、创建嵌入终端、画一帧并销毁。再用探针启动 ConPTY，验证输入、窗口尺寸变化、输出、退出和清理。该阶段不依赖 Nano 的完整发布包。 [OpenTUI 发布要求](https://opentui.com/docs/ship/deploy/) · [OpenTUI 嵌入终端](https://opentui.com/docs/components/embedded-terminal/) · [node-pty](https://github.com/microsoft/node-pty)
 - 使用精确版本 `@deepseek-ai/dsh-sandbox-windows-acl@0.2.2-rc.5` 的公开 `AclSandbox`。实际发布类型的 `spawn` 接收程序、参数、工作目录和 stdio 形态，默认管道模式在 `wait()` 结束时返回缓冲结果。原型需验证其 `stdio: "inherit"` 路径经独立 Node helper 提供双向流与进程树回收，并验证 `tempDir: null` 配合工作区内的 `TEMP`、`TMP` 后能运行 PowerShell、Git、Node 和 `pnpm`。记录 PowerShell 语言模式及不兼容项。 [固定版本 npm 元数据](https://registry.npmjs.org/@deepseek-ai%2Fdsh-sandbox-windows-acl/0.2.2-rc.5) · [DSH Windows ACL](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sandbox/sandbox-windows-acl/README.zh.md)
+
+### 阶段 0 验收记录
+
+2026-12-09 在 Windows 11 Pro 25H2 x64（build `26200.6584`）上实测，外层进程使用管理员的 High 完整性令牌。两个探针分别在仓库外的干净目录安装，通过仓库 `pnpm exec node -p process.execPath` 得到的 Node 绝对路径运行。OpenTUI 探针由 `pnpm pack` 打包，再由空项目安装 `.tgz`。两组探针均在新目录用冻结锁文件复装并通过复验，ACL 探针的 18 项断言包含对已知限制的检查，权限变更限定在专用 NTFS 临时工作区。阶段 2 仍需在普通账户下验收。 [相关概念](ai-agents-fundamentals.md#shell--code-execution)
+
+| 组件 | 通过版本或构件 |
+| --- | --- |
+| 项目运行时 | Node.js `26.15.0` 与 pnpm `11.25.0`。OpenTUI 入口启用 `--experimental-ffi`。 |
+| OpenTUI Core | `@opentui/core@0.9.17`，pnpm 自动安装 `@opentui/core-win32-x64@0.9.17`，实测加载 `opentui.dll`。 |
+| Windows PTY | `node-pty@1.1.0`，设置 `useConptyDll: true`。随包的 `conpty.dll` 和 `OpenConsole.exe` 文件版本均为 `1.23.2510.08001`。 |
+| Windows ACL | `@deepseek-ai/dsh-sandbox-windows-acl@0.2.2-rc.5`，`@deepseek-ai/dsh-win32-process@0.2.2-rc.5`，`koffi@3.1.1` 与 `@koromix/koffi-win32-x64@3.1.1`。 |
+
+| 探针 | 通过的断言 |
+| --- | --- |
+| OpenTUI 原生渲染 | 在真实外层 ConPTY 中调用 `createCliRenderer()`，创建嵌入终端并写入标记，在实际输出的 VT 帧中捕获该标记。等待 `renderer.closed` 后确认退出备用屏幕、退出码为 `0`、进程已回收。 |
+| ConPTY 交互与清理 | 子进程收到并回显 `k`，报告窗口由 `80×25` 变为 `101×37`。交互退出返回预设的 `17`，强制关闭返回 `1`。独立 PTY 宿主写完结果后显式退出，外层确认宿主、渲染进程及两个交互夹具的 PID 均已消失，探针退出码为 `0`。 |
+| AclSandbox 默认管道 | `wait()` 返回相互独立的 `stdout`、`stderr` 缓冲区，各 `16` 字节，退出码为预设的 `17`。 |
+| AclSandbox 继承标准流与 Job | 独立 Node helper 启动受限夹具，探针主进程在退出前收到准备标记、写入 UTF-8 输入并收到回显，`stderr` 保持独立。`wait()` 的两个缓冲区为空，退出码为 `23`。另用已启动的子、孙进程确认正常结束与强制终止 helper 两种情况下 PID 均消失。 |
+| AclSandbox 工作区与工具 | `tempDir: null`，`TEMP` 和 `TMP` 均指向工作区内的 `tmp`。Node `26.15.0` 写入成功，相邻目录的夹具哨兵写入返回 `EPERM` 且内容保持。Git `2.55.0.windows.5` 的版本查询、`init` 和 `status` 通过，pnpm `11.25.0` 的版本查询、`exec` 和 `run` 通过，后两项实际执行 Node `26.15.0`。两版受限 PowerShell 通过 `&` 调用 Git、项目 Node 和 pnpm 脚本，三个命令的 `$LASTEXITCODE` 均为 `0`。 |
+| PowerShell 临时文件 | Windows PowerShell `5.1.26100.6584` 和 PowerShell `7.7.0` 均报告 `FullLanguage`，均能在工作区临时目录创建和删除 `New-TemporaryFile` 生成的文件。 |
+
+#### 兼容性记录
+
+- `node-pty@1.1.0` 使用系统 ConPTY 强制关闭时复现 `AttachConsole failed`。随包 ConPTY 完成同样的交互和关闭验证，且本次运行没有这条诊断。两种模式仍可能留下活动的 Node 句柄，`1.2.0-beta.19` 也复现了宿主无法自然退出。验收使用可显式结束的独立 PTY 宿主，宿主确认会话退出并写完输出后结束自身，再由外层核对 PID。阶段 2 的宿主 Job 仍需验证整棵进程树回收。 [系统 ConPTY 关闭竞态](https://github.com/microsoft/node-pty/issues/952) · [宿主退出问题](https://github.com/microsoft/node-pty/issues/887)
+- AclSandbox 探针的 pnpm 配置单独允许 `koffi@3.1.1` 的安装脚本使用 Windows x64 预编译构件。pnpm 通过项目 Node 直接执行已解析的 `pnpm.cjs`，使受限环境中的版本查询、`exec` 和 `run` 都使用项目运行时。Windows 的现有 `pnpm.cmd` 会优先调用与它同目录的全局 Node。
+- 精简环境需保留 `PATHEXT`。移除后，两版 PowerShell 即使收到完整 `.exe` 路径，也可能没有命令输出且 `$LASTEXITCODE` 为空，宿主对照组同样复现。探针加入 `.COM;.EXE;.BAT;.CMD` 后通过。
+- 两版 PowerShell 都以 `FullLanguage` 启动。Windows PowerShell 5.1 执行测试用的 `Add-Type` 返回 Win32 `1314`（`ERROR_PRIVILEGE_NOT_HELD`），PowerShell 7.7.0 的同一测试通过。5.1 的 `-File` 启动还受到本机脚本执行策略限制。用 `Start-Process` 将输出重定向到工作区文件时，5.1 返回 Win32 `5`（拒绝访问），7.7.0 写出了目标输出但返回的进程对象没有退出码。5.1 的部分本地化错误按 UTF-8 解码出现乱码，探针以错误编号核对。语言模式、执行策略、进程启动方式和 Windows 令牌权限需要分别记录。 [PowerShell 语言模式](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_language_modes) · [PowerShell 执行策略](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies)
+- 仅断开 IPC 并保持标准流打开时，等候 `500 ms` 后 helper、子进程和孙进程均仍存活。固定版本的 `wait()` 在继承路径调用同步 Win32 等待，阻塞期间 helper 无法及时执行 JavaScript `disconnect` 回调。直接终止 helper 后，Job 回收通过。阶段 2 的监督进程失联处理需要独立于 helper 的 JavaScript 事件循环。 [固定版本进程源码](https://unpkg.com/@deepseek-ai/dsh-win32-process@0.2.2-rc.5/src/process.ts)
 
 ## 阶段 1 · 固定执行会话与工具契约
 
@@ -52,19 +80,35 @@
 - 每份作业日志最多保留 256 KiB，管道区分 stdout 与 stderr，PTY 记录终端合流。读取游标采用单调的输出位置，标明过期、截断及 `nextCursor`。模型每次拿到最多 16 KiB 的输出页，按 UTF-8 边界截断，超量时继续排空管道并丢弃超出预算的前缀。TUI 的终端滚动区使用独立的有界视图，原始 VT 字节只送终端组件，工具摘要使用安全文本。
 - 单轮取消中断模型、待审批与尚未交回的前台执行。已交回的作业跨轮存在，可由用户或 `stopExecution` 停止。会话退出、终端断开或监督进程失联时清理所有作业。终止会结束进程及后续输出，已经发生的文件变更由工具结果如实保留。
 
+### 阶段 1 验收记录
+
+- CLI 解析并固定启动目录的真实路径。默认写入范围为 `workspace`，`--write-scope host` 显式授予本会话宿主权限。`/permissions workspace` 在界面本地收回授权，交互退出时等待执行会话清理。
+- 使用假后端验证九个工具。覆盖等待窗口和硬超时、跨轮作业、取消和重复停止、宿主审批及撤销、UTF-8 输出分页、外部只读、二进制文件和补丁冲突。通过模拟模型请求验证工具接线和原有消息数组入口。 [执行会话](../src/agent/execution/session.ts) · [工具协议](../src/agent/tools/execution.ts)
+- 当前 CLI 启动时没有可用的本地后端，工具注册表会省略本地工具。下一阶段通过后端接口接入 Windows 进程、路径和文件操作。 [后端接口](../src/agent/execution/types.ts)
+
 ## 阶段 2 · 实现 Windows 后端
 
 ### 工作区执行
 
-1. 在 `src/agent/` 下实现平台无关的执行器接口与作业管理。固定输入包括已解析的工作区根、实际权限、程序与参数、`cwd`、stdin 模式和取消信号。固定输出包括字节流、启动状态、退出和终止结果。未来 macOS、Linux 各自实现执行器，初版对尚无可用后端的平台返回 `unavailable`。
+1. 将 Windows 执行后端接入阶段 1 的平台无关接口与作业管理。将已授权的 shell 命令或源码映射为可信程序和参数，使用已解析的工作区根、实际权限、`cwd`、stdin 模式和取消信号。返回字节流、启动状态、退出和终止结果。未来 macOS、Linux 各自实现后端，初版对尚无可用后端的平台返回 `unavailable`。
 2. 为每个工作区命令启动受信任的 Node helper。在 helper 创建 `AclSandbox` 时传入 `mode: "workspace-write"`、`writableDirs: [workspaceRoot]`、`writeSid: workspaceWriteSid(workspaceRoot)` 和 `tempDir: null`。将子进程 `TEMP` 和 `TMP` 放在同一工作区内的会话临时目录，预先检查实际路径并在退出后清理。由 helper 调用 `init()` 和 `spawn({ stdio: "inherit" })`，使父进程可边读边限制 stdout、stderr，用 DSH 的 kill-on-close Job 管理受限进程。
-3. 先在可信进程中筛选环境变量，再启动 helper 和 PowerShell。保留运行工具所需的 Windows 环境和工具路径，排除 Agent 网关、追踪及其他传给 Agent 的凭据。使用 Node 子进程 IPC 通道传递配置和真实启动状态，payload 只继承用于执行的标准流。helper 侦测 IPC 断开后退出，由 Job 清理 payload。用绝对路径优先启动 `pwsh.exe`，不可用时选择 Windows PowerShell 5.1，关闭 profile。向模型和 TUI 提供实际方言。分别验证多行命令、Unicode 传输、PowerShell 命令和原生程序的退出码，以及 5.1 与 7 的脚本编码及链式语法差异。 [PowerShell CLI 方言](https://docs.pi.dev/latest/windows#let-the-model-use-powershell)
+3. 先在可信进程中筛选环境变量，再启动 helper 和 PowerShell。保留运行工具所需的 Windows 环境（包括 `PATHEXT`）和工具路径，排除 Agent 网关、追踪及其他传给 Agent 的凭据。使用 Node 子进程 IPC 通道传递配置和真实启动状态，payload 只继承用于执行的标准流。监督进程失联的检测和 helper 的终止由独立于 helper JavaScript 事件循环的机制处理，helper 退出后由 Job 清理 payload。用绝对路径优先启动 `pwsh.exe`，不可用时选择 Windows PowerShell 5.1，关闭 profile。向模型和 TUI 提供实际方言。分别验证多行命令、Unicode 传输、PowerShell 命令和原生程序的退出码，以及 5.1 与 7 的脚本编码及链式语法差异。 [PowerShell CLI 方言](https://docs.pi.dev/latest/windows#let-the-model-use-powershell)
 4. 在建立继承 ACE、Low 完整性和受限令牌后才运行命令。失败时报告 `unavailable` 或 `spawn_failed`，不启动宿主进程替代。工作区根需要是可由启动用户授权的本地 NTFS 目录。非所有者、卷根或其他无法安全授权的目录给出可定位的 `unavailable`。首次在当前 CLI 会话配置工作区权限前，TUI 显示工作区实际路径和将要建立的常驻 ACE 及 Low 标签。退出时释放令牌及会话资源，常驻授权不会随进程退出拆除。声明并验证 NTFS 硬链接共享对象的边界，覆盖常见 `pnpm` 依赖形式。文件 ACL 约束写入和删除，读取、联网及 `.env` 文件可见性需要独立边界。 [DSH Windows ACL 机制与边界](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sandbox/sandbox-windows-acl/README.zh.md)
 
 ### 宿主管道与交互终端
 
 - Windows x64 发布包包含自有 Win32 helper。可信 launcher 在创建时通过 Job 属性绑定目标，确保目标运行前就置于受管理的进程树内。Job 禁止 breakaway，使用独占的 kill-on-close 句柄。helper 监控监督进程和取消通知，在正常结束、取消、硬超时和监督进程退出时关闭 Job。普通宿主执行使用管道。宿主 PTY 由 `node-pty` 创建 ConPTY 并只启动该可信 launcher，launcher 再在 Job 内启动目标程序。管理员提升交给 Windows 与用户。 [Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) · [ConPTY](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session) · [node-pty 的权限模型](https://github.com/microsoft/node-pty#security)
 - 控制通道和终端 stdin 明确分离。命令、参数、有效权限及启动信号由受信任的 supervisor 传入。终端输出、模型文本与子进程不能替代控制消息。验证 UI、Node 和 helper 分别异常退出时能终止孙进程。完整安装产物通过进程测试后，才发布 `inputMode: "pty"` 能力。
+
+### 阶段 2 验收记录
+
+- Windows x64 交互入口已接入真实后端。受限进程沿用 `AclSandbox@0.2.2-rc.5`，监督进程持有外层 kill-on-close Job。实测工作区文件可创建、修改、重命名和删除，独立的外部哨兵写入被拒绝。Unicode 输入输出、非零退出码、持续排空和 helper 或监督进程异常退出后的子孙回收均通过。
+- 宿主管道由 Win32 launcher 在创建目标时绑定 Job。随包 ConPTY 在内部夹具中验证了输入、输出和退出。CLI 在阶段 4 的安装产物验收后开放 PTY。
+- 原生文件工具核验已打开的 Win32 句柄。实测外部只读、目录和文本分页、字面量搜索、二进制识别、补丁冲突及重解析点拒绝。工作区补丁由受限 worker 应用。
+- 同卷硬链接夹具通过两条路径指向同一个 NTFS 对象。ACL 和 Low 标签附在对象上，预存别名会共用写入授权。结构化补丁拒绝就地覆盖有多个链接的文件。受限 shell 仍保留这个上游边界，Nano 和 Node 应安装在工作区之外。
+- Windows 11 x64 上使用项目 Node `26.15.0`，实际执行了 15 项原生测试。额外复验的子进程使用 Medium 完整性、未提升、Administrators 组仅用于拒绝的过滤令牌，15 项通过。验证工具的自动策略拦截了创建临时标准账户的命令，独立普通账户验收仍待完成。过滤令牌沿用内置管理员身份，并在令牌内恢复了用户自己的默认对象访问权限。
+- 两种 PowerShell 方言均传输多行脚本和 Unicode 并回传原生退出码 `19`。`&&` 在 PowerShell 7 执行后续语句，Windows PowerShell 5.1 返回错误。已检查 `pnpm pack` 产物包含预编译 launcher 和三个运行 worker，并在干净目录安装了该包。
+- 正常完成、硬超时和会话关闭会清理操作临时目录。系统强制终止监督 Node 时，Windows Job 接管进程树回收，已经写入磁盘的临时文件可能保留。
 
 ## 阶段 3 · 权限流程与 OpenTUI
 

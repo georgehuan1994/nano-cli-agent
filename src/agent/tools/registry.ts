@@ -2,6 +2,7 @@ import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 
 import type { HistoryTurn } from "../context/sessionHistory.js";
+import { createExecutionTools, type TExecutionToolSession } from "./execution.js";
 import { createHistoryTools } from "./history.js";
 import { createWebSearchTool } from "./webSearch.js";
 
@@ -28,15 +29,22 @@ const timeTools: ToolSet = {
 };
 
 /**
- * 为模型提供业务工具，有会话档案时再附上搜索和回读工具
+ * 为模型提供业务工具，并根据当前会话附上历史和本地执行工具
  * @param apiKey 网关与 DeepSeek Search API 共用的密钥
  * @param turn 当前轮次的档案，包含历轮记录和本轮已暂存的消息
  * @param pageLimit 在回查工具执行时读取当前步骤允许的返回码点数
+ * @param executionSession 本轮使用的执行会话，后端可用时才注册本地工具
  */
-export function createTools(apiKey: string, turn?: HistoryTurn, pageLimit?: () => number): ToolSet {
+export function createTools(
+	apiKey: string,
+	turn?: HistoryTurn,
+	pageLimit?: () => number,
+	executionSession?: TExecutionToolSession,
+): ToolSet {
 	return {
 		...timeTools,
 		webSearch: createWebSearchTool(apiKey),
 		...(turn === undefined ? {} : createHistoryTools(turn, pageLimit)),
+		...(executionSession?.available === true ? createExecutionTools(executionSession) : {}),
 	};
 }
