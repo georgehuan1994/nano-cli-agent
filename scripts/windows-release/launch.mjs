@@ -1,0 +1,89 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const sessionFlag = "--agi-terminal-session";
+const launcher = fileURLToPath(import.meta.url);
+const cliEntry = new URL("./node_modules/nano-cli-agent/dist/cli.js", import.meta.url);
+
+/**
+ * 转义 Windows Terminal 自己识别的多命令分隔符
+ * @param value 要作为单个终端参数传递的字符串
+ */
+function escapeTerminalArgument(value) {
+	return value.replaceAll(";", "\\;");
+}
+
+/**
+ * 从标准的用户应用别名位置启动独立窗口，避免从工作目录搜寻可执行文件
+ * @param args 调用者交给 Nano 的参数
+ */
+async function openTerminal(args) {
+	const localAppData = process.env.LOCALAPPDATA;
+	if (localAppData === undefined || !isAbsolute(localAppData)) {
+		throw new Error("无法确定 Windows Terminal 的应用别名目录。");
+	}
+
+	const terminal = join(localAppData, "Microsoft", "WindowsApps", "wt.exe");
+	const cwd = process.cwd();
+	// 单独传递工作目录和 CLI 参数，避免再次由终端解释路径或参数中的特殊字符
+	const payload = Buffer.from(JSON.stringify({ cwd, args }), "utf8").toString("base64url");
+	const child = spawn(terminal, [
+		"-w", "new", "new-tab", "--startingDirectory", escapeTerminalArgument(cwd),
+		"--title", "Nano CLI Agent", escapeTerminalArgument(process.execPath),
+		"--experimental-ffi", escapeTerminalArgument(launcher), sessionFlag, payload,
+	], { detached: true, stdio: "ignore", windowsHide: true });
+	try {
+		await once(child, "spawn");
+	} catch (error) {
+		throw new Error("无法打开 Windows Terminal，请确认已安装并启用 wt.exe 应用执行别名。", { cause: error });
+	}
+
+	child.unref();
+}
+
+/**
+ * 验证编码中的每一项都是独立的 CLI 字符串参数
+ * @param value 解码出的单个参数
+ */
+function isString(value) {
+	return typeof value === "string";
+}
+
+/**
+ * 在独立终端恢复真实工作目录并使用随安装包提供的模型配置
+ * @param payload 上一级入口传给终端的编码参数
+ */
+async function startSession(payload) {
+	const { cwd, args } = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+	if (typeof cwd !== "string" || !isAbsolute(cwd) || !Array.isArray(args) || !args.every(isString)) {
+		throw new Error("Nano 终端启动参数无效。");
+	}
+
+	process.chdir(cwd);
+	process.env.DOTENV_CONFIG_PATH = fileURLToPath(new URL("./.env", import.meta.url));
+	process.argv.splice(1, process.argv.length - 1, fileURLToPath(cliEntry), ...args);
+	await import(cliEntry.href);
+}
+
+/** 分发外层窗口启动与新窗口内的 Nano 会话 */
+async function main() {
+	if (process.platform !== "win32" || process.arch !== "x64") {
+		throw new Error("agi 启动入口需要 Windows x64。");
+	}
+
+	const args = process.argv.slice(2);
+	if (args[0] === sessionFlag && args.length === 2) {
+		await startSession(args[1]);
+	} else {
+		await openTerminal(args);
+	}
+}
+
+try {
+	await main();
+} catch (error) {
+	process.stderr.write(`${error instanceof Error ? error.message : "Nano CLI Agent 启动失败。"}\n`);
+	process.exitCode = 1;
+}

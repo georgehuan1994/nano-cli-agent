@@ -24,6 +24,7 @@
 		"test:package:windows": "node scripts/test-windows-package.mjs",
 		"build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/build-windows-launcher.mjs",
 		"build:windows": "node scripts/build-windows-launcher.mjs",
+		"release": "node scripts/release-windows.mjs",
 		"lint": "eslint src --max-warnings 0",
 		"lint:fix": "eslint src --fix --max-warnings 0",
 		"check": "pnpm lint && tsc -p tsconfig.json"
