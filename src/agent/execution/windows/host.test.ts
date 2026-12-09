@@ -289,6 +289,7 @@ async function interactWithPty(context: TestContext): Promise<void> {
 		"console.log('pty-ready=' + String(process.stdout.isTTY));",
 		"process.stdin.once('data', (value) => {",
 		"    console.log('pty-input=' + value.toString());",
+		"    console.log('pty-size=' + process.stdout.getWindowSize().join('x'));",
 		"    process.stdin.pause();",
 		"    process.exitCode = 17;",
 		"});",
@@ -299,8 +300,12 @@ async function interactWithPty(context: TestContext): Promise<void> {
 	assert.equal(result.status, "started", output.stderr);
 	try {
 		await waitForOutput(output, "terminal", "pty-ready=true");
-		await result.process.writeStdin("k", AbortSignal.timeout(1000));
+		assert.ok(result.process.resizeTerminal !== undefined);
+		assert.ok(result.process.writeTerminal !== undefined);
+		await result.process.resizeTerminal(64, 21, AbortSignal.timeout(1000));
+		await result.process.writeTerminal(Uint8Array.from([0x6b]), AbortSignal.timeout(1000));
 		await waitForOutput(output, "terminal", "pty-input=k");
+		await waitForOutput(output, "terminal", "pty-size=64x21");
 		assert.deepEqual(await result.process.exited, { status: "exited", exitCode: 17 });
 	} finally {
 		await result.process.stop();

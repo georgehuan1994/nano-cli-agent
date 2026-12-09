@@ -7,7 +7,8 @@ import { dirname } from "node:path";
 import type { Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import type { IExecutionFailure, TBackendExit, TBackendStart, TOutputChannel } from "../types.js";
+import { isTerminalDimension } from "../terminalOutput.js";
+import type { IExecutionFailure, IRunningProcess, TBackendExit, TBackendStart, TOutputChannel } from "../types.js";
 import type { IWindowsInvocation } from "./invocation.js";
 
 const LAUNCHER: string = fileURLToPath(new URL("../../../../dist/native/nano-windows-launcher.exe", import.meta.url));
@@ -39,9 +40,39 @@ interface ITransport {
 	write(chars: string): Promise<void>;
 	/** 关闭管道 stdin */
 	end(): Promise<void>;
+	/** 仅 ConPTY 传输提供的界面级操作 */
+	terminal?: ITerminalTransport;
 	/** 启动协议无法完成时退出 transport */
 	abortTransport(): void;
 }
+
+interface ITerminalTransport {
+	/**
+	 * 将实际用户输入或终端回应原样发给 ConPTY
+	 * @param data 需要写入的字符或原始字节
+	 */
+	write(data: string | Uint8Array): Promise<void>;
+	/**
+	 * 调整 ConPTY 的网格尺寸
+	 * @param columns 字符列数
+	 * @param rows 字符行数
+	 */
+	resize(columns: number, rows: number): Promise<void>;
+}
+
+type TPtyRequest = {
+	/** 键盘输入或终端自动回应 */
+	type: "input";
+	/** 交由 node-pty 直接写入的内容 */
+	data: string | Buffer;
+} | {
+	/** 终端区域改变尺寸 */
+	type: "resize";
+	/** 新的字符列数 */
+	columns: number;
+	/** 新的字符行数 */
+	rows: number;
+};
 
 type TStartStatus = { status: "started" } | IExecutionFailure;
 type TOutputListener = (channel: TOutputChannel, bytes: Uint8Array) => void;
@@ -186,7 +217,7 @@ function ptyTransport(
 		: [];
 	const child: ChildProcess = fork(entry, [LAUNCHER, ...args], {
 		cwd: LAUNCHER_DIRECTORY, env: { ...invocation.env, NANO_WINDOWS_LAUNCHER_HANDSHAKE: handshake },
-		execArgv, stdio: ["ignore", "ignore", "pipe", "ipc"],
+		execArgv, stdio: ["ignore", "ignore", "pipe", "ipc"], serialization: "advanced",
 		windowsHide: true,
 	});
 	const pid: ICompletion<number | undefined> = completion();
@@ -214,10 +245,10 @@ function ptyTransport(
 	}
 
 	/**
-	 * 只通过独立 IPC 请求向终端写入字符
-	 * @param chars 普通输入，不与可信 launcher 控制混用
+	 * 使用独立 IPC 交付一次终端操作
+	 * @param request 只由持有 ConPTY 的进程处理的请求
 	 */
-	function write(chars: string): Promise<void> {
+	function sendRequest(request: TPtyRequest): Promise<void> {
 		/**
 		 * 将写入请求交给持有 ConPTY 的进程
 		 * @param resolve 请求开始处理
@@ -236,10 +267,31 @@ function ptyTransport(
 				}
 			}
 
-			child.send({ type: "input", chars }, sent);
+			child.send(request, sent);
 		}
 
 		return new Promise<void>(send);
+	}
+
+	/**
+	 * 向 PTY 写入字符或未经 UTF-8 转换的终端协议字节
+	 * @param data 实际键盘输入或自动回应
+	 */
+	function write(data: string | Uint8Array): Promise<void> {
+		return sendRequest({ type: "input", data: typeof data === "string" ? data : Buffer.from(data) });
+	}
+
+	/**
+	 * 请求真实 ConPTY 调整尺寸
+	 * @param columns 字符列数
+	 * @param rows 字符行数
+	 */
+	function resize(columns: number, rows: number): Promise<void> {
+		if (!isTerminalDimension(columns) || !isTerminalDimension(rows)) {
+			return Promise.reject(new Error("终端的行列数必须是有效的正整数"));
+		}
+
+		return sendRequest({ type: "resize", columns, rows });
 	}
 
 	/** PTY 通过终端字符表达 EOF */
@@ -256,7 +308,43 @@ function ptyTransport(
 	child.stderr?.on("data", onOutput.bind(undefined, "stderr"));
 	child.on("message", receive);
 	child.once("close", closed);
-	return { pid: pid.promise, closed: done.promise, write, end, abortTransport };
+	return { pid: pid.promise, closed: done.promise, write, end, abortTransport, terminal: { write, resize } };
+}
+
+/**
+ * 绑定带操作有效期的界面接口，普通主管道没有伪终端能力
+ * @param terminal 进程实际使用的 ConPTY 传输
+ */
+function terminalControls(
+	terminal: ITerminalTransport | undefined,
+): Pick<IRunningProcess, "writeTerminal" | "resizeTerminal"> {
+	if (terminal === undefined) {
+		return {};
+	}
+
+	const transport: ITerminalTransport = terminal;
+	/**
+	 * 在发送到独立终端宿主之前确认输入连接仍然有效
+	 * @param data 终端输入或自动回应
+	 * @param signal 当前终端连接的有效期
+	 */
+	function writeTerminal(data: string | Uint8Array, signal: AbortSignal): Promise<void> {
+		signal.throwIfAborted();
+		return transport.write(data);
+	}
+
+	/**
+	 * 在发送到独立终端宿主之前确认尺寸调整仍然有效
+	 * @param columns 字符列数
+	 * @param rows 字符行数
+	 * @param signal 当前终端连接的有效期
+	 */
+	function resizeTerminal(columns: number, rows: number, signal: AbortSignal): Promise<void> {
+		signal.throwIfAborted();
+		return transport.resize(columns, rows);
+	}
+
+	return { writeTerminal, resizeTerminal };
 }
 
 class ControlProtocol {
@@ -580,7 +668,10 @@ export async function startWindowsHost(
 		}
 
 		handedOff = true;
-		return { status: "started", shell: invocation.shell, process: { exited, writeStdin, closeStdin, stop } };
+		return {
+			status: "started", shell: invocation.shell,
+			process: { exited, writeStdin, closeStdin, stop, ...terminalControls(connectedTransport.terminal) },
+		};
 	} catch (error) {
 		return signal.aborted ? { status: "cancelled", message: "已取消宿主启动。" } : {
 			status: "spawn_failed", message: error instanceof Error ? error.message : "无法启动 Windows 宿主。",

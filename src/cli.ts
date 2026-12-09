@@ -1,14 +1,9 @@
 #!/usr/bin/env node
 import "dotenv/config";
 
-import { once } from "node:events";
-
 import type { LanguageModel } from "ai";
-import type * as ink from "ink";
-import type * as react from "react";
 
 import { createOpenAIModel, readOpenAIConfig } from "./agent/config.js";
-import { ExecutionSession } from "./agent/execution/session.js";
 import type { IExecutionBackend, TWriteScope } from "./agent/execution/types.js";
 import type * as windowsBackend from "./agent/execution/windows/backend.js";
 import { EVAL_SUITES, type TEvalSuite } from "./eval/dataset.js";
@@ -16,9 +11,11 @@ import { openReportInViewer, shouldOpenReport } from "./eval/openReport.js";
 import type * as laminarRunner from "./eval/runLaminarSuite.js";
 import { ReportedEvaluationError, runLocalEvaluation } from "./eval/runLocalSuite.js";
 import { parseWriteScope, resolveWorkspaceRoot, WRITE_SCOPE_USAGE } from "./interactiveOptions.js";
+import { restartInteractiveRuntime } from "./interactiveRuntime.js";
 import { initializeLaminar, readLaminarConfig, shutdownLaminar, type TLaminarConfig } from "./laminar.js";
 import type { IOpenAIConfig } from "./types.js";
-import type * as ui from "./ui/App.js";
+import type * as controller from "./ui/controller.js";
+import type * as terminal from "./ui/terminal.js";
 
 const SUITE_USAGE: string = `[${EVAL_SUITES.join("|")}]`;
 
@@ -83,7 +80,8 @@ async function loadExecutionBackend(): Promise<IExecutionBackend | undefined> {
 	try {
 		const { createWindowsExecutionBackend }: typeof windowsBackend =
 			await import("./agent/execution/windows/backend.js");
-		return createWindowsExecutionBackend();
+		// 源码调试可验证 PTY，安装包仍遵循阶段 4 的发布验收门槛
+		return createWindowsExecutionBackend({ enablePty: import.meta.url.endsWith(".ts") });
 	} catch (error) {
 		const description: string = error instanceof Error ? error.message : "无法加载 Windows 原生依赖。";
 		process.stderr.write(`本地执行后端不可用：${description}\n`);
@@ -94,51 +92,57 @@ async function loadExecutionBackend(): Promise<IExecutionBackend | undefined> {
 /**
  * 运行交互式界面，生命周期内只使用启动时解析的工作区
  * @param initialScope 用户选择的初始写入范围
+ * @param args 用于 FFI 重启的原始 CLI 参数
  */
-async function runInteractive(initialScope: TWriteScope): Promise<void> {
+async function runInteractive(initialScope: TWriteScope, args: readonly string[]): Promise<void> {
 	if (!process.stdin.isTTY) {
 		throw new Error("请在交互式终端中运行 nano-cli-agent。");
+	}
+
+	if (await restartInteractiveRuntime(new URL(import.meta.url), args)) {
+		return;
 	}
 
 	const workspaceRoot: string = resolveWorkspaceRoot(process.cwd());
 	const backend: IExecutionBackend | undefined = await loadExecutionBackend();
 	const laminarConfig: TLaminarConfig | undefined = readLaminarConfig(process.env);
-	const executionSession: ExecutionSession = new ExecutionSession({
-		workspaceRoot, initialScope, ...(backend === undefined ? {} : { backend }),
-	});
 	try {
 		await initializeLaminar(laminarConfig);
 
 		// 读取 OpenAI 配置
 		const config: IOpenAIConfig = readOpenAIConfig(process.env);
 
-		const [{ render }, { createElement }, { App }]: [typeof ink, typeof react, typeof ui] = await Promise.all([
-			import("ink"),
-			import("react"),
-			import("./ui/App.js"),
+		const [{ TerminalController }, { runTerminal }]: [typeof controller, typeof terminal] = await Promise.all([
+			import("./ui/controller.js"),
+			import("./ui/terminal.js"),
 		]);
-		const app: ReturnType<typeof render> = render(createElement(App, { config, executionSession }));
-		const stdinLifetime: AbortController = new AbortController();
+		const session: InstanceType<typeof TerminalController> =
+			new TerminalController(config, workspaceRoot, initialScope, backend);
+		const lifecycle: AbortController = new AbortController();
+		/** 终端断开或系统要求退出时关闭渲染与作业 */
+		function closeTerminal(): void {
+			lifecycle.abort();
+		}
+
+		process.stdin.on("end", closeTerminal);
+		process.stdin.on("close", closeTerminal);
+		process.on("SIGINT", closeTerminal);
+		process.on("SIGTERM", closeTerminal);
 		try {
-			// 后台作业可能继续占用事件循环，输入断开时主动结束界面
 			if (!process.stdin.readableEnded && !process.stdin.destroyed) {
-				await Promise.race([
-					app.waitUntilExit(),
-					once(process.stdin, "end", { signal: stdinLifetime.signal }),
-					once(process.stdin, "close", { signal: stdinLifetime.signal }),
-				]);
+				await runTerminal(session, lifecycle.signal);
 			}
 		} finally {
-			stdinLifetime.abort();
-			app.unmount();
+			closeTerminal();
+			process.stdin.off("end", closeTerminal);
+			process.stdin.off("close", closeTerminal);
+			process.off("SIGINT", closeTerminal);
+			process.off("SIGTERM", closeTerminal);
+			await session.close();
 		}
 	} finally {
-		try {
-			await executionSession.close();
-		} finally {
-			if (laminarConfig !== undefined) {
-				await shutdownLaminar().catch(reportTraceShutdownFailure);
-			}
+		if (laminarConfig !== undefined) {
+			await shutdownLaminar().catch(reportTraceShutdownFailure);
 		}
 	}
 }
@@ -174,7 +178,7 @@ async function main(): Promise<void> {
 			return;
 		}
 
-		await runInteractive(parseWriteScope(args));
+		await runInteractive(parseWriteScope(args), args);
 	} catch (error) {
 		const fallback: string = isEvaluation ? "评估失败。" : "启动失败。";
 		const message: string = error instanceof Error ? error.message : fallback;

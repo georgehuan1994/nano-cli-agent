@@ -176,6 +176,34 @@ export type TBackendExit = {
 	message: string;
 };
 
+export type TTerminalEvent = {
+	/** 终端组件可直接解释的 VT 字节 */
+	readonly type: "output";
+	/** 未经文本过滤的终端数据 */
+	readonly bytes: Uint8Array;
+} | {
+	/** 作业退出或授权撤回时关闭此输入和输出连接 */
+	readonly type: "closed";
+};
+
+/** 只交给可信终端控制器的单个作业连接 */
+export interface IExecutionTerminal {
+	/**
+	 * 向该 PTY 写入实际键盘输入或终端协议回应
+	 * @param data 终端字符或已编码的原始字节
+	 * @param lifetime 界面暂时屏蔽输入时可取消已排队的字节
+	 */
+	write(data: string | Uint8Array, lifetime?: AbortSignal): Promise<void>;
+	/**
+	 * 将可用终端区域的尺寸送给正在运行的 ConPTY
+	 * @param columns 字符列数
+	 * @param rows 字符行数
+	 */
+	resize(columns: number, rows: number): Promise<void>;
+	/** 结束本次显示连接，使旧界面的输入立即失效 */
+	detach(): void;
+}
+
 export interface IRunningProcess {
 	/** 收到最后的输出并确认进程树退出后结算 */
 	exited: Promise<TBackendExit>;
@@ -190,6 +218,19 @@ export interface IRunningProcess {
 	 * @param signal 当前输入操作可用的期限
 	 */
 	closeStdin(signal: AbortSignal): Promise<void>;
+	/**
+	 * 向伪终端无损传送实际用户输入或协议回应
+	 * @param data 已编码的字符或字节
+	 * @param signal 当前终端连接的有效期
+	 */
+	writeTerminal?(data: string | Uint8Array, signal: AbortSignal): Promise<void>;
+	/**
+	 * 调整已启动的伪终端
+	 * @param columns 字符列数
+	 * @param rows 字符行数
+	 * @param signal 当前终端连接的有效期
+	 */
+	resizeTerminal?(columns: number, rows: number, signal: AbortSignal): Promise<void>;
 	/** 请求终止并等待确认进程树退出 */
 	stop(): Promise<void>;
 }
@@ -400,6 +441,8 @@ export interface IExecutionBackend {
 	readonly commands: ICommandBackend;
 	/** 管理结构化文件操作的后端 */
 	readonly files: IFileBackend;
+	/** 当前入口显式关闭 PTY 时应在申请宿主权限前拒绝启动 */
+	readonly terminalAvailable?: boolean;
 	/**
 	 * 以会话根解析相对路径，检查实际类型并拒绝不支持的路径或卷
 	 * @param request 会话根、原始路径和预期类型

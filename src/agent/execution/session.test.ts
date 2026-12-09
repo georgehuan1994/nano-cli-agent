@@ -12,6 +12,7 @@ import type {
 	ICommandBackend,
 	IExecutionBackend,
 	IExecutionFailure,
+	IExecutionTerminal,
 	IFileBackend,
 	ILaunchRequest,
 	IResolvePathRequest,
@@ -19,7 +20,9 @@ import type {
 	TBackendExit,
 	TBackendStart,
 	TExecutionResult,
+	TOutputChannel,
 	TResolvedPath,
+	TTerminalEvent,
 } from "./types.js";
 
 const workspaceRoot: string = resolve(tmpdir(), "nano-session-test", "work");
@@ -64,6 +67,10 @@ class FakeProcess implements IRunningProcess {
 	public readonly exited: Promise<TBackendExit> = this.#exit.promise;
 	/** 写到模拟子进程的输入 */
 	public readonly inputs: string[] = [];
+	/** 可信键盘或终端回应发送的字符和字节 */
+	public readonly terminalInputs: (string | Uint8Array)[] = [];
+	/** 终端网格尺寸调整 */
+	public readonly terminalSizes: [number, number][] = [];
 	/** 发起终止的次数 */
 	public stops: number = 0;
 
@@ -78,6 +85,29 @@ class FakeProcess implements IRunningProcess {
 
 	/** 接收测试中的 EOF */
 	public closeStdin(): Promise<void> {
+		return Promise.resolve();
+	}
+
+	/**
+	 * 保存实际界面送来的终端数据
+	 * @param data 原始终端输入
+	 * @param signal 当前输入的有效期
+	 */
+	public writeTerminal(data: string | Uint8Array, signal: AbortSignal): Promise<void> {
+		signal.throwIfAborted();
+		this.terminalInputs.push(data);
+		return Promise.resolve();
+	}
+
+	/**
+	 * 保存界面请求的伪终端大小
+	 * @param columns 字符列数
+	 * @param rows 字符行数
+	 * @param signal 当前界面的有效期
+	 */
+	public resizeTerminal(columns: number, rows: number, signal: AbortSignal): Promise<void> {
+		signal.throwIfAborted();
+		this.terminalSizes.push([columns, rows]);
 		return Promise.resolve();
 	}
 
@@ -106,10 +136,20 @@ class FakeBackend implements IExecutionBackend, ICommandBackend {
 	public readonly commands: ICommandBackend = this;
 	/** 测试使用的空文件后端 */
 	public readonly files: IFileBackend = fakeFiles;
+	/** 模拟入口是否能启动 PTY */
+	public readonly terminalAvailable: boolean;
 	/** 交给后端的请求顺序 */
 	public readonly launches: ILaunchRequest[] = [];
 	/** 模拟创建的进程 */
 	public readonly processes: FakeProcess[] = [];
+
+	/**
+	 * 创建可记录启动请求的后端
+	 * @param terminalAvailable 当前入口启用的 PTY 能力
+	 */
+	public constructor(terminalAvailable: boolean = true) {
+		this.terminalAvailable = terminalAvailable;
+	}
 
 	/**
 	 * 返回相对会话根解析的模拟目录
@@ -122,11 +162,18 @@ class FakeBackend implements IExecutionBackend, ICommandBackend {
 	/**
 	 * 捕获已经解析权限的启动
 	 * @param request 实际使用的参数
+	 * @param onOutput 接收模拟的启动输出
 	 */
-	public start(request: ILaunchRequest): Promise<TBackendStart> {
+	public start(
+		request: ILaunchRequest, onOutput: (channel: TOutputChannel, bytes: Uint8Array) => void,
+	): Promise<TBackendStart> {
 		const process: FakeProcess = new FakeProcess();
 		this.launches.push(request);
 		this.processes.push(process);
+		if (request.inputMode === "pty") {
+			onOutput("terminal", Buffer.from("\u001b[32m已连接\u001b[0m"));
+		}
+
 		return Promise.resolve({ status: "started", process, shell: "powershell-7" });
 	}
 }
@@ -185,6 +232,29 @@ async function denyWithoutApproval(): Promise<void> {
 	}
 }
 
+/** 验证关闭 PTY 的入口在授权显示前拒绝请求 */
+async function denyDisabledTerminal(): Promise<void> {
+	const backend: FakeBackend = new FakeBackend(false);
+	let prompts: number = 0;
+	/** 如果显示了不必要的宿主审批，记录这次请求 */
+	function approveHost(): ReturnType<THostApprover> {
+		prompts++;
+		return Promise.resolve("once");
+	}
+
+	const session: ExecutionSession = new ExecutionSession({ backend, workspaceRoot, approveHost });
+	try {
+		const result: TExecutionResult = await session.execCommand({
+			command: "interactive", description: "请求 PTY", inputMode: "pty",
+		});
+		assert.equal(result.status, "unavailable");
+		assert.equal(prompts, 0);
+		assert.deepEqual(backend.launches, []);
+	} finally {
+		await session.close();
+	}
+}
+
 /** 验证仅本次批准启动的宿主作业，读、写和停止按各自权限处理 */
 async function authorizeInputSeparately(): Promise<void> {
 	const backend: FakeBackend = new FakeBackend();
@@ -215,6 +285,73 @@ async function authorizeInputSeparately(): Promise<void> {
 		assert.deepEqual(backend.processes[0]?.inputs, ["已批准"]);
 		assert.equal(requests.length, 3);
 		assert.equal(session.stopExecution({ sessionId }).status, "stopping");
+	} finally {
+		await session.close();
+	}
+}
+
+/** 验证 UI 原始通道与模型可见日志、输入审批和撤销相互独立 */
+async function bindTrustedTerminal(): Promise<void> {
+	const backend: FakeBackend = new FakeBackend();
+	/**
+	 * 只批准一次启动，随后拒绝模型发起的输入操作
+	 * @param request 会话提交的实际审批内容
+	 */
+	function approveHost(request: IHostApproval): ReturnType<THostApprover> {
+		return Promise.resolve(request.action.kind === "launch" ? "once" : "deny");
+	}
+
+	const session: ExecutionSession = new ExecutionSession({ backend, workspaceRoot, approveHost });
+	const events: TTerminalEvent[] = [];
+	/**
+	 * 记录从可信界面收到的事件
+	 * @param event 原始输出或连接结束
+	 */
+	function record(event: TTerminalEvent): void {
+		events.push(event);
+	}
+
+	try {
+		const pipe: string = sessionIdOf(await session.execCommand({
+			command: "workspace", description: "工作区管道", inputMode: "pipe", yieldTimeMs: 0,
+		}));
+		assert.equal(session.attachTerminal(pipe, record), undefined);
+
+		const result: TExecutionResult = await session.execCommand({
+			command: "interactive", description: "宿主终端", inputMode: "pty", yieldTimeMs: 0,
+		});
+		const sessionId: string = sessionIdOf(result);
+		assert.ok("output" in result);
+		assert.deepEqual(result.output.chunks, [{ channel: "terminal", text: "已连接" }]);
+		const first: IExecutionTerminal | undefined = session.attachTerminal(sessionId, record);
+		assert.ok(first !== undefined);
+		assert.deepEqual(events, [{ type: "output", bytes: Uint8Array.from(Buffer.from("\u001b[32m已连接\u001b[0m")) }]);
+		assert.equal(session.attachTerminal(sessionId, record), undefined);
+		assert.equal((await session.writeStdin({ sessionId, chars: "模型输入" })).status, "denied");
+
+		const bytes: Uint8Array = Uint8Array.of(0xff, 0x1b);
+		const write: Promise<void> = first.write(bytes);
+		bytes.fill(0);
+		await write;
+		await first.resize(93, 33);
+		await assert.rejects(first.resize(0, 33), /正整数/u);
+		const process: FakeProcess | undefined = backend.processes.at(1);
+		assert.ok(process !== undefined);
+		assert.deepEqual(process.terminalInputs, [Uint8Array.of(0xff, 0x1b)]);
+		assert.deepEqual(process.terminalSizes, [[93, 33]]);
+
+		const delayed: Promise<void> = first.write("关闭面板前排队的输入");
+		first.detach();
+		await assert.rejects(delayed, { name: "AbortError" });
+		const current: IExecutionTerminal | undefined = session.attachTerminal(sessionId, record);
+		assert.ok(current !== undefined);
+		const revoke: Promise<void> = session.revokeHost();
+		assert.deepEqual(events.at(-1), { type: "closed" });
+		await assert.rejects(current.write("已撤销"), { name: "AbortError" });
+		await revoke;
+		assert.equal(session.attachTerminal(sessionId, record), undefined);
+		assert.equal((await session.writeStdin({ sessionId: pipe })).status, "running");
+		assert.deepEqual(process.terminalInputs, [Uint8Array.of(0xff, 0x1b)]);
 	} finally {
 		await session.close();
 	}
@@ -433,7 +570,9 @@ async function cancelWhenConsumingFails(context: TestContext): Promise<void> {
 
 void test("ExecutionSession 解析相对 cwd 并保留命令和 runCode 的原始内容", resolveCommands);
 void test("ExecutionSession 缺少可信审批时拒绝 host 和 PTY 能力", denyWithoutApproval);
+void test("ExecutionSession 入口关闭 PTY 时不展示宿主审批", denyDisabledTerminal);
 void test("writeStdin 对一次性 host 作业单独审批，查询与停止仍可用", authorizeInputSeparately);
+void test("ExecutionSession 分离可信 PTY 输入、模型审批和 VT 回放，撤销后立即关闭", bindTrustedTerminal);
 void test("ExecutionSession 撤销 host 后阻止迟到的会话批准和排队请求", revokeQueuedApproval);
 void test("ExecutionSession 收回 host 时回收对应进程并保留 workspace 作业", revokeRunningHost);
 void test("runAgent 通过工具注册保持跨轮作业并兼容裸 ModelMessage 数组", runAgentWithExecution);

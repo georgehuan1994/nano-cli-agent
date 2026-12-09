@@ -1,0 +1,331 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmdirSync,rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+import type { IHostApproval, THostApprover } from "../agent/execution/session.js";
+import type {
+	IExecutionBackend, IExecutionFailure, IExecutionTerminal, ILaunchRequest, IResolvePathRequest, IRunningProcess,
+	TBackendExit, TBackendStart, TOutputChannel, TResolvedPath,
+} from "../agent/execution/types.js";
+import type { IOpenAIConfig } from "../types.js";
+import { ApprovalBroker, type IApprovalView, type TApprovalDecision } from "./approvals.js";
+import { type ITerminalState, TerminalController } from "./controller.js";
+import { readInputHistory } from "./inputHistory.js";
+
+const config: IOpenAIConfig = {
+	baseURL: "https://gateway.example.com/v1", apiKey: "test-key", modelName: "fake-model", reasoningEffort: "medium",
+};
+
+interface IDeferred<TValue> {
+	/** 等待夹具显式完成的操作 */
+	readonly promise: Promise<TValue>;
+	/**
+	 * 允许等待方继续执行
+	 * @param value 操作结束时返回的值
+	 */
+	resolve(value: TValue): void;
+}
+
+/** 创建由测试控制结算时机的 Promise */
+function deferred<TValue>(): IDeferred<TValue> {
+	let settle: ((value: TValue) => void) | undefined;
+	/**
+	 * 保留让当前操作结束的回调
+	 * @param finish Promise 提供的结算回调
+	 */
+	function capture(finish: (value: TValue) => void): void {
+		settle = finish;
+	}
+
+	const promise: Promise<TValue> = new Promise(capture);
+	assert.ok(settle);
+	return { promise, resolve: settle };
+}
+
+/** 模拟不支持其他工具或已经完成的后台操作 */
+function unavailable(): Promise<IExecutionFailure> {
+	return Promise.resolve({ status: "unavailable", message: "此验证不读写文件。" });
+}
+
+/** 模拟已关闭的运行句柄 */
+function done(): Promise<void> {
+	return Promise.resolve();
+}
+
+/** 独立测试审批时无需通知界面 */
+function ignoreApprovalChange(): void {}
+
+/** 测试正在排队的输入时无需消费终端输出 */
+function ignoreTerminalOutput(): void {}
+
+/**
+ * 根据工作区模拟解析宿主命令的运行目录
+ * @param request 后端要求解析的目录
+ */
+function resolvePath(request: IResolvePathRequest): Promise<TResolvedPath> {
+	return Promise.resolve({ status: "resolved", path: resolve(request.workspaceRoot, request.path) });
+}
+
+/**
+ * 创建会留存启动范围的本地假后端
+ * @param launches 用于断言只有批准的请求会实际启动
+ * @param terminal 需要模拟输入队列时使用的 PTY 进程
+ */
+function createBackend(launches: ILaunchRequest[], terminal?: IRunningProcess): IExecutionBackend {
+	/**
+	 * 启动短命令并返回一段有效的工具输出
+	 * @param request 已经由执行会话确认的启动参数
+	 * @param onOutput 工具输出的入口
+	 */
+	function start(
+		request: ILaunchRequest, onOutput: (channel: TOutputChannel, bytes: Uint8Array) => void,
+	): Promise<TBackendStart> {
+		launches.push(request);
+		onOutput("stdout", Buffer.from("本机测试输出"));
+		if (request.inputMode === "pty" && terminal !== undefined) {
+			return Promise.resolve({ status: "started", process: terminal });
+		}
+
+		return Promise.resolve({
+			status: "started",
+			process: {
+				exited: Promise.resolve<TBackendExit>({ status: "exited", exitCode: 0 }),
+				writeStdin: done, closeStdin: done, stop: done,
+			},
+		});
+	}
+
+	return {
+		commands: { start },
+		files: { listFiles: unavailable, readFile: unavailable, searchFiles: unavailable, preparePatch: unavailable },
+		resolvePath,
+	};
+}
+
+/**
+ * 生成 OpenAI 兼容的一个终结流事件
+ * @param delta 助手文本或工具调用的内容
+ * @param reason 模型响应结束的原因
+ */
+function streamCompletion(delta: object, reason: string): Response {
+	const chunk: object = {
+		id: "unit", created: 1, model: config.modelName,
+		choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: reason }],
+	};
+	return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+		headers: { "Content-Type": "text/event-stream" },
+	});
+}
+
+/**
+ * 让模型发出可在本轮获得宿主审批的命令
+ * @param id 模拟网关生成的调用编号
+ * @param inputMode 命令的输入形态
+ */
+function requestHost(id: string, inputMode: "none" | "pty" = "none"): Response {
+	return streamCompletion({
+		tool_calls: [{
+			index: 0, id, type: "function",
+			function: {
+				name: "execCommand",
+				arguments: JSON.stringify({
+					command: "Write-Output '完整命令'", description: "测试", hostReason: "宿主验证", inputMode, yieldTimeMs: 0,
+				}),
+			},
+		}],
+	}, "tool_calls");
+}
+
+/**
+ * 等待 SDK 工具调用抵达审批界面，考虑运行时的事件调度
+ * @param controller 模型回合正在使用的控制器
+ */
+async function waitForApproval(controller: TerminalController): Promise<IApprovalView> {
+	const signal: AbortSignal = AbortSignal.timeout(3_000);
+	let approval: IApprovalView | undefined = controller.snapshot().approval;
+	while (approval === undefined) {
+		await delay(5, undefined, { signal });
+		approval = controller.snapshot().approval;
+	}
+
+	return approval;
+}
+
+/** 露出完整操作内容，拒绝过期编号和重复按键 */
+async function approvalsAreBoundToCurrentRequest(): Promise<void> {
+	const broker: ApprovalBroker = new ApprovalBroker(tmpdir(), ignoreApprovalChange);
+	const firstSignal: AbortController = new AbortController();
+	const patch: string = "完整补丁\n" + "行".repeat(5000) + "\u001b[2J\u202e";
+	const request: IHostApproval = {
+		toolCallId: "patch-id", reason: "调整文本", action: { kind: "patch", paths: ["a.txt", "b.txt"], patch },
+	};
+	const first: ReturnType<THostApprover> = broker.request(request, firstSignal.signal);
+	const original: IApprovalView | undefined = broker.active;
+	assert.ok(original);
+	assert.ok(original.text.includes("a.txt") && original.text.includes("b.txt"));
+	assert.ok(original.text.includes("行".repeat(5000)));
+	assert.ok(original.text.includes("\\u001b[2J\\u202e") && !original.text.includes("\u001b"));
+	firstSignal.abort();
+	assert.equal(await first, "deny");
+	const second: ReturnType<THostApprover> = broker.request(request, new AbortController().signal);
+	const pending: IApprovalView | undefined = broker.active;
+	assert.ok(pending);
+	assert.notEqual(pending.id, original.id);
+	assert.equal(broker.decide(original.id, "session"), false);
+	assert.equal(broker.decide(pending.id, "once"), true);
+	assert.equal(broker.decide(pending.id, "session"), false);
+	const decided: TApprovalDecision = await second;
+	assert.equal(decided, "once");
+}
+
+/**
+ * 实际走通 SDK 工具调用、人工批准及取消后的后续回合
+ * @param context 用于复原网关替身的环境
+ */
+async function approveRealToolTurn(context: TestContext): Promise<void> {
+	const original: string = process.cwd();
+	const directory: string = mkdtempSync(join(tmpdir(), "nano-controller-"));
+	const launches: ILaunchRequest[] = [];
+	const requests: string[] = [];
+	const inputs: (string | Uint8Array)[] = [];
+	const resizeStarted: IDeferred<void> = deferred();
+	const resizeDone: IDeferred<void> = deferred();
+	const exit: IDeferred<TBackendExit> = deferred();
+
+	/** 停止活动的假进程来结算测试会话 */
+	function stopTerminal(): Promise<void> {
+		exit.resolve({ status: "exited", exitCode: 0 });
+		return Promise.resolve();
+	}
+
+	/** 在审批出现前占住作业输入队列 */
+	function resizeTerminal(): Promise<void> {
+		resizeStarted.resolve();
+		return resizeDone.promise;
+	}
+
+	/**
+	 * 记录已实际送达作业的终端输入
+	 * @param chars 键盘或终端回应的原始输入
+	 */
+	function writeTerminal(chars: string | Uint8Array): Promise<void> {
+		inputs.push(chars);
+		return Promise.resolve();
+	}
+
+	const processHandle: IRunningProcess = {
+		exited: exit.promise, writeStdin: done, closeStdin: done, stop: stopTerminal, writeTerminal, resizeTerminal,
+	};
+	/**
+	 * 依次发出获准工具调用、其回合答复、取消的调用和后续答复
+	 * @param input 网关端点
+	 * @param init 请求参数和模型历史
+	 */
+	async function mockFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+		const request: Request = new Request(input, init);
+		assert.equal(request.url, `${config.baseURL}/chat/completions`);
+		requests.push(await request.text());
+		switch (requests.length) {
+			case 1:
+				return requestHost("approved-tool", "pty");
+			case 2:
+				return streamCompletion({ content: "获准后完成" }, "stop");
+			case 3:
+				return requestHost("cancelled-tool");
+			case 4:
+				return streamCompletion({ content: "继续对话" }, "stop");
+			case 5:
+				return requestHost("close-tool");
+		}
+
+		throw new Error("出现未预期的模型请求。");
+	}
+
+	context.mock.method(globalThis, "fetch", mockFetch);
+	process.chdir(directory);
+	const controller: TerminalController = new TerminalController(
+		config, directory, "workspace", createBackend(launches, processHandle),
+	);
+	try {
+		const approved: Promise<void> = controller.submit("先运行");
+		const first: IApprovalView = await waitForApproval(controller);
+		assert.equal(first.request.toolCallId, "approved-tool");
+		assert.ok(first.text.includes("Write-Output '完整命令'"));
+		await controller.submit("这条输入应被屏蔽");
+		assert.equal(launches.length, 0);
+		assert.equal(controller.decideApproval(first.id, "once"), true);
+		await approved;
+		assert.equal(launches.length, 1);
+		assert.equal(launches[0]?.scope, "host");
+		const finished: ITerminalState = controller.snapshot();
+		assert.equal(finished.scope, "workspace");
+		assert.equal(finished.messages.at(-1)?.role, "assistant");
+		const job: ITerminalState["jobs"][number] | undefined = finished.jobs.at(0);
+		assert.ok(job);
+		const terminal: IExecutionTerminal | undefined = controller.attachTerminal(job.sessionId, ignoreTerminalOutput);
+		assert.ok(terminal);
+		const resize: Promise<void> = terminal.resize(80, 24);
+		await resizeStarted.promise;
+		const queued: Promise<void> = terminal.write("审批前排队的输入");
+		const rejected: Promise<void> = assert.rejects(queued, { name: "AbortError" });
+
+		const cancelled: Promise<void> = controller.submit("取消本轮");
+		const second: IApprovalView = await waitForApproval(controller);
+		assert.equal(second.request.toolCallId, "cancelled-tool");
+		assert.equal(controller.decideApproval(first.id, "session"), false);
+		const blocked: Promise<void> = terminal.write("审批中的输入");
+		controller.cancelTurn();
+		await cancelled;
+		// 即使审批结束后队列才继续，也不能重新放行旧键盘数据
+		resizeDone.resolve();
+		await Promise.all([resize, rejected, blocked]);
+		await terminal.write("审批结束后的输入");
+		assert.deepEqual(inputs, ["审批结束后的输入"]);
+		assert.equal(launches.length, 1);
+		assert.equal(controller.snapshot().approval, undefined);
+		assert.equal(controller.snapshot().messages.at(-1)?.role, "cancelled");
+
+		await controller.submit("后续对话");
+		assert.equal(requests.length, 4);
+		assert.equal(requests[3]?.includes("获准后完成"), true);
+		assert.equal(requests[3].includes("取消本轮"), false);
+		assert.deepEqual(readInputHistory(), ["先运行", "取消本轮", "后续对话"]);
+		const closing: Promise<void> = controller.submit("等待关闭");
+		await waitForApproval(controller);
+		await controller.close();
+		assert.equal(controller.snapshot().streamingText, undefined);
+		assert.equal(controller.snapshot().approval, undefined);
+		assert.equal(launches.length, 1);
+		await closing;
+	} finally {
+		resizeDone.resolve();
+		await controller.close();
+		process.chdir(original);
+		rmSync(join(directory, ".nano-cli-agent-history.jsonl"), { force: true });
+		rmdirSync(directory);
+	}
+}
+
+/** 只用本地控制命令收回宿主权限和退出 */
+async function handleLocalActions(): Promise<void> {
+	const controller: TerminalController = new TerminalController(config, process.cwd(), "host");
+	try {
+		await controller.submit("/permissions host");
+		assert.equal(controller.snapshot().scope, "host");
+		await controller.submit("/permissions workspace");
+		assert.equal(controller.snapshot().scope, "workspace");
+		assert.match(controller.snapshot().permissionStatus ?? "", /宿主权限已收回/u);
+		assert.deepEqual(controller.snapshot().messages, []);
+		await controller.submit("quit");
+		assert.equal(controller.snapshot().exitRequested, true);
+	} finally {
+		await controller.close();
+	}
+}
+
+void test("ApprovalBroker 展示完整补丁并拒绝已取消或用过的审批 ID", approvalsAreBoundToCurrentRequest);
+void test("TerminalController 只执行获准的 host 工具，取消审批后恢复且不补发 PTY 输入", approveRealToolTurn);
+void test("TerminalController 在本地处理 /permissions workspace 和 quit", handleLocalActions);

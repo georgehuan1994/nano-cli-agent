@@ -9,6 +9,7 @@ import type {
 	IExecutionCallContext,
 	IExecutionFailure,
 	IExecutionSummary,
+	IExecutionTerminal,
 	ILaunchRequest,
 	IListFilesInput,
 	IReadFileInput,
@@ -23,6 +24,7 @@ import type {
 	TReadFileResult,
 	TResolvedPath,
 	TSearchFilesResult,
+	TTerminalEvent,
 	TWriteScope,
 } from "./types.js";
 
@@ -344,6 +346,10 @@ export class ExecutionSession {
 		const start: TBackendOperation<TExecutionResult> = async (
 			state: IExecutionState, signal: AbortSignal,
 		): Promise<TExecutionResult> => {
+			if (inputMode === "pty" && state.backend.terminalAvailable === false) {
+				return { status: "unavailable", message: "当前入口未开放 PTY 交互。" };
+			}
+
 			const resolved: TResolvedPath = await this.#resolvePath(state.backend, cwd ?? ".", "directory", signal);
 			if (resolved.status !== "resolved") {
 				return resolved;
@@ -428,6 +434,15 @@ export class ExecutionSession {
 	/** 列出当前会话的活跃及近期结束作业 */
 	public listExecutions(): IExecutionSummary[] {
 		return this.available ? (this.#state?.jobs.list() ?? []) : [];
+	}
+
+	/**
+	 * 只由可信界面连接已经授权并且仍在运行的宿主终端
+	 * @param sessionId 界面选定的当前会话作业
+	 * @param receive 只送入嵌入终端组件的原始数据回调
+	 */
+	public attachTerminal(sessionId: string, receive: (event: TTerminalEvent) => void): IExecutionTerminal | undefined {
+		return this.available ? this.#state?.jobs.attachTerminal(sessionId, receive, this.#host.signal) : undefined;
 	}
 
 	/**

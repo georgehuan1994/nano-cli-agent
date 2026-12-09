@@ -1,5 +1,7 @@
 import { type IPty, spawn } from "node-pty";
 
+import { isTerminalDimension } from "../terminalOutput.js";
+
 /**
  * 退出独立的 ConPTY 宿主，避免库保留的句柄阻止主程序退出
  * @param code 宿主自身的退出状态
@@ -52,13 +54,20 @@ function run(): void {
 	}
 
 	/**
-	 * 接受数据输入，忽略不属于终端传输的消息
-	 * @param message 由 supervisor 发送的输入
+	 * 接受实际终端输入或尺寸变化，忽略非终端消息
+	 * @param message 可信 supervisor 发送的操作
 	 */
-	function input(message: unknown): void {
-		if (typeof message === "object" && message && "type" in message && message.type === "input" &&
-			"chars" in message && typeof message.chars === "string") {
-			terminal.write(message.chars);
+	function receive(message: unknown): void {
+		if (typeof message !== "object" || !message || !("type" in message)) {
+			return;
+		}
+
+		if (message.type === "input" && "data" in message &&
+			(typeof message.data === "string" || Buffer.isBuffer(message.data))) {
+			terminal.write(message.data);
+		} else if (message.type === "resize" && "columns" in message && "rows" in message &&
+			isTerminalDimension(message.columns) && isTerminalDimension(message.rows)) {
+			terminal.resize(message.columns, message.rows);
 		}
 	}
 
@@ -87,7 +96,7 @@ function run(): void {
 
 	terminal.onData(output);
 	terminal.onExit(exited);
-	process.on("message", input);
+	process.on("message", receive);
 	process.once("disconnect", disconnected);
 	process.send({ type: "pid", pid: terminal.pid });
 }

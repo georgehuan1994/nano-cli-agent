@@ -9,7 +9,7 @@
 			"windows": {
 				"runtimeExecutable": "${workspaceFolder}/node_modules/.bin/node.exe"
 			},
-			"runtimeArgs": ["--import", "tsx"],
+			"runtimeArgs": ["--experimental-ffi", "--import", "tsx"],
 			"program": "${workspaceFolder}/src/cli.ts",
 			"cwd": "${workspaceFolder}",
 			"console": "integratedTerminal",
@@ -25,7 +25,7 @@
 			"windows": {
 				"runtimeExecutable": "${workspaceFolder}/node_modules/.bin/node.exe"
 			},
-			"runtimeArgs": ["--import", "tsx"],
+			"runtimeArgs": ["--experimental-ffi", "--import", "tsx"],
 			"program": "${workspaceFolder}/src/cli.ts",
 			"cwd": "${workspaceFolder}/.vscode/nano-workspace",
 			"env": {

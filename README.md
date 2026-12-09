@@ -1,10 +1,12 @@
 # Nano CLI Agent
 
-用 TypeScript 实现的终端对话程序。输入消息后，CLI 会实时显示模型的回复，并在当前会话中保留对话历史。
+用 TypeScript 和 OpenTUI 实现的全屏终端对话程序。CLI 实时显示模型回复、工具结果和本地作业，并在退出时恢复外层终端。
 
 ## 安装和运行
 
 本项目使用 pnpm 11.25.0，可用现有的 Node.js 22.13 及以上的 22.x 版本或 Node.js 24 及以上启动 pnpm。`pnpm install` 会为本项目安装 Node.js 26.4.0 及以上的 26.x 版本，具体版本和依赖由 `pnpm-lock.yaml` 锁定。项目脚本和 `pnpm exec` 使用这个运行时。
+
+交互入口要求 Node.js 26.4.0 或更新的 26.x 版本。当前 Node 需要开启 FFI 时，入口会沿用同一个 Node 和当前终端重启一次。`--help` 和 `eval` 可以直接运行，无需初始化 OpenTUI。
 
 ```powershell
 pnpm install
@@ -28,15 +30,17 @@ Set-Location C:\path\to\workspace
 & $nanoNode $nanoCli
 ```
 
-需要以当前 Windows 账户权限执行时，启动命令可以显式加上 `--write-scope host`。输入 `/permissions workspace` 可收回该权限并停止本会话的宿主作业。当前宿主应用支持管道，交互式 PTY 等待安装产物验收。 [执行边界和验收记录](docs/local-execution-implementation-plan.md#阶段-2--实现-windows-后端)
+需要以当前 Windows 账户权限执行时，模型可以请求宿主审批。界面展示完整操作、实际目录和理由，默认选中「拒绝」。用方向键选择「仅本次」或「本会话」再按 Enter 确认，按 Esc 可以取消本轮。也可以在启动时显式选择 `--write-scope host`。输入 `/permissions workspace` 可收回宿主权限并停止该会话的宿主作业。 [执行边界和验收记录](docs/local-execution-implementation-plan.md#阶段-3--权限流程与-opentui)
 
-已有 `.env` 时直接运行 `pnpm start`。输入消息后按 Enter 发送，运行中按 Esc 取消本轮并继续当前会话，输入 `exit`、`quit` 或按 Ctrl+C 退出。
+已有 `.env` 时直接运行 `pnpm start`。输入消息后按 Enter 发送，按 Shift+Enter 插入换行，也可以直接粘贴多行文字。运行中按 Esc 取消本轮，输入 `exit`、`quit` 或按 Ctrl+C 退出。可使用滚轮滚动会话，用 Alt+↑ / ↓ 选择工具记录，按 Alt+Enter 展开或折叠。
+
+Windows x64 源码入口可以测试获准的宿主 PTY。首次测试前运行 `pnpm build:windows` 构建宿主启动器。用 F6 在编辑器和终端之间切换焦点，用 F7 在多个 PTY 作业之间切换。发布入口在阶段 4 的安装产物通过验收后开放 PTY。
 
 按 ↑ / ↓ 可回翻已发送的输入，回到最新位置时恢复未发送的草稿。相同的输入只保留一条，再次发送时会移到历史末尾；旧文件里的重复记录会在下一次发送时整理。输入历史以明文保存在启动目录的 `.nano-cli-agent-history.jsonl` 中，重启后仍可使用，Git 默认忽略该文件。删除此文件即可清除已保存的历史。
 
 ```powershell
 pnpm dev          # 修改源码后自动重启
-pnpm lint         # 检查 src 中的 TypeScript 和 TSX
+pnpm lint         # 检查 src 中的 TypeScript
 pnpm lint:fix     # 自动修复 ESLint 可修复的问题
 pnpm check        # 运行 ESLint 和 TypeScript 检查
 pnpm build        # 编译到 dist/
@@ -189,8 +193,9 @@ pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 shell-tool
 │   │       ├── scoring.ts       # 工作区操作顺序、工具调用效率、禁用工具和回复质量评分
 │   │       └── scoring.test.ts  # 多轮评分单测
 │   └── ui/
-│       ├── App.tsx              # 管理对话历史与界面状态
-│       └── components/          # 输入、消息、等待状态和用量
+│       ├── approvals.ts         # 宿主审批状态和展示内容
+│       ├── controller.ts        # 会话、模型流、工具和本地控制
+│       └── terminal.ts          # OpenTUI 渲染与键盘输入
 ├── .env.example
 ├── eslint.config.mjs
 ├── package.json
@@ -209,15 +214,14 @@ pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 shell-tool
 | `@lmnr-ai/lmnr` | 将可选的模型和工具调用追踪发送到 Laminar。 |
 | `zod` | AI SDK 要求的 schema 校验对等依赖。 |
 | `dotenv` | 从当前目录的 `.env` 加载配置。 |
-| `ink`、`react` | 用 React 组件渲染和管理终端交互。 |
-| `ink-spinner` | 显示等待模型回复的动画。 |
+| `@opentui/core` | 渲染全屏终端界面、编辑区和嵌入终端。 |
 | `open` | 通过系统默认应用打开本地评估报告。 |
 
 | 开发依赖 | 用途 |
 | --- | --- |
 | `typescript` | 类型检查和编译。 |
 | `tsx` | 直接运行 TypeScript 和监听源码变更，通过 `esbuild` 转译源码。 |
-| `@types/node`、`@types/react` | Node.js 和 React 的类型声明。 |
+| `@types/node` | Node.js 的类型声明。 |
 | `eslint`、`@eslint/js` | ESLint 检查、自动修复及基础规则。 |
 | `typescript-eslint` | TypeScript 解析器和严格的类型感知规则。 |
 | `@stylistic/eslint-plugin` | 分号、引号、换行和尾逗号等风格规则。 |

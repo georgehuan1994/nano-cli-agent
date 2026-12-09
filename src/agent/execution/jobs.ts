@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 
 import { ExecutionOutput } from "./output.js";
+import { isTerminalDimension, type ITerminalSubscription, TerminalOutput } from "./terminalOutput.js";
 import type {
-	ICommandBackend, IExecutionFailure, IExecutionReport, IExecutionSummary, IJobRunOptions, ILaunchRequest,
-	IRunningProcess, IWriteStdinInput, TBackendExit, TBackendStart, TExecutionResult, TJobStatus, TOutputChannel,
-	TWriteScope,
+	ICommandBackend, IExecutionFailure, IExecutionReport, IExecutionSummary, IExecutionTerminal, IJobRunOptions,
+	ILaunchRequest, IRunningProcess, IWriteStdinInput, TBackendExit, TBackendStart, TExecutionResult, TJobStatus,
+	TOutputChannel, TTerminalEvent, TWriteScope,
 } from "./types.js";
 
 /** 工具单次等待的最大毫秒数 */
@@ -129,6 +130,7 @@ class ExecutionJob {
 	private readonly startTime: number = performance.now();
 	private readonly process: IRunningProcess;
 	private readonly output: ExecutionOutput;
+	private readonly terminal: TerminalOutput | undefined;
 	private readonly exited: Promise<TBackendExit | undefined>;
 	private readonly afterSettle: (job: ExecutionJob) => void;
 	private readonly waiters: Set<() => void> = new Set();
@@ -150,18 +152,21 @@ class ExecutionJob {
 	 * @param request 实际启动请求
 	 * @param started 包含进程句柄与 shell 方言的启动结果
 	 * @param output 在启动期间也能采集的日志
+	 * @param terminal 仅宿主 PTY 持有的原始终端输出
 	 * @param timeoutMs 从成功启动起计算的硬超时
 	 * @param afterSettle 结算后更新会话留存的回调
 	 */
 	public constructor(
 		request: ILaunchRequest, started: Extract<TBackendStart, { status: "started" }>,
-		output: ExecutionOutput, timeoutMs: number | undefined, afterSettle: (job: ExecutionJob) => void,
+		output: ExecutionOutput, terminal: TerminalOutput | undefined, timeoutMs: number | undefined,
+		afterSettle: (job: ExecutionJob) => void,
 	) {
 		this.request = request;
 		this.scope = request.scope;
 		this.shell = started.shell;
 		this.process = started.process;
 		this.output = output;
+		this.terminal = terminal;
 		this.afterSettle = afterSettle;
 		this.exited = this.observeExit();
 		if (timeoutMs !== undefined) {
@@ -270,7 +275,78 @@ class ExecutionJob {
 		/** 等上一次输入结算后再次校验当前作业 */
 		const send: () => Promise<IExecutionFailure | undefined> = (): Promise<IExecutionFailure | undefined> =>
 			this.sendInput(input, signal);
-		const operation: Promise<IExecutionFailure | undefined> = this.inputQueue.then(send);
+		return this.enqueueInput(send);
+	}
+
+	/**
+	 * 只将正在运行的宿主 PTY 绑定到实际界面输入
+	 * @param receive 界面终端的数据回调
+	 * @param hostLifetime 当前会话宿主授权的生命周期
+	 */
+	public attachTerminal(
+		receive: (event: TTerminalEvent) => void, hostLifetime: AbortSignal,
+	): IExecutionTerminal | undefined {
+		if (!this.visible || this.status !== "running" || this.inputLifetime.signal.aborted || hostLifetime.aborted ||
+			this.terminal === undefined || this.process.writeTerminal === undefined ||
+			this.process.resizeTerminal === undefined) {
+			return undefined;
+		}
+
+		const writeBytes: NonNullable<IRunningProcess["writeTerminal"]> = this.process.writeTerminal.bind(this.process);
+		const resizeTerminal: NonNullable<IRunningProcess["resizeTerminal"]> =
+			this.process.resizeTerminal.bind(this.process);
+		const connection: ITerminalSubscription | undefined = this.terminal.attach(receive);
+		if (connection === undefined) {
+			return undefined;
+		}
+
+		const signal: AbortSignal = AbortSignal.any([connection.signal, this.inputLifetime.signal, hostLifetime]);
+		const enqueue: <TResult>(send: () => Promise<TResult>) => Promise<TResult> = this.enqueueInput.bind(this);
+		/**
+		 * 将用户输入或终端自动回应交给锁定的作业
+		 * @param data 需要保持原样的字符或字节
+		 * @param lifetime 本次输入由界面决定的有效期
+		 */
+		function write(data: string | Uint8Array, lifetime?: AbortSignal): Promise<void> {
+			const copy: string | Uint8Array = typeof data === "string" ? data : Uint8Array.from(data);
+			const authorization: AbortSignal = lifetime === undefined ? signal : AbortSignal.any([signal, lifetime]);
+			/** 排队后再次检查旧视图是否已经解绑或失去授权 */
+			function send(): Promise<void> {
+				authorization.throwIfAborted();
+				return writeBytes(copy, authorization);
+			}
+
+			return enqueue(send);
+		}
+
+		/**
+		 * 将当前终端面板的字符网格大小送给同一个作业
+		 * @param columns 字符列数
+		 * @param rows 字符行数
+		 */
+		function resize(columns: number, rows: number): Promise<void> {
+			if (!isTerminalDimension(columns) || !isTerminalDimension(rows)) {
+				return Promise.reject(new Error("终端的行列数必须是有效的正整数"));
+			}
+
+			/** 在调用实际 PTY 前确认当前界面连接仍然有效 */
+			function send(): Promise<void> {
+				signal.throwIfAborted();
+				return resizeTerminal(columns, rows, signal);
+			}
+
+			return enqueue(send);
+		}
+
+		return { write, resize, detach: connection.detach.bind(connection) };
+	}
+
+	/**
+	 * 按顺序执行可信终端输入或模型已经获准的输入操作
+	 * @param send 真正开始操作时才调用的发送器
+	 */
+	private enqueueInput<TResult>(send: () => Promise<TResult>): Promise<TResult> {
+		const operation: Promise<TResult> = this.inputQueue.then(send);
 		this.inputQueue = operation.then(releaseInputQueue, releaseInputQueue);
 		return operation;
 	}
@@ -295,6 +371,7 @@ class ExecutionJob {
 		this.status = "stopping";
 		this.message = undefined;
 		this.inputLifetime.abort();
+		this.terminal?.close();
 		this.notify();
 		return this.stopTask;
 	}
@@ -422,6 +499,7 @@ class ExecutionJob {
 		this.endTime = performance.now();
 		this.message = message;
 		this.inputLifetime.abort();
+		this.terminal?.close();
 		this.notify();
 		this.afterSettle(this);
 	}
@@ -539,6 +617,18 @@ export class ExecutionJobs {
 	}
 
 	/**
+	 * 为可信终端组件连接指定作业的原始数据
+	 * @param sessionId 当前会话内的作业编号
+	 * @param receive 终端组件注册的数据接收器
+	 * @param hostLifetime 当前会话宿主授权的生命周期
+	 */
+	public attachTerminal(
+		sessionId: string, receive: (event: TTerminalEvent) => void, hostLifetime: AbortSignal,
+	): IExecutionTerminal | undefined {
+		return this.closed ? undefined : this.jobs.get(sessionId)?.attachTerminal(receive, hostLifetime);
+	}
+
+	/**
 	 * 执行输入操作，必要时等待增量输出或状态变化
 	 * @param input 作业编号、输入内容和分页位置
 	 * @param signal 当前轮次的取消信号
@@ -611,6 +701,9 @@ export class ExecutionJobs {
 		}
 
 		const output: ExecutionOutput = new ExecutionOutput();
+		const terminal: TerminalOutput | undefined = request.scope === "host" && request.inputMode === "pty"
+			? new TerminalOutput()
+			: undefined;
 		const target: ICaptureTarget = { job: undefined };
 		/**
 		 * 在进程生命周期内接收数据并唤醒等待输出的调用
@@ -624,6 +717,10 @@ export class ExecutionJobs {
 
 			const before: number = output.endCursor;
 			output.append(channel, bytes);
+			if (channel === "terminal") {
+				terminal?.append(bytes);
+			}
+
 			if (output.endCursor !== before) {
 				target.job?.notify();
 			}
@@ -648,7 +745,7 @@ export class ExecutionJobs {
 			this.retainSettled(settled);
 		};
 
-		const job: ExecutionJob = new ExecutionJob(request, result, output, timeoutMs, onSettle);
+		const job: ExecutionJob = new ExecutionJob(request, result, output, terminal, timeoutMs, onSettle);
 		target.job = job;
 		this.jobs.set(job.id, job);
 		return job;

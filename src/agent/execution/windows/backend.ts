@@ -134,6 +134,8 @@ function withScratchCleanup(process: IRunningProcess, scratch: string, onOutput:
 		exited: process.exited.finally(cleanup),
 		writeStdin: process.writeStdin.bind(process),
 		closeStdin: process.closeStdin.bind(process),
+		...(process.writeTerminal === undefined ? {} : { writeTerminal: process.writeTerminal.bind(process) }),
+		...(process.resizeTerminal === undefined ? {} : { resizeTerminal: process.resizeTerminal.bind(process) }),
 		stop: process.stop.bind(process),
 	};
 }
@@ -143,11 +145,12 @@ function withScratchCleanup(process: IRunningProcess, scratch: string, onOutput:
  * @param request 已授权且解析过的启动请求
  * @param onOutput 作业标准流的接收者
  * @param signal 启动期取消信号
+ * @param enablePty 当前入口是否开放可信宿主 PTY
  */
 async function startCommand(
-	request: ILaunchRequest, onOutput: TReceiveOutput, signal: AbortSignal,
+	request: ILaunchRequest, onOutput: TReceiveOutput, signal: AbortSignal, enablePty: boolean,
 ): Promise<TBackendStart> {
-	if (request.inputMode === "pty") {
+	if (request.inputMode === "pty" && (!enablePty || request.scope !== "host")) {
 		return { status: "unavailable", message: "PTY 将在 Windows 安装产物完成验收后开放。" };
 	}
 
@@ -329,8 +332,29 @@ async function writeWorkspacePatch(plan: IWindowsPatch, signal: AbortSignal): Pr
 	}
 }
 
-/** 为 Windows x64 交互会话提供真实进程和结构化文件操作 */
-export function createWindowsExecutionBackend(): IExecutionBackend {
-	const commands: ICommandBackend = { start: startCommand };
-	return { commands, files: createWindowsFileBackend(writeWorkspacePatch), resolvePath: resolveWindowsPath };
+interface IWindowsBackendOptions {
+	/** 开发入口可开放宿主 PTY，发布入口在安装验收前保持关闭 */
+	readonly enablePty?: boolean;
+}
+
+/**
+ * 为 Windows x64 交互会话提供真实进程和结构化文件操作
+ * @param options 当前入口实际启用的能力
+ */
+export function createWindowsExecutionBackend({ enablePty = false }: IWindowsBackendOptions = {}): IExecutionBackend {
+	/**
+	 * 在当前入口的能力范围内启动命令
+	 * @param request 已验证并获准的启动请求
+	 * @param onOutput 作业数据的接收者
+	 * @param signal 启动期取消信号
+	 */
+	function start(request: ILaunchRequest, onOutput: TReceiveOutput, signal: AbortSignal): Promise<TBackendStart> {
+		return startCommand(request, onOutput, signal, enablePty);
+	}
+
+	const commands: ICommandBackend = { start };
+	return {
+		commands, files: createWindowsFileBackend(writeWorkspacePatch),
+		terminalAvailable: enablePty, resolvePath: resolveWindowsPath,
+	};
 }
