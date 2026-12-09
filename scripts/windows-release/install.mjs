@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-	cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+	cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync,
+	writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, join, relative } from "node:path";
@@ -9,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const updatePathCommand = String.raw`
 $ErrorActionPreference = 'Stop'
-$bin = $env:NANO_AGI_BIN
+$bin = $env:NANO_NCA_BIN
 $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
 try {
     $current = [string]$environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
@@ -44,13 +45,13 @@ public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UInt
 
 /**
  * 向当前用户的 PATH 添加命令目录，保留既有内容和注册表值类型
- * @param bin 放置 agi 命令的绝对目录
+ * @param bin 放置 nca 命令的绝对目录
  */
 function registerUserPath(bin) {
 	const windows = process.env.SystemRoot ?? "C:\\Windows";
 	const powerShell = join(windows, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 	const result = spawnSync(powerShell, ["-NoProfile", "-NonInteractive", "-Command", updatePathCommand], {
-		env: { ...process.env, NANO_AGI_BIN: bin }, stdio: "inherit", windowsHide: true,
+		env: { ...process.env, NANO_NCA_BIN: bin }, stdio: "inherit", windowsHide: true,
 	});
 	if (result.error !== undefined || result.status !== 0) {
 		throw new Error("无法更新当前用户的 PATH", { cause: result.error });
@@ -88,7 +89,31 @@ function prepareDirectory(directory) {
 }
 
 /**
- * 将完整发布包安装到新版本目录，并将 agi 切换到已验证的副本
+ * 清理此前随包安装的 agi 命令，保留用户自定义文件
+ * @param bin 当前安装的命令目录
+ */
+function removeLegacyShim(bin) {
+	const legacyShim = join(bin, "agi.cmd");
+	try {
+		if (!lstatSync(legacyShim, { throwIfNoEntry: false })?.isFile()) {
+			return;
+		}
+
+		// 以 LF 计算旧版发布模板的 SHA-256，兼容解压后被转换为 CRLF 的脚本
+		const script = readFileSync(legacyShim, "utf8").replaceAll("\r\n", "\n");
+		const legacyDigest = "55ce9bd2218109e41f8b07736459bde9726a5f728dcc6c0be499e304f8881bed";
+		if (createHash("sha256").update(script).digest("hex") === legacyDigest) {
+			unlinkSync(legacyShim);
+		}
+	} catch (error) {
+		if (error?.code !== "ENOENT") {
+			console.warn(`旧版 agi.cmd 清理失败 ${legacyShim}，新命令 nca 已可使用`);
+		}
+	}
+}
+
+/**
+ * 将完整发布包安装到新版本目录，并将 nca 切换到已验证的副本
  * @param bundle 发布包解压后的根目录
  * @param root 当前用户的独立安装目录
  * @param updatePath 注册命令目录的函数
@@ -101,14 +126,14 @@ export function install(bundle, root, updatePath = registerUserPath) {
 		}
 	}
 
-	const command = readFileSync(join(bundle, "agi.cmd"));
+	const command = readFileSync(join(bundle, "nca.cmd"));
 	prepareDirectory(root);
 	const bin = prepareDirectory(join(root, "bin"));
 	const versions = prepareDirectory(join(root, "versions"));
 	const version = mkdtempSync(join(versions, "install-"));
 	try {
 		cpSync(app, version, { recursive: true });
-		const shim = join(bin, "agi.cmd");
+		const shim = join(bin, "nca.cmd");
 		if (!existsSync(shim) || !readFileSync(shim).equals(command)) {
 			replaceFile(shim, command);
 		}
@@ -116,7 +141,6 @@ export function install(bundle, root, updatePath = registerUserPath) {
 		updatePath(bin);
 		// 旧会话可能仍持有 Node 和原生 DLL，保留已安装的旧版本
 		replaceFile(join(root, "current.txt"), `${basename(version)}\r\n`);
-		return version;
 	} catch (error) {
 		const actual = realpathSync.native(version);
 		if (relative(versions, actual) === basename(version)) {
@@ -125,6 +149,10 @@ export function install(bundle, root, updatePath = registerUserPath) {
 
 		throw error;
 	}
+
+	// 新入口生效后再清理旧入口，清理异常不会回滚已经启用的版本
+	removeLegacyShim(bin);
+	return version;
 }
 
 /** 安装当前发布包并说明调用方式 */
@@ -138,7 +166,7 @@ function main() {
 	const root = join(profile, ".nano-cli-agent", "install");
 	install(bundle, root);
 	console.log(`Nano CLI Agent 已安装到 ${root}`);
-	console.log("打开新终端，在目标目录输入 agi");
+	console.log("打开新终端，在目标目录输入 nca");
 }
 
 const entry = process.argv[1];

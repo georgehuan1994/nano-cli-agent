@@ -53,9 +53,9 @@ pnpm exec node dist/cli.js # 从项目根目录启动编译后的 CLI
 
 配置仓库根目录的 `.env` 后，运行 `pnpm release`。`release/` 下会生成 `nano-cli-agent-<版本>-windows-x64.zip`，其中包含 `.env`、程序、运行依赖和项目锁定的 Node 26。
 
-解压后双击 `install.cmd`。安装按当前用户写入 `%USERPROFILE%\.nano-cli-agent\install`，并把 `agi` 加入用户 PATH。再次运行新版的 `install.cmd` 会切换到新版程序和包内的 `.env`，正在运行的会话可以继续使用原来的版本。安装可以离线完成，使用包内的专用 Node 26。
+解压后双击 `install.cmd`。安装按当前用户写入 `%USERPROFILE%\.nano-cli-agent\install`，并把 `nca` 加入用户 PATH。再次运行新版的 `install.cmd` 会切换到新版程序和包内的 `.env`，正在运行的会话可以继续使用原来的版本。覆盖安装时，旧版随包安装的 `agi` 入口会自动替换。安装可以离线完成，使用包内的专用 Node 26。
 
-重新打开一个终端，在目标目录输入 `agi` 即可打开独立的 Windows Terminal 窗口。Nano 会以调用 `agi` 时的目录作为工作区。此启动入口使用 Windows Terminal 的 `wt.exe`，默认 `workspace` 权限的写入条件见上文。
+重新打开一个终端，在目标目录输入 `nca` 即可打开独立的 Windows Terminal 窗口。Nano 会以调用 `nca` 时的目录作为工作区。此启动入口使用 Windows Terminal 的 `wt.exe`，默认 `workspace` 权限的写入条件见上文。
 
 ### VS Code 调试
 

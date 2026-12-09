@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const sessionFlag = "--agi-terminal-session";
+const sessionFlag = "--nca-terminal-session";
 const launcher = fileURLToPath(import.meta.url);
 const cliEntry = new URL("./node_modules/nano-cli-agent/dist/cli.js", import.meta.url);
 
@@ -29,11 +29,12 @@ async function openTerminal(args) {
 	const cwd = process.cwd();
 	// 单独传递工作目录和 CLI 参数，避免再次由终端解释路径或参数中的特殊字符
 	const payload = Buffer.from(JSON.stringify({ cwd, args }), "utf8").toString("base64url");
+	// Windows Terminal 会把启动时的窗口显示状态传给新窗口，因此这里保持可见
 	const child = spawn(terminal, [
 		"-w", "new", "new-tab", "--startingDirectory", escapeTerminalArgument(cwd),
 		"--title", "Nano CLI Agent", escapeTerminalArgument(process.execPath),
 		"--experimental-ffi", escapeTerminalArgument(launcher), sessionFlag, payload,
-	], { detached: true, stdio: "ignore", windowsHide: true });
+	], { detached: true, stdio: "ignore" });
 	try {
 		await once(child, "spawn");
 	} catch (error) {
@@ -70,7 +71,7 @@ async function startSession(payload) {
 /** 分发外层窗口启动与新窗口内的 Nano 会话 */
 async function main() {
 	if (process.platform !== "win32" || process.arch !== "x64") {
-		throw new Error("agi 启动入口需要 Windows x64。");
+		throw new Error("nca 启动入口需要 Windows x64。");
 	}
 
 	const args = process.argv.slice(2);

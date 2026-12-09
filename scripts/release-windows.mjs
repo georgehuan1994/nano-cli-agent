@@ -130,7 +130,7 @@ function buildRelease() {
 		}
 
 		copyFileSync(process.execPath, join(app, "node.exe"));
-		const installerFiles = ["install.cmd", "install.mjs", "agi.cmd"];
+		const installerFiles = ["install.cmd", "install.mjs", "nca.cmd"];
 		for (const file of installerFiles) {
 			copyFileSync(join(templates, file), join(bundle, file));
 		}
@@ -155,7 +155,7 @@ function buildRelease() {
 		`发布包已生成 ${artifact}`,
 		"",
 		"选择「全部解压」，双击 install.cmd 安装或覆盖安装。",
-		"安装完成后，重新打开终端，在目标目录输入 agi 即可打开独立的 Windows Terminal 窗口。",
+		"安装完成后，重新打开终端，在目标目录输入 nca 即可打开独立的 Windows Terminal 窗口。",
 		"",
 	].join("\n"));
 }
