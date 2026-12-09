@@ -12,7 +12,8 @@
 	},
 	"files": [
 		"dist/",
-		"!dist/**/*.test.js"
+		"!dist/**/*.test.js",
+		"evals/data/"
 	],
 	"scripts": {
 		"start": "tsx src/cli.ts",
@@ -20,6 +21,7 @@
 		"eval": "tsx src/cli.ts eval",
 		"eval:lmnr": "tsx src/cli.ts eval --lmnr",
 		"test": "node --experimental-ffi --import tsx --experimental-test-module-mocks --test \"**/*.test.ts\"",
+		"test:package:windows": "node scripts/test-windows-package.mjs",
 		"build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/build-windows-launcher.mjs",
 		"build:windows": "node scripts/build-windows-launcher.mjs",
 		"lint": "eslint src --max-warnings 0",

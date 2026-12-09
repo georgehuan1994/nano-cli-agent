@@ -1,10 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** 使用 Windows 自带的 .NET Framework 编译器生成 x64 进程监督器 */
-function buildLauncher() {
+/**
+ * 使用 Windows 自带的 .NET Framework 编译器生成 x64 进程监督器
+ * @param outputDirectory 可选的外部调试副本产物目录
+ */
+function buildLauncher(outputDirectory) {
 	if (process.platform !== "win32" || process.arch !== "x64") {
 		return;
 	}
@@ -16,7 +19,8 @@ function buildLauncher() {
 
 	const compiler = join(windows, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 	const source = fileURLToPath(new URL("../native/windows/launcher.cs", import.meta.url));
-	const output = fileURLToPath(new URL("../dist/native/", import.meta.url));
+	const output = outputDirectory === undefined ? fileURLToPath(new URL("../dist/native/", import.meta.url))
+		: resolve(outputDirectory);
 	mkdirSync(output, { recursive: true });
 	const result = spawnSync(compiler, [
 		"/nologo", "/utf8output", "/target:exe", "/platform:x64", "/optimize+",
@@ -28,4 +32,4 @@ function buildLauncher() {
 	}
 }
 
-buildLauncher();
+buildLauncher(process.argv[2]);

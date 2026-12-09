@@ -144,7 +144,7 @@ Node 持有审批请求，绑定会话、活动轮、工具调用和准备启动
 
 ### 端到端验收（E2E）
 
-- **安装产物**。在 Windows x64 上构建 `.tgz`，用普通账户安装到干净目录，从安装生成的 `nano-cli-agent` 命令启动实际 TUI。复用阶段 3 的回环模型夹具，使工具选择及参数可重复，并使用真实 PowerShell、AclSandbox 和 ConPTY。默认 `workspace` 下验证命令结果、区内写入成功、区外写入被拒绝，并核对区外哨兵文件。再验证宿主审批的拒绝与批准、PTY 输入输出、撤权后进程退出，以及关闭应用恢复外层终端。这条路径在 Windows x64 发布验收中自动运行。 [现有源码入口端到端测试](../src/ui/terminal.integration.test.ts)
+- **安装产物**。在 Windows x64 上构建 `.tgz`，用普通账户安装到干净目录，从安装生成的 `nano-cli-agent` 命令启动实际 TUI。复用阶段 3 的回环模型夹具，使工具选择及参数可重复，并使用真实 PowerShell、AclSandbox 和 ConPTY。默认 `workspace` 下验证命令结果、区内写入成功、区外写入被拒绝，并核对区外哨兵文件。再验证宿主审批的拒绝与批准、PTY 输入输出、撤权后进程退出，以及关闭应用恢复外层终端。CI 暂停期间在本地运行 `pnpm test:package:windows`。 [现有源码入口端到端测试](../src/ui/terminal.integration.test.ts)
 - **F5 自开发**。在独立的 Nano 源码检出中按 F5。启动任务自动准备仓库外的运行副本和 pnpm 管理的 Node 26，以源码根目录和默认 `workspace` 权限启动。让 Nano 修改检出中的一处源码并运行相关测试，核对实际文件变更与测试退出码。停止后再次按 F5，确认新构建加载了改动，并在仓库中的 TypeScript 源码命中断点。在真实 VS Code 中完成这条验收路径。
 
 ### 发布验收
@@ -155,5 +155,12 @@ Node 持有审批请求，绑定会话、活动轮、工具调用和准备启动
 | Windows 进程与 ACL | 在普通账户的本地 NTFS 临时目录运行真实夹具。工作区内创建、修改、重命名及删除成功，验证工作区之外的哨兵保持完整，覆盖绝对路径、链接和目录重解析点。记录硬链接共享对象的已知边界，通过批准的宿主夹具验证单次例外及权限回收。验证退出码、输出持续排空、超时、关闭应用及监督进程异常退出都能回收受管理的子孙进程。 |
 | OpenTUI 和 ConPTY | 用测试渲染器和实际终端检查窄屏、中文和表情宽度、快速流式更新、输入历史、粘贴、resize、焦点、审批期间的输入独占、ANSI 安全、正常退出和错误恢复。用本地模拟模型走起一个经授权的 PTY，发送输入、读取结果并撤销权限。 |
 | 打包和安装 | 在 Windows x64 CI 预构建 Win32 helper，随 `dist` 和生产依赖打包。安装后按实际 npm bin 启动，验证 FFI、对应 DLL、`koffi`、`node-pty` 和 helper 能在无源码、无开发依赖及无编译工具的环境加载。验证 `pnpm start` 的源码入口及发布入口。初版只把实测通过的平台发布为本地执行可用。 |
+
+### 阶段 4 实施与验收记录
+
+- 评估切换到 `selection-v3` 和 `multiturn-v5`，保留原用例 ID 和旧对话中的 `runCommand` 调用及结果。模拟用例覆盖文件读取、搜索、补丁和测试失败后重试。安装包携带两套评估输入。交互追踪仅上报模型步骤统计和会话元数据，工具输出仍进入模型所需的上下文。追踪回归使用内存处理器核对实际 span。
+- 本机 Windows x64 和 VS Code `1.148.0` 上，在同一个独立 Nano 源码检出中验证了默认 `workspace` 下的真实补丁和定向测试。重新启动「调试 Nano CLI Agent（本地执行）」后，调试器命中检出中的 `src/cli.ts` 断点，确认仓库外的 Node `26.15.0` 加载了包含实际改动的新构建。AclSandbox 在本机拒绝 Node 默认测试模式派生的 IPC 子进程，定向测试使用 `--test-isolation=none` 后通过。
+- 2026-12-10 在本机 Windows x64 临时普通账户上运行 `pnpm test:package:windows --require-standard-account`。先验证候选包，再从常规 `pnpm pack` 产物的干净安装复跑，均通过 1 项且无跳过。实际安装命令覆盖了区内写入、区外拒绝、宿主审批、PTY 输入输出、撤权后进程退出和终端恢复。独立安装使用单独的 Node `26.15.0` 文件，避免继承 pnpm 缓存硬链接的 Low 完整性标签。Windows x64 正式构建已开放经宿主授权的 PTY，验收器直接测试常规打包产物。 [Windows 发布验收工作流（暂停）](../.github/workflows/windows-package-e2e.yml.disabled)
+- 完整源码在普通账户的独立目录通过 `pnpm build` 和全部 116 项 `pnpm test`，其中 Windows 原生测试均实际运行。开发工作区的 `pnpm check` 和 `pnpm build` 通过。
 
 依次运行相关 `node --test` 用例和受影响文件的 ESLint，再运行 `pnpm test`、`pnpm check`、`pnpm build` 及 Windows 打包验收。外部模型与 Laminar 评估仅在具备配置并需要比较模型选择时执行。核对 [README.md](../README.md) 和适用的配置示例中 Node 版本、PowerShell 方言、权限参数、作业控制、Windows 边界和故障说明。当前已通过的会话、评估和 Ink 兼容性用例是迁移基线，原生后端、新终端与发布包需要各自的真实验证。

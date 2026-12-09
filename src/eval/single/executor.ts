@@ -9,7 +9,7 @@ import {
 } from "ai";
 
 import { SYSTEM_PROMPT } from "../../agent/system/prompt.js";
-import { evaluationTools, type TEvalToolName } from "./tools.js";
+import { EVALUATION_TOOL_GUIDANCE, evaluationTools, type TEvalToolName } from "./tools.js";
 
 /**
  * 选择工具
@@ -33,7 +33,7 @@ export async function selectTools(
 	try {
 		const { toolCalls }: GenerateTextResult<ToolSet, never> = await generateText({
 			model,
-			system: SYSTEM_PROMPT,
+			system: tools.includes("runCommand") ? SYSTEM_PROMPT : `${SYSTEM_PROMPT} ${EVALUATION_TOOL_GUIDANCE}`,
 			prompt,
 			tools: available,
 			stopWhen: stepCountIs(1),

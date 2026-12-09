@@ -151,7 +151,7 @@ async function startCommand(
 	request: ILaunchRequest, onOutput: TReceiveOutput, signal: AbortSignal, enablePty: boolean,
 ): Promise<TBackendStart> {
 	if (request.inputMode === "pty" && (!enablePty || request.scope !== "host")) {
-		return { status: "unavailable", message: "PTY 将在 Windows 安装产物完成验收后开放。" };
+		return { status: "unavailable", message: "当前请求无法启动宿主 PTY。" };
 	}
 
 	let scratch: string | IExecutionFailure;

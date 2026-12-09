@@ -49,10 +49,13 @@ function formatToolCalls(order: readonly string[]): string {
 
 /**
  * 在报告中同时展示操作类型与规范化后的路径
- * @param operation 模拟工作区中的读取或列目录操作
+ * @param operation 模拟工作区中的规范操作及其目标
  */
 function formatOperation(operation: IWorkspaceOperation): string {
-	return codeSpan(`${operation.kind}(${operation.path})`);
+	const { kind, path, value }: IWorkspaceOperation = operation;
+	const detail: string = (kind === "search" || kind === "test") && value !== undefined
+		? `, ${JSON.stringify(value)}` : "";
+	return codeSpan(`${kind}(${path}${detail})`);
 }
 
 /**

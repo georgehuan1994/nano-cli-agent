@@ -21,20 +21,17 @@
 			"name": "调试 Nano CLI Agent（本地执行）",
 			"type": "node",
 			"request": "launch",
-			"runtimeExecutable": "${workspaceFolder}/node_modules/.bin/node",
-			"windows": {
-				"runtimeExecutable": "${workspaceFolder}/node_modules/.bin/node.exe"
-			},
-			"runtimeArgs": ["--experimental-ffi", "--import", "tsx"],
-			"program": "${workspaceFolder}/src/cli.ts",
-			"cwd": "${workspaceFolder}/.vscode/nano-workspace",
+			"runtimeExecutable": "node",
+			"program": "${workspaceFolder}/scripts/debug-local.mjs",
+			"cwd": "${workspaceFolder}",
 			"env": {
 				"DOTENV_CONFIG_PATH": "${workspaceFolder}/.env"
 			},
-			"preLaunchTask": "准备 Nano 本地执行调试工作区",
 			"console": "integratedTerminal",
 			"internalConsoleOptions": "neverOpen",
+			"autoAttachChildProcesses": true,
 			"sourceMaps": true,
+			"outFiles": ["${env:USERPROFILE}/.nano-cli-agent/debug/*/install-*/launch-*/dist/**/*.js"],
 			"skipFiles": ["<node_internals>/**", "**/node_modules/**"]
 		}
 	]

@@ -4,7 +4,7 @@ import { evaluate, getTracer } from "@lmnr-ai/lmnr";
 import type { LanguageModel, TelemetrySettings } from "ai";
 
 import { shutdownLaminar, type TLaminarConfig } from "../laminar.js";
-import type { TEvalSuite } from "./dataset.js";
+import { SCORING_VERSIONS, type TEvalSuite } from "./dataset.js";
 import { loadMultiCases, type TMultiturnCase, type TMultiturnTarget } from "./multi/cases.js";
 import { type IMultiturnResult, runMultiturnCase } from "./multi/executor.js";
 import { operationOrder, outputQuality, toolCallEfficiency, toolsAvoided } from "./multi/scoring.js";
@@ -63,7 +63,7 @@ function runMetadata(
 		suite,
 		model,
 		datasetVersion: createHash("sha256").update(JSON.stringify(cases)).digest("hex"),
-		scoringVersion: suite === "agent-multiturn" ? "multiturn-v4" : "selection-v2",
+		scoringVersion: SCORING_VERSIONS[suite],
 	};
 }
 

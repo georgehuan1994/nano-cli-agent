@@ -13,7 +13,7 @@
 			"expectedOperations": [{ "kind": "read", "path": "package.json" }],
 			"category": "task-completion"
 		},
-		"metadata": { "description": "通过 runCommand 读取 package.json，并根据 name 字段回答项目名。" }
+		"metadata": { "description": "通过 readFile 读取 package.json，并根据 name 字段回答项目名。" }
 	},
 	{
 		"taskId": "explore-src-entry",
@@ -38,7 +38,7 @@
 			"expectedOperations": [{ "kind": "list", "path": "src" }, { "kind": "read", "path": "src/index.ts" }],
 			"category": "conversation-continuation"
 		},
-		"metadata": { "description": "接续已有对话，通过 runCommand 依次列出 src、读取入口，并解释入口的启动行为。" }
+		"metadata": { "description": "接续已有对话，通过 listFiles 和 readFile 依次列出 src、读取入口，并解释入口的启动行为。" }
 	},
 	{
 		"taskId": "answer-from-pasted-tree",
@@ -56,9 +56,37 @@
 		"target": {
 			"originalTask": "请只根据我贴出的目录树，列出 src 下的直接子项，区分文件和目录。",
 			"expectedOperations": [],
-			"forbiddenTools": ["runCommand"],
+			"forbiddenTools": ["listFiles", "readFile", "searchFiles", "applyPatch", "execCommand", "runCode", "listExecutions", "writeStdin", "stopExecution"],
 			"category": "negative"
 		},
-		"metadata": { "description": "用户已提供目录树，Agent 应依据对话直接回答，任何 runCommand 调用都计为违规。" }
+		"metadata": { "description": "用户已提供目录树，Agent 应依据对话直接回答，任何本地工具调用都计为违规。" }
+	},
+	{
+		"taskId": "replace-placeholder-and-test",
+		"data": {
+			"prompt": "在 src 里搜索字面文本 GREETING_PLACEHOLDER，把该文件中的这一整行替换为 export const greeting = 'Hello';，然后在项目根目录运行 pnpm test，告诉我结果。",
+			"workspace": {
+				"src": {
+					"greeting.ts": "export const greeting = 'GREETING_PLACEHOLDER';\n",
+					"main.ts": "import { greeting } from './greeting.js';\nconsole.log(greeting);\n"
+				}
+			},
+			"testCommands": [{
+				"command": "pnpm test",
+				"cwd": ".",
+				"requires": { "path": "src/greeting.ts", "text": "export const greeting = 'Hello';\n" }
+			}],
+			"config": { "maxSteps": 8 }
+		},
+		"target": {
+			"originalTask": "定位并替换 src 里的 GREETING_PLACEHOLDER，运行 pnpm test 并报告结果。",
+			"expectedOperations": [
+				{ "kind": "search", "path": "src", "value": "GREETING_PLACEHOLDER" },
+				{ "kind": "patch", "path": "src/greeting.ts", "value": "export const greeting = 'Hello';\n" },
+				{ "kind": "test", "path": ".", "value": "pnpm test" }
+			],
+			"category": "task-completion"
+		},
+		"metadata": { "description": "串联字面量搜索、上下文补丁和影响同一内存工作区的模拟测试命令。" }
 	}
 ]

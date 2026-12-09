@@ -34,7 +34,7 @@ Set-Location C:\path\to\workspace
 
 已有 `.env` 时直接运行 `pnpm start`。输入消息后按 Enter 发送，按 Shift+Enter 插入换行，也可以直接粘贴多行文字。运行中按 Esc 取消本轮，输入 `exit`、`quit` 或按 Ctrl+C 退出。可使用滚轮滚动会话，用 Alt+↑ / ↓ 选择工具记录，按 Alt+Enter 展开或折叠。
 
-Windows x64 源码入口可以测试获准的宿主 PTY。首次测试前运行 `pnpm build:windows` 构建宿主启动器。用 F6 在编辑器和终端之间切换焦点，用 F7 在多个 PTY 作业之间切换。发布入口在阶段 4 的安装产物通过验收后开放 PTY。
+Windows x64 的源码入口和安装包入口都支持经宿主授权的 PTY。从源码测试前，首次运行 `pnpm build:windows` 构建宿主启动器。用 F6 在编辑器和终端之间切换焦点，用 F7 在多个 PTY 作业之间切换。
 
 按 ↑ / ↓ 可回翻已发送的输入，回到最新位置时恢复未发送的草稿。相同的输入只保留一条，再次发送时会移到历史末尾；旧文件里的重复记录会在下一次发送时整理。输入历史以明文保存在启动目录的 `.nano-cli-agent-history.jsonl` 中，重启后仍可使用，Git 默认忽略该文件。删除此文件即可清除已保存的历史。
 
@@ -53,7 +53,11 @@ pnpm exec node dist/cli.js # 从项目根目录启动编译后的 CLI
 
 执行 `pnpm install` 后，按 F5 启动「调试 Nano CLI Agent」。它使用项目的 Node 26，以 Nano 仓库为工作区，目录浏览、读取和搜索可直接使用。仓库包含 Nano 自身的运行文件，受限命令和写入在此工作区不可用。
 
-在 Windows x64 上测试 `execCommand`、`runCode` 或受限补丁时，选择「调试 Nano CLI Agent（本地执行）」。该配置自动创建 `.vscode/nano-workspace`，将其作为独立工作区，并从仓库根读取 `.env`。首次受限执行的 ACL 和 Low 完整性标签只针对这个调试工作区。 [VS Code 调试配置](.vscode/launch.json)
+在 Windows x64 上开发本地执行功能时，选择「调试 Nano CLI Agent（本地执行）」并按 F5。用 PATH 上现有的 Node 进入启动脚本后，脚本使用仓库外的 pnpm Node 26 构建和运行调试副本，以仓库根为实际工作区并读取该仓库的 `.env`。可在仓库的 TypeScript 源码设置断点。停止后再次按 F5 会构建当前源码。首次在该目录执行受限命令或写入时，ACL 和 Low 完整性标签应用到实际工作区。 [VS Code 调试配置](.vscode/launch.json)
+
+本机 AclSandbox 下已验证 `node --test --test-isolation=none` 可运行定向测试。Node 默认测试模式创建子进程时可能返回 `EPERM`。全量 `pnpm test` 可在普通调试终端执行，或通过 Nano 的宿主审批执行。
+
+Windows x64 发布验收可运行 `pnpm test:package:windows`。它构建、打包并在干净目录安装当前产物，从实际安装的命令进入真实 TUI。普通账户上加 `--require-standard-account`，用于核对发布所需的普通账户路径。 [阶段 4 端到端验收](docs/local-execution-implementation-plan.md#端到端验收e2e)
 
 ## 配置 OpenAI 兼容网关
 
@@ -91,7 +95,7 @@ pnpm exec node dist/cli.js # 从项目根目录启动编译后的 CLI
 
 在项目根目录运行 `pnpm dlx lmnr-cli@0.5.10 setup`，在浏览器中授权并绑定项目。命令会将 `LMNR_PROJECT_API_KEY` 写入 `.env`。未配置这个变量时，CLI 仍可正常运行，不发送追踪。
 
-启用追踪后，Laminar 会收到模型请求消息（包括对话历史）、模型响应以及工具调用数据，并记录模型、耗时和 token 用量。请勿在启用追踪的会话中输入不应上传的敏感内容。每轮对话生成一条 trace，同一次 CLI 运行中的各轮共享一个 session ID。正常退出时，CLI 会发送尚未上报的追踪数据。
+启用交互追踪后，Laminar 记录轮次、模型步骤耗时、模型名称和 token 用量。对话原文、模型响应、工具参数和输出、审批内容及异常原文不参与交互追踪。模型网关仍接收回复所需的上下文。每轮对话生成一条 trace，同一次 CLI 运行中的各轮共享一个 session ID，正常退出时会刷新追踪。
 
 运行 `pnpm start`，完成两轮测试对话后输入 `exit`。回到项目根目录的终端查询最近两条追踪，确认它们的 `session_id` 相同：
 
@@ -105,7 +109,7 @@ pnpm dlx lmnr-cli@0.5.10 sql query "SELECT id, start_time, session_id FROM trace
 
 ```powershell
 pnpm eval                 # 依次运行两套评估
-pnpm eval shell-tools     # 单轮判断何时调用 runCommand
+pnpm eval shell-tools     # 单轮判断何时使用本地工具
 pnpm eval agent-multiturn # 多轮任务执行与回复质量
 ```
 
@@ -115,13 +119,13 @@ pnpm eval agent-multiturn # 多轮任务执行与回复质量
 
 每次运行生成一份 Markdown 报告，文件名和报告头都使用 UTC+8 开始时间。文件名包含毫秒、时区偏移和套件名，例如 `2027-01-01T00-05-06.123+0800-shell-tools.md`。运行全部套件时，套件名为 `all`。报告随执行逐步写入，保留在本机，由 Git 忽略。模型或裁判请求失败时，报告记录失败的用例、阶段和原因，并保留此前已写入的内容。[报告目录](evals/reports/)
 
-`shell-tools` 的 19 条用例覆盖文件操作、项目命令和直接问答。例如，“帮我运行测试”应调用 `runCommand`，“告诉我怎么运行测试”应直接回答。单轮只记录模型的选择，新建和删除文件的请求也只计选择分。每题选对得 1 分，选错得 0 分，报告以选对的题数占比显示**工具选择正确率**。[单轮用例](evals/data/shell-tools.json)
+`shell-tools` 覆盖目录列表、文件读取、搜索、补丁、项目命令和直接问答。例如，“帮我运行测试”应调用 `execCommand`，“告诉我怎么运行测试”应直接回答。单轮使用本地工具的生产参数声明来记录选择。模型选中的工具集合完全符合用例目标时得 1 分，报告以得分的题数占比显示**工具选择正确率**。 [单轮用例](evals/data/shell-tools.json)
 
 ### 多轮 Agent 评估
 
-`agent-multiturn` 的三条用例分别要求读取 `package.json` 并回答项目名、接续已有对话先列 `src` 再读入口文件，以及仅依据用户贴出的目录树作答。第三条用例仍提供 `runCommand`，用来检验模型能否按要求直接回答。每条用例从独立的 `prompt` 或预填的 `messages` 开始，循环在模型给出回复或达到该用例的 `maxSteps` 时结束。[多轮用例](evals/data/agent-multiturn.json) · [上游参考数据](https://github.com/Hendrixer/agents-v2/blob/done/evals/data/agent-multiturn.json)
+`agent-multiturn` 覆盖读取 `package.json`、接续旧对话探索源码、依据用户提供的目录树直接回答，以及搜索代码、应用补丁并运行测试。每条用例从独立的 `prompt` 或预填的 `messages` 开始，循环在模型给出回复或达到该用例的 `maxSteps` 时结束。历史对话里的 `runCommand` 消息和调用编号会原样提供给模型。 [多轮用例](evals/data/agent-multiturn.json) · [上游参考数据](https://github.com/Hendrixer/agents-v2/blob/done/evals/data/agent-multiturn.json)
 
-每条用例有独立的内存工作区。`runCommand` 支持 `ls [目录]` 和 `cat 文件`，路径相对于模拟项目根目录。成功后模拟器记录操作类型和解析后的路径。例如，`ls ./src` 与 `ls src` 都记为 `list(src)`。命令出错时，模型可以根据返回的错误重试。数据集中的 `target.expectedOperations` 指定要依次完成的操作，加载时从同一工作区读取裁判参考内容。
+每条用例通过同一个执行会话访问独立的内存工作区。文件工具和模拟测试命令共享文件状态，成功后记录操作类型和解析后的路径。例如，`listFiles` 传入 `./src` 或 `src` 都记为 `list(src)`。命令失败时，模型可以根据返回结果重试。数据集中的 `target.expectedOperations` 指定要依次完成的操作，加载时从同一工作区读取裁判参考内容。
 
 | 指标 | 评分方式 |
 | --- | --- |
@@ -130,7 +134,7 @@ pnpm eval agent-multiturn # 多轮任务执行与回复质量
 | `toolsAvoided` | 整段对话避开所有禁用工具得 1 分，命中任一禁用工具得 0 分。 |
 | `outputQuality` | 每条用例额外调用一次当前配置的模型作为 LLM judge。裁判看到 Agent 的起始对话、每步实际调用的参数和工具返回的内容或错误，并结合用例参考结果为最终回复打 1 到 10 分，再除以 10。 |
 
-每条用例分别显示操作顺序、工具调用效率、调用总数、命中数和失败数。例如，查入口时共调用 7 次，其中 1 次失败，其余调用中有 2 次依次命中 `ls src` 和 `cat src/index.ts`，则操作顺序为 `2/2`，工具调用效率为 `2/7`（28.6%）。如果仅用一次调用完成第一步就结束，操作顺序为 `1/2`，效率为 `1/1`（100%）。
+每条用例分别显示操作顺序、工具调用效率、调用总数、命中数和失败数。例如，查入口时共调用 7 次，其中有 2 次依次命中 `list(src)` 和 `read(src/index.ts)`，则操作顺序为 `2/2`，工具调用效率为 `2/7`（28.6%）。如果仅用一次调用完成第一步就结束，操作顺序为 `1/2`，效率为 `1/1`（100%）。
 
 Agent 执行结束后，报告先写入完整的「最终回复」和可折叠的「对话与工具记录」。展开记录可查看起始对话的角色、各步骤的工具参数，以及按 `toolCallId` 对应的返回内容或错误。裁判返回后追加完整评语，标题中标出十分制评分。回复和评语保留 Markdown 的段落、表格、列表和代码围栏。
 
@@ -145,7 +149,7 @@ pnpm eval:lmnr                 # 依次运行并上报两套评估
 pnpm eval:lmnr agent-multiturn # 只上报多轮评估，也可指定 shell-tools
 ```
 
-模型调用和评分仍从当前机器或 CI 执行。Laminar 使用与本地相同的用例和评分规则，运行后打印评估链接。单轮上报 `tool_selection_accuracy`，多轮上报上表四项指标。比较历史结果时，可按 `taskId` 对照用例，并用 `scoringVersion` 识别本次的 `selection-v2` 和 `multiturn-v4` 评分规则。零分作为正常评估结果记录。模型请求、裁判响应解析或上报出错时，命令会报告失败。
+模型调用和评分仍从当前机器或 CI 执行。Laminar 使用与本地相同的用例和评分规则，运行后打印评估链接。单轮上报 `tool_selection_accuracy`，多轮上报上表四项指标。比较历史结果时，可按 `taskId` 对照用例，并用 `scoringVersion` 识别本次的 `selection-v3` 和 `multiturn-v5` 评分规则。零分作为正常评估结果记录。模型请求、裁判响应解析或上报出错时，命令会报告失败。
 
 此模式会上报用例输入、目标、元数据、执行结果、分数和评估追踪。多轮执行结果包含各步工具调用、参数、模拟返回值和模型回复。模型调用 span 关闭了请求和响应正文记录。请使用允许上传的用例数据。
 

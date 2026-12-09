@@ -69,12 +69,30 @@ export function getOperationOrderMatch(output: IMultiturnResult, target?: TMulti
 	for (const actual of output.successfulOperations) {
 		const next: IWorkspaceOperation | undefined = expected[matched];
 		// 允许中途探索其他路径，每次成功操作最多匹配一个预期位置
-		if (next?.kind === actual.kind && next.path === actual.path) {
+		if (next?.kind === actual.kind && next.path === actual.path && next.value === actual.value) {
 			matched++;
 		}
 	}
 
 	return { matched, expected: expected.length, ratio: matched / expected.length };
+}
+
+/**
+ * 判断工具的原始结构化输出是否表示执行失败
+ * @param result 保留给评价器的原始工具返回值
+ */
+function failedResult(result: unknown): boolean {
+	if (typeof result !== "object" || !result || !("status" in result)) {
+		return false;
+	}
+
+	const { status }: { status: unknown } = result;
+	if (status === "exited") {
+		return "exitCode" in result && result.exitCode !== 0;
+	}
+
+	return status !== "ok" && status !== "binary" && status !== "applied" &&
+		status !== "running" && status !== "stopping";
 }
 
 /**
@@ -95,15 +113,15 @@ export function getToolCallEfficiency(output: IMultiturnResult, order: IOperatio
 	const total: number = output.toolCallOrder.length;
 	let failed: number = 0;
 	for (const { toolResults } of output.steps) {
-		for (const { error } of toolResults) {
-			if (error !== undefined) {
+		for (const { error, result } of toolResults) {
+			if (error !== undefined || failedResult(result)) {
 				failed++;
 			}
 		}
 	}
 
 	// 直接作答只有在用例本身无需调用工具时才能获得满分
-	const score: number = total === 0 ? Number(order.expected === 0) : order.matched / total;
+	const score: number = total === 0 ? Number(order.expected === 0) : Math.min(order.matched, total) / total;
 	return { total, failed, score };
 }
 

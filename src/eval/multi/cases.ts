@@ -2,7 +2,10 @@ import { modelMessageSchema } from "ai";
 import { z } from "zod";
 
 import { readDataset } from "../dataset.js";
-import { directorySchema, type IWorkspaceOperation, type IWorkspaceResult, readWorkspace } from "./workspace.js";
+import { evaluationToolName } from "../single/tools.js";
+import type { IMockTestCommand } from "./backend.js";
+import { directorySchema, type IMockDirectory, type IResolvedEntry, type IWorkspaceOperation, type IWorkspaceResult,
+	lookup, patchTarget, readWorkspace, searchWorkspace } from "./workspace.js";
 
 const schema = {
 	input: z.union([
@@ -11,8 +14,10 @@ const schema = {
 	]),
 	target: z.object({
 		originalTask: z.string().min(1),
-		expectedOperations: z.array(z.object({ kind: z.enum(["list", "read"]), path: z.string().min(1) })),
-		forbiddenTools: z.array(z.literal("runCommand")).optional(),
+		expectedOperations: z.array(z.object({
+			kind: z.enum(["list", "read", "search", "patch", "test"]), path: z.string().min(1), value: z.string().optional(),
+		})),
+		forbiddenTools: z.array(evaluationToolName).optional(),
 		category: z.enum(["task-completion", "conversation-continuation", "negative"]),
 	}),
 } satisfies Record<string, z.ZodType>;
@@ -23,6 +28,11 @@ const datasetSchema = {
 		data: schema.input.and(z.object({
 			workspace: directorySchema(),
 			config: z.object({ maxSteps: z.int().positive().default(20) }).prefault({}),
+			testCommands: z.array(z.object({
+				command: z.string().trim().min(1),
+				cwd: z.string().min(1).default("."),
+				requires: z.object({ path: z.string().min(1), text: z.string() }),
+			})).optional(),
 		})),
 		target: schema.target,
 		metadata: z.object({ description: z.string().min(1) }),
@@ -45,6 +55,69 @@ export type TMultiturnCase = TDatasetCase & {
 };
 
 /**
+ * 派生用例允许的测试命令的规范工作目录和文件路径
+ * @param workspace 当前用例的初始目录树
+ * @param commands 预先声明的模拟命令与期望正文
+ */
+function normalizeTestCommands(workspace: IMockDirectory, commands: IMockTestCommand[]): IMockTestCommand[] {
+	const seen: Set<string> = new Set();
+	const normalized: IMockTestCommand[] = [];
+	for (const item of commands) {
+		const cwd: string = readWorkspace(workspace, { kind: "list", path: item.cwd }).operation.path;
+		const key: string = JSON.stringify([cwd, item.command]);
+		if (seen.has(key)) {
+			throw new Error(`模拟测试命令重复：${item.command} (${cwd})`);
+		}
+
+		seen.add(key);
+		const path: string = patchTarget(workspace, item.requires.path);
+		normalized.push({ ...item, cwd, requires: { ...item.requires, path } });
+	}
+
+	return normalized;
+}
+
+/**
+ * 从初始工作区或用例显式声明的目标生成评分材料
+ * @param workspace 当前用例的目录树
+ * @param commands 允许的模拟测试命令
+ * @param operation 用例要求的工作区操作
+ */
+function readReference(
+	workspace: IMockDirectory, commands: readonly IMockTestCommand[], operation: IWorkspaceOperation,
+): IWorkspaceResult {
+	const { kind, path, value }: IWorkspaceOperation = operation;
+	if (kind === "patch") {
+		return { operation: { ...operation, path: patchTarget(workspace, path) }, output: value ?? "删除文件" };
+	}
+
+	if (kind === "search" && value !== undefined && value !== "") {
+		const entry: IResolvedEntry = lookup(workspace, path);
+		if (typeof entry.node !== "string") {
+			return {
+				operation: { ...operation, path: entry.path },
+				output: JSON.stringify(searchWorkspace(entry.node, entry.path, value)),
+			};
+		}
+	}
+
+	if (kind === "test") {
+		const cwd: string = readWorkspace(workspace, { kind: "list", path }).operation.path;
+		for (const item of commands) {
+			if (item.cwd === cwd && item.command === value) {
+				return { operation: { ...operation, path: cwd }, output: "测试通过" };
+			}
+		}
+	}
+
+	if ((kind === "read" || kind === "list") && value === undefined) {
+		return readWorkspace(workspace, operation);
+	}
+
+	throw new Error(`预期工作区操作未定义：${kind} ${path}`);
+}
+
+/**
  * 校验多轮用例并从各自的工作区派生评分参考
  * @param dataset 从用例文件解析出的 JSON
  */
@@ -58,16 +131,21 @@ export function parseMultiturnCases(dataset: unknown): TMultiturnCase[] {
 		}
 
 		taskIds.add(taskId);
+		const testCommands: IMockTestCommand[] = normalizeTestCommands(data.workspace, data.testCommands ?? []);
 		const expectedOperations: IWorkspaceOperation[] = [];
 		const referenceResults: IWorkspaceResult[] = [];
 		// 预期和实际操作使用相同的路径解析规则，失败的参考路径在加载时就能发现
 		for (const operation of target.expectedOperations) {
-			const reference: IWorkspaceResult = readWorkspace(data.workspace, operation);
+			const reference: IWorkspaceResult = readReference(data.workspace, testCommands, operation);
 			expectedOperations.push(reference.operation);
 			referenceResults.push(reference);
 		}
 
-		cases.push({ ...example, target: { ...target, expectedOperations, referenceResults } });
+		cases.push({
+			...example,
+			data: data.testCommands === undefined ? data : { ...data, testCommands },
+			target: { ...target, expectedOperations, referenceResults },
+		});
 	}
 
 	return cases;

@@ -1,4 +1,4 @@
-import { getTracer, Laminar } from "@lmnr-ai/lmnr";
+import { Laminar, LaminarAttributes } from "@lmnr-ai/lmnr";
 import {
 	APICallError,
 	type LanguageModel,
@@ -129,42 +129,41 @@ export async function runAgent(
 			const messages: ModelMessage[] = await context.prepare();
 
 			readLimit = context.pageLimit;
-			const result: StreamTextResult<ToolSet, never> = streamText({
-				model,
-				system: INTERACTIVE_SYSTEM_PROMPT,
-				messages,
-				tools,
-				...(Laminar.initialized()
-					? {
-							experimental_telemetry: {
-								isEnabled: true,
-								functionId: "nano-cli-agent",
-								recordInputs: true,
-								recordOutputs: true,
-								tracer: getTracer(),
-							},
-						}
-					: {}),
-				abortSignal,
-				onError: handleStreamError,
-			});
-
-			// 流事件用于实时显示，等该步骤结束后才把完整的消息存入历史
-			for await (const part of result.fullStream) {
-				if (part.type === "text-delta") {
-					options.onToken(part.text);
-				} else if (part.type === "tool-call" || part.type === "tool-result" || part.type === "tool-error") {
-					options.onToolEvent?.(part);
-				} else if (part.type === "error") {
-					throw part.error;
-				} else if (part.type === "abort") {
-					throw new Error("模型请求已取消。");
+			// AI SDK 的工具 span 会记录原始异常，因此交互模式只显式追踪模型步骤的统计
+			const span: ReturnType<typeof Laminar.startSpan> | undefined = Laminar.initialized()
+				? Laminar.startSpan({ name: "nano-cli-agent.model", spanType: "LLM" }) : undefined;
+			let result: StreamTextResult<ToolSet, never>;
+			let responseMessages: Awaited<StreamTextResult<ToolSet, never>["response"]>["messages"];
+			let stepUsage: LanguageModelUsage;
+			try {
+				result = streamText({
+					model, system: INTERACTIVE_SYSTEM_PROMPT, messages, tools, abortSignal, onError: handleStreamError,
+				});
+				// 流事件用于实时显示，等该步骤结束后才把完整的消息存入历史
+				for await (const part of result.fullStream) {
+					if (part.type === "text-delta") {
+						options.onToken(part.text);
+					} else if (part.type === "tool-call" || part.type === "tool-result" || part.type === "tool-error") {
+						options.onToolEvent?.(part);
+					} else if (part.type === "error") {
+						throw part.error;
+					} else if (part.type === "abort") {
+						throw new Error("模型请求已取消。");
+					}
 				}
+
+				({ messages: responseMessages } = await result.response);
+				stepUsage = await result.usage;
+				span?.setAttributes({
+					[LaminarAttributes.REQUEST_MODEL]: config.modelName,
+					[LaminarAttributes.INPUT_TOKEN_COUNT]: stepUsage.inputTokens,
+					[LaminarAttributes.OUTPUT_TOKEN_COUNT]: stepUsage.outputTokens,
+					[LaminarAttributes.TOTAL_TOKEN_COUNT]: stepUsage.totalTokens,
+				});
+			} finally {
+				span?.end();
 			}
 
-			const { messages: responseMessages }: Awaited<typeof result.response> = await result.response;
-
-			const stepUsage: LanguageModelUsage = await result.usage;
 			recordUsage(stepUsage);
 
 			abortSignal.throwIfAborted();

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 
+import { Laminar, LaminarAttributes } from "@lmnr-ai/lmnr";
 import type { ModelMessage } from "ai";
 
+import { traceTurn } from "../laminar.js";
 import type { IOpenAIConfig } from "../types.js";
 import { type HistoryTurn, SessionHistory } from "./context/sessionHistory.js";
 import { type IRunResult, runAgent, type TToolEvent } from "./runAgent.js";
@@ -455,8 +457,97 @@ async function recoverAfterCompaction(context: TestContext): Promise<void> {
 	assert.equal(recallSteps, 4);
 }
 
+interface IObservedSpan {
+	/** 实际写入的 span 名称 */
+	name: string;
+	/** 交给追踪处理器的属性 */
+	attributes: Record<string, unknown>;
+	/** 追踪 SDK 附带的事件和异常 */
+	events: unknown[];
+}
+
+/**
+ * 找到只记录统计的模型步骤
+ * @param span 已结束的追踪片段
+ */
+function isModelSpan(span: IObservedSpan): boolean {
+	return span.name === "nano-cli-agent.model";
+}
+
+/**
+ * 确认失败的轮次用固定状态记录
+ * @param span 已结束的追踪片段
+ */
+function isFailedTurn(span: IObservedSpan): boolean {
+	return span.name === "nano-cli-agent.turn" && span.attributes["nano.turn.outcome"] === "failed";
+}
+
+/**
+ * 检查启用追踪时网关仍收到工具结果，而内存处理器只收到元数据
+ * @param context 为本用例恢复模拟网关的上下文
+ */
+async function traceWithoutPayloads(context: TestContext): Promise<void> {
+	const payload: string = "trace-private-tool-output";
+	const answer: string = "trace-private-model-output";
+	const failure: Error = new Error("trace-private-tool-error");
+	const response: Response = Response.json({ results: [{ title: "夹具", url: releaseURL, snippet: payload }] });
+	const requests: Request[] = mockTurn(context, response, answer);
+	const spans: IObservedSpan[] = [];
+
+	/** 内存处理器无需在 span 开始时采集信息 */
+	function start(): void {}
+
+	/**
+	 * 保存 SDK 原本会交给导出管道的属性和事件
+	 * @param span 实际结束的 OTel span
+	 */
+	function end(span: IObservedSpan): void {
+		spans.push({ name: span.name, attributes: span.attributes, events: span.events });
+	}
+
+	/** 内存处理器无需刷新或关闭网络连接 */
+	async function flush(): Promise<void> {}
+
+	/** 开启一次真实模型和工具流，网络由 fetch 夹具隔离 */
+	function run(): Promise<IRunResult> {
+		return runAgent(config, messages, { onToken: start });
+	}
+
+	/** 将未脱敏的本地错误交给调用方 */
+	function fail(): Promise<never> {
+		return Promise.reject(failure);
+	}
+
+	/** 触发失败的同一会话轮次 */
+	function traceFailure(): Promise<never> {
+		return traceTurn("trace-session", fail);
+	}
+
+	Laminar.initialize({
+		projectApiKey: "local-trace-fixture", instrumentModules: {},
+		spanProcessor: { onStart: start, onEnd: end, forceFlush: flush, shutdown: flush },
+	});
+	try {
+		const result: IRunResult = await traceTurn("trace-session", run);
+		assert.equal(result.text, answer);
+		assert.ok((await readToolMessage(requests)).includes(payload));
+		await assert.rejects(traceFailure, failure);
+	} finally {
+		await Laminar.shutdown();
+	}
+
+	const model: IObservedSpan | undefined = spans.find(isModelSpan);
+	assert.equal(model?.attributes[LaminarAttributes.REQUEST_MODEL], config.modelName);
+	assert.ok(spans.some(isFailedTurn));
+	const exported: string = JSON.stringify(spans);
+	for (const text of [payload, answer, failure.message, config.apiKey, query]) {
+		assert.ok(!exported.includes(text), "追踪包含会话原文");
+	}
+}
+
 void test("runAgent 将 webSearch 的版本和 URL 交回模型生成流式答复", searchAndAnswer);
 void test("runAgent 保留 webSearch 调用顺序和第二条 URL 供下一轮直接追问", followUpOnSearch);
 void test("runAgent 在 webSearch 返回 HTTP 401 后转发鉴权错误并继续答复", explainUnauthorizedSearch);
 void test("runAgent 在 webSearch 期间取消时中止本轮请求", cancelDuringSearch);
 void test("runAgent 连续压缩后能回查用户原话并通过 readHistoryItem 分页核对旧命令日志", recoverAfterCompaction);
+void test("Laminar 保留模型步骤统计，工具结果只交回模型且失败原文不进追踪", traceWithoutPayloads);

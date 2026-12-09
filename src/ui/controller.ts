@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { inspect, stripVTControlCharacters } from "node:util";
 
-import { Laminar, observe } from "@lmnr-ai/lmnr";
-
 import { captureToolText, SessionHistory } from "../agent/context/sessionHistory.js";
 import { ExecutionSession, type IHostApproval, type THostApprover } from "../agent/execution/session.js";
 import type {
 	IExecutionBackend, IExecutionSummary, IExecutionTerminal, TTerminalEvent, TWriteScope,
 } from "../agent/execution/types.js";
 import { type IRunResult, runAgent, type TToolEvent } from "../agent/runAgent.js";
+import { traceTurn } from "../laminar.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { ApprovalBroker, displayText, type IApprovalView, type TApprovalDecision } from "./approvals.js";
 import { appendInputHistory, deduplicateInputHistory, readInputHistory } from "./inputHistory.js";
@@ -434,11 +433,7 @@ export class TerminalController {
 		let role: ITextMessage["role"] = "assistant";
 		let response: string;
 		try {
-			const result: IRunResult = Laminar.initialized()
-				? await observe({
-						name: "nano-cli-agent.turn", sessionId: this.#sessionId, ignoreInput: true, ignoreOutput: true,
-					}, run)
-				: await run();
+			const result: IRunResult = await traceTurn(this.#sessionId, run);
 			turn.lifetime.signal.throwIfAborted();
 			this.#usage = result.usage;
 			response = result.text;

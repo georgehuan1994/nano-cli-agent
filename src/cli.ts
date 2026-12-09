@@ -80,8 +80,7 @@ async function loadExecutionBackend(): Promise<IExecutionBackend | undefined> {
 	try {
 		const { createWindowsExecutionBackend }: typeof windowsBackend =
 			await import("./agent/execution/windows/backend.js");
-		// 源码调试可验证 PTY，安装包仍遵循阶段 4 的发布验收门槛
-		return createWindowsExecutionBackend({ enablePty: import.meta.url.endsWith(".ts") });
+		return createWindowsExecutionBackend({ enablePty: true });
 	} catch (error) {
 		const description: string = error instanceof Error ? error.message : "无法加载 Windows 原生依赖。";
 		process.stderr.write(`本地执行后端不可用：${description}\n`);

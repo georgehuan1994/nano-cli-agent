@@ -13,11 +13,14 @@ type TExecutionToolName = "execCommand" | "writeStdin" | "listExecutions" | "sto
 /** 工具适配器需要的会话方法，可与假后端配合测试 */
 export type TExecutionToolSession = Pick<ExecutionSession, "available" | TExecutionToolName>;
 
-interface IExecutionTool<TInput, TOutput> {
+interface IExecutionToolDefinition<TInput> {
 	/** 告知模型何时调用工具 */
 	description: string;
 	/** 校验模型提供的工具参数 */
 	inputSchema: z.ZodType<TInput>;
+}
+
+interface IExecutionTool<TInput, TOutput> extends IExecutionToolDefinition<TInput> {
 	/**
 	 * 用当前调用上下文执行业务操作
 	 * @param input 工具参数
@@ -32,6 +35,11 @@ type TExecutionTools = {
 		TName extends "listExecutions" ? Record<string, never> : Parameters<TExecutionToolSession[TName]>[0],
 		Awaited<ReturnType<TExecutionToolSession[TName]>>
 	>;
+};
+
+type TExecutionToolDefinitions = {
+	/** 保留同名执行工具的输入声明，不包含执行方法 */
+	[TName in TExecutionToolName]: Pick<TExecutionTools[TName], "description" | "inputSchema">;
 };
 
 /**
@@ -125,15 +133,26 @@ const applyPatchSchema: z.ZodType<IApplyPatchInput> = z.strictObject({
 	hostReason: requiredText.optional().describe("需要写入工作区外的文件时，说明申请宿主权限的原因"),
 });
 
+/** 供生产入口和工具选择评估使用的本地工具声明 */
+export const executionToolDefinitions: TExecutionToolDefinitions = {
+	execCommand: { description: "执行本地 shell 命令，返回输出或可继续读取的作业 ID", inputSchema: execCommandSchema },
+	writeStdin: { description: "按游标读取作业新增输出，也可写入或关闭仍可用的输入", inputSchema: writeStdinSchema },
+	listExecutions: { description: "列出本会话仍在运行和近期已结束的作业", inputSchema: listExecutionsSchema },
+	stopExecution: { description: "发起进程树回收，返回停止状态", inputSchema: sessionIdSchema },
+	runCode: { description: "在本地解释器中运行 JavaScript 或 Python，返回输出或作业 ID", inputSchema: runCodeSchema },
+	listFiles: { description: "分页列出指定目录中的文件和目录", inputSchema: listFilesSchema },
+	readFile: { description: "读取指定文件的一段文本并返回行号，二进制文件返回类型和原因", inputSchema: readFileSchema },
+	searchFiles: { description: "在目录中按字面量查找文件内容，用返回的游标继续", inputSchema: searchFilesSchema },
+	applyPatch: { description: "按路径和上下文应用补丁，返回已修改的文件与冲突", inputSchema: applyPatchSchema },
+};
+
 /**
  * 将 SDK 参数和取消信号交给会话，统一校验直接调用与模型调用
- * @param description 工具在模型上下文中的说明
- * @param inputSchema 严格校验工具输入的 schema
+ * @param definition 工具在模型上下文中的说明与输入 schema
  * @param handler 已绑定到执行会话的方法
  */
 function createExecutionTool<TInput, TOutput>(
-	description: string,
-	inputSchema: z.ZodType<TInput>,
+	definition: IExecutionToolDefinition<TInput>,
 	handler: (input: TInput, context: IExecutionCallContext) => TOutput | Promise<TOutput>,
 ): IExecutionTool<TInput, TOutput> {
 	/**
@@ -142,13 +161,13 @@ function createExecutionTool<TInput, TOutput>(
 	 * @param options AI SDK 的调用标识与取消信号
 	 */
 	function execute(input: TInput, options: ToolCallOptions): Promise<TOutput> {
-		return Promise.resolve(handler(inputSchema.parse(input), {
+		return Promise.resolve(handler(definition.inputSchema.parse(input), {
 			toolCallId: options.toolCallId,
 			abortSignal: options.abortSignal,
 		}));
 	}
 
-	return { description, inputSchema, execute };
+	return { ...definition, execute };
 }
 
 /**
@@ -162,21 +181,14 @@ export function createExecutionTools(session: TExecutionToolSession): TExecution
 	}
 
 	return {
-		execCommand: createExecutionTool("执行本地 shell 命令，返回输出或可继续读取的作业 ID", execCommandSchema,
-			session.execCommand.bind(session)),
-		writeStdin: createExecutionTool("按游标读取作业新增输出，也可写入或关闭仍可用的输入",
-			writeStdinSchema, session.writeStdin.bind(session)),
-		listExecutions: createExecutionTool("列出本会话仍在运行和近期已结束的作业", listExecutionsSchema, list),
-		stopExecution: createExecutionTool("发起进程树回收，返回停止状态", sessionIdSchema,
-			session.stopExecution.bind(session)),
-		runCode: createExecutionTool("在本地解释器中运行 JavaScript 或 Python，返回输出或作业 ID", runCodeSchema,
-			session.runCode.bind(session)),
-		listFiles: createExecutionTool("分页列出指定目录中的文件和目录", listFilesSchema, session.listFiles.bind(session)),
-		readFile: createExecutionTool("读取指定文件的一段文本并返回行号，二进制文件返回类型和原因",
-			readFileSchema, session.readFile.bind(session)),
-		searchFiles: createExecutionTool("在目录中按字面量查找文件内容，用返回的游标继续",
-			searchFilesSchema, session.searchFiles.bind(session)),
-		applyPatch: createExecutionTool("按路径和上下文应用补丁，返回已修改的文件与冲突",
-			applyPatchSchema, session.applyPatch.bind(session)),
+		execCommand: createExecutionTool(executionToolDefinitions.execCommand, session.execCommand.bind(session)),
+		writeStdin: createExecutionTool(executionToolDefinitions.writeStdin, session.writeStdin.bind(session)),
+		listExecutions: createExecutionTool(executionToolDefinitions.listExecutions, list),
+		stopExecution: createExecutionTool(executionToolDefinitions.stopExecution, session.stopExecution.bind(session)),
+		runCode: createExecutionTool(executionToolDefinitions.runCode, session.runCode.bind(session)),
+		listFiles: createExecutionTool(executionToolDefinitions.listFiles, session.listFiles.bind(session)),
+		readFile: createExecutionTool(executionToolDefinitions.readFile, session.readFile.bind(session)),
+		searchFiles: createExecutionTool(executionToolDefinitions.searchFiles, session.searchFiles.bind(session)),
+		applyPatch: createExecutionTool(executionToolDefinitions.applyPatch, session.applyPatch.bind(session)),
 	};
 }

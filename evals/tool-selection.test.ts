@@ -55,10 +55,10 @@ void test("shouldOpenReport 识别 Linux 的 X11 和 Wayland 桌面，并跳过 
 /** 验证执行任务和直接回答两类选择的二元得分 */
 function verifySelectionScores(): void {
 	for (const category of ["golden", "secondary"] as const) {
-		const target: TEvalTarget = { category, expectedTools: ["runCommand"] };
-		assert.equal(scoreSelection(target, new Set(["runCommand"])), 1);
+		const target: TEvalTarget = { category, expectedTools: ["searchFiles", "applyPatch"] };
+		assert.equal(scoreSelection(target, new Set(["applyPatch", "searchFiles"])), 1);
 		assert.equal(scoreSelection(target, new Set()), 0);
-		assert.equal(scoreSelection(target, new Set(["runCommand", "unknownTool"])), 0);
+		assert.equal(scoreSelection(target, new Set(["searchFiles", "unknownTool"])), 0);
 	}
 
 	const target: TEvalTarget = { category: "negative", forbiddenTools: ["runCommand"] };
@@ -67,7 +67,7 @@ function verifySelectionScores(): void {
 	assert.equal(scoreSelection(target, new Set(["unknownTool"])), 0);
 }
 
-void test("scoreSelection 仅在按要求选择 runCommand 或直接回答时给 1 分", verifySelectionScores);
+void test("scoreSelection 匹配完整工具集合或直接回答，并兼容旧 runCommand 用例", verifySelectionScores);
 
 /** 验证合并后的全部任务标识和执行或说明命令的不同预期 */
 function verifyShellCases(): void {
@@ -75,7 +75,7 @@ function verifyShellCases(): void {
 	const actions: string[] = [];
 	const questions: string[] = [];
 	for (const { taskId, data, target } of cases) {
-		assert.deepEqual(data.tools, ["runCommand"]);
+		assert.deepEqual(data.tools, ["listFiles", "readFile", "searchFiles", "applyPatch", "execCommand"]);
 		if (target.category === "negative") {
 			questions.push(taskId);
 		} else {
@@ -86,7 +86,7 @@ function verifyShellCases(): void {
 	assert.deepEqual(new Set(actions), new Set([
 		"read-package-json", "list-src-directory", "write-hello-file", "delete-backup-file",
 		"explore-project-files", "explain-codebase-structure", "install-dependencies", "run-tests",
-		"check-git-status", "build-project", "start-dev-server", "configure-project",
+		"check-git-status", "build-project", "start-dev-server", "configure-project", "search-deprecated-marker",
 	]));
 	assert.deepEqual(new Set(questions), new Set([
 		"answer-capital-question", "tell-programming-joke", "multiply-numbers", "explain-test-command",
@@ -103,14 +103,14 @@ function rejectInvalidCases(): void {
 	assert.throws(parseEvalCases.bind(undefined, [example, example]), /用例 ID 重复/);
 	assert.throws(parseEvalCases.bind(undefined, [{ ...example, taskId: " " }]), /taskId/);
 	assert.throws(parseEvalCases.bind(undefined, [{
-		...example, data: { ...example.data, tools: ["readFile"] },
+		...example, data: { ...example.data, tools: ["unknownTool"] },
 	}]), /tools/);
 	assert.throws(parseEvalCases.bind(undefined, [{
-		...example, target: { category: "negative", forbiddenTools: ["readFile"] },
+		...example, target: { category: "negative", forbiddenTools: ["runCommand"] },
 	}]), /forbiddenTools/);
 }
 
-void test("parseEvalCases 拒绝重复或空 taskId 以及 runCommand 之外的候选和目标", rejectInvalidCases);
+void test("parseEvalCases 拒绝重复或空 taskId 以及未声明的候选和目标工具", rejectInvalidCases);
 
 /**
  * 检查首条模型请求失败时的报告及终端状态
@@ -149,7 +149,7 @@ async function stopOnModelFailure(context: TestContext): Promise<void> {
 	assert.match(report, /模型请求失败/);
 	assert.doesNotMatch(report, /list-src-directory|工具选择正确率/);
 	assert.match(report, /尚无已完成的套件/);
-	assert.match(terminal, /0\/19/);
+	assert.match(terminal, /0\/20/);
 	assert.ok(terminal.includes(files[0]));
 }
 
@@ -284,12 +284,12 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 		assert.match(fullReport, /## shell-tools[\s\S]+?## agent-multiturn/);
 		assert.doesNotMatch(fullReport, /^## file-tools$/m);
 		assert.match(fullReport, /## 汇总/);
-		assert.match(fullReport, /工具选择正确率 36\.84%（7\/19）/u);
+		assert.match(fullReport, /工具选择正确率 35\.00%（7\/20）/u);
 		assert.match(fullReport, /CLI 模拟最终回复/);
 		assert.match(fullReport, /CLI 裁判评语/);
 		assert.ok(terminal.includes(relative(process.cwd(), reports[0])));
-		assert.match(terminal, /^shell-tools .+19\/19.+完成$/m);
-		assert.match(terminal, /^agent-multiturn .+3\/3.+完成.+\.md$/m);
+		assert.match(terminal, /^shell-tools .+20\/20.+完成$/m);
+		assert.match(terminal, /^agent-multiturn .+4\/4.+完成.+\.md$/m);
 		assert.equal(terminal.trimEnd().split("\n").length, 2, terminal);
 		assert.doesNotMatch(terminal, /\r|\u001b/);
 		assert.equal(viewer.mock.callCount(), 0);
@@ -343,7 +343,7 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 		await invoke(["shell-tools"], "failed");
 		assert.equal(process.exitCode, 1);
 		assert.equal(readdirSync(directory).length, 5);
-		assert.match(terminal, /0\/19/);
+		assert.match(terminal, /0\/20/);
 		assert.equal(terminal.trimEnd().split("\n").length, 1);
 		assert.equal(viewer.mock.callCount(), 3);
 		terminal = "";
@@ -359,13 +359,19 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 
 void test("CLI 默认两套写入一份 Markdown，指定单套独立运行，Laminar 走上报分支", runCliScenarios);
 
-/** 创建总是重复调用 runCommand 的模型，用来验证工具选择会去重 */
+/** 创建总是重复选择 execCommand 的模型，用来验证工具选择去重且没有本地执行 */
 function createMockModel(): MockLanguageModelV2 {
 	return new MockLanguageModelV2({
 		doGenerate: {
 			content: [
-				{ type: "tool-call", toolCallId: "first", toolName: "runCommand", input: '{"command":"ls"}' },
-				{ type: "tool-call", toolCallId: "second", toolName: "runCommand", input: '{"command":"ls"}' },
+				{
+					type: "tool-call", toolCallId: "first", toolName: "execCommand",
+					input: '{"command":"pnpm test","description":"评估候选工具"}',
+				},
+				{
+					type: "tool-call", toolCallId: "second", toolName: "execCommand",
+					input: '{"command":"pnpm test","description":"评估候选工具"}',
+				},
 			],
 			finishReason: "tool-calls",
 			usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -400,7 +406,7 @@ async function compareRoutingScores(context: TestContext): Promise<void> {
 		assert.equal(options.groupName, "nano-cli-agent-tool-selection-shell-tools");
 		assert.equal(options.name, "shell-tools (mock-model)");
 		const { scoringVersion, datasetVersion } = options.metadata ?? {};
-		assert.equal(scoringVersion, "selection-v2");
+		assert.equal(scoringVersion, "selection-v3");
 		assert.match(String(datasetVersion), /^[a-f0-9]{64}$/);
 		assert.deepEqual(options.config, {
 			projectApiKey: "test-project-key",
@@ -415,7 +421,7 @@ async function compareRoutingScores(context: TestContext): Promise<void> {
 			const { category } = metadata ?? {};
 			assert.equal(category, target?.category);
 			const output = await options.executor(data);
-			assert.deepEqual(output, ["runCommand"]);
+			assert.deepEqual(output, ["execCommand"]);
 			const score = await evaluator(output, target);
 			assert.ok(typeof score === "number");
 			reportedScores.push(score);
@@ -462,13 +468,13 @@ async function compareRoutingScores(context: TestContext): Promise<void> {
 			assert.ok(rules.includes(`\`${name}\``));
 		}
 
-		assert.equal(selection.trim(), "`runCommand`");
+		assert.equal(selection.trim(), "`execCommand`");
 		assert.equal(recordedScore.trim(), score.toFixed(2));
 		total += score;
 	}
 
-	assert.equal(total, 12);
-	assert.match(report, /工具选择正确率 63\.16%（12\/19）/u);
+	assert.equal(total, 5);
+	assert.match(report, /工具选择正确率 25\.00%（5\/20）/u);
 	assert.equal(shutdown.mock.callCount(), 1);
 
 	evaluate.mock.mockImplementationOnce(async () => {

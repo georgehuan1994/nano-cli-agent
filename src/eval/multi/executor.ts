@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+
 import {
 	APICallError,
 	generateText,
@@ -5,19 +7,15 @@ import {
 	type LanguageModel,
 	stepCountIs,
 	type TelemetrySettings,
-	tool,
-	type ToolSet,
 } from "ai";
-import { z } from "zod";
 
+import { ExecutionSession } from "../../agent/execution/session.js";
 import { SYSTEM_PROMPT } from "../../agent/system/prompt.js";
+import { createExecutionTools } from "../../agent/tools/execution.js";
+import { EVALUATION_TOOL_GUIDANCE } from "../single/tools.js";
+import { MockExecutionBackend } from "./backend.js";
 import type { TMultiturnCase } from "./cases.js";
-import { type IMockDirectory, type IWorkspaceOperation, type IWorkspaceResult, mockShell } from "./workspace.js";
-
-interface ICommandInput {
-	/** 模型请求在当前模拟项目执行的命令 */
-	command: string;
-}
+import type { IWorkspaceOperation } from "./workspace.js";
 
 interface IMultiturnStep {
 	/** 当前步骤生成的文本 */
@@ -58,32 +56,6 @@ export interface IMultiturnResult {
 }
 
 /**
- * 将 runCommand 绑定到本轮独立的工作区和成功操作记录
- * @param workspace 本条用例的模拟项目目录树
- * @param successfulOperations 当前执行的操作记录
- */
-function buildMockTools(workspace: IMockDirectory, successfulOperations: IWorkspaceOperation[]): ToolSet {
-	/**
-	 * 执行模拟命令并记录成功解析的操作
-	 * @param input 通过工具 schema 校验的命令
-	 */
-	function execute(input: ICommandInput): string {
-		const { operation, output }: IWorkspaceResult = mockShell(workspace, input.command);
-		// 模拟器抛错时由 SDK 产生 tool-error，只有完成的操作才能作为评分依据
-		successfulOperations.push(operation);
-		return output;
-	}
-
-	return {
-		runCommand: tool({
-			description: "执行一条模拟 shell 命令，支持 ls [目录] 和 cat 文件，路径相对于项目根目录。",
-			inputSchema: z.object({ command: z.string() }),
-			execute,
-		}),
-	};
-}
-
-/**
  * 从新任务或预填历史进入 Agent 循环，记录每次模型决策及其工具结果
  * @param model 网关提供的语言模型
  * @param data 用例的初始输入、模拟工作区和步数限制
@@ -95,15 +67,18 @@ export async function runMultiturnCase(
 	telemetry?: TelemetrySettings,
 ): Promise<IMultiturnResult> {
 	const successfulOperations: IWorkspaceOperation[] = [];
-	let result: GenerateTextResult<ToolSet, never>;
+	const session: ExecutionSession = new ExecutionSession({
+		workspaceRoot: resolve("/nano-evaluation-workspace"),
+		backend: new MockExecutionBackend(data.workspace, data.testCommands ?? [], successfulOperations),
+	});
+	let result: GenerateTextResult<ReturnType<typeof createExecutionTools>, never>;
 	try {
 		result = await generateText({
 			model,
-			// 预填历史按原样续写，仅为新任务补入 Agent 的 system prompt
-			...(data.messages === undefined
-				? { system: SYSTEM_PROMPT, prompt: data.prompt }
-				: { messages: data.messages }),
-			tools: buildMockTools(data.workspace, successfulOperations),
+			system: `${SYSTEM_PROMPT} ${EVALUATION_TOOL_GUIDANCE}`,
+			// 预填历史的工具名与调用标识保留原样，本轮工具使用当前定义
+			...(data.messages === undefined ? { prompt: data.prompt } : { messages: data.messages }),
+			tools: createExecutionTools(session),
 			stopWhen: stepCountIs(data.config.maxSteps),
 			...(telemetry === undefined ? {} : { experimental_telemetry: telemetry }),
 		});
@@ -112,6 +87,8 @@ export async function runMultiturnCase(
 		const message: string =
 			status === undefined ? "模型请求失败，请检查网关和模型配置。" : `模型请求失败（HTTP ${String(status)}）。`;
 		throw new Error(message, { cause: error });
+	} finally {
+		await session.close();
 	}
 
 	const toolCallOrder: string[] = [];

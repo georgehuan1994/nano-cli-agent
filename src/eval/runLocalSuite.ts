@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import type { LanguageModel } from "ai";
 
-import type { TEvalSuite, TSingleSuite } from "./dataset.js";
+import { SCORING_VERSIONS, type TEvalSuite, type TSingleSuite } from "./dataset.js";
 import { type ILocalSuiteOutput, isCI } from "./localOutput.js";
 import { formatReportHeader, formatRunSummary, type ILocalReport, openLocalReport } from "./localReport.js";
 import { codeSpan, markdownText } from "./markdown.js";
@@ -94,7 +94,7 @@ async function runSuite(
 			progress.advance();
 		},
 	};
-	await output.write(`\n## ${suite.name}\n\n`);
+	await output.write(`\n## ${suite.name}\n\n评分契约 ${codeSpan(SCORING_VERSIONS[suite.name])}\n\n`);
 	try {
 		return suite.name === "agent-multiturn"
 			? await runLocalMultiturn(model, suite.cases, output)

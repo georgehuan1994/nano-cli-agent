@@ -3,6 +3,7 @@ import test from "node:test";
 
 import type { ModelMessage } from "ai";
 
+import { readHistoryItem, searchHistory } from "../tools/history.js";
 import { captureToolText, type HistoryTurn, type IHistoryCheckpoint, SessionHistory } from "./sessionHistory.js";
 
 /** 验证只有完成的事务能同时推进消息和摘要 */
@@ -44,6 +45,7 @@ function archiveParallelTools(): void {
 			role: "assistant", content: [
 				{ type: "tool-call", toolName: "webSearch", toolCallId: "a", input: { query: "搜索词" } },
 				{ type: "tool-call", toolName: "getCurrentDateTime", toolCallId: "b", input: {} },
+				{ type: "tool-call", toolName: "execCommand", toolCallId: "c", input: { command: "exit 7" } },
 			],
 		},
 		{
@@ -52,6 +54,10 @@ function archiveParallelTools(): void {
 				{
 					type: "tool-result", toolName: "getCurrentDateTime", toolCallId: "b",
 					output: { type: "error-text", value: "时间工具错误" },
+				},
+				{
+					type: "tool-result", toolName: "execCommand", toolCallId: "c",
+					output: { type: "json", value: { sessionId: "job-1", status: "exited", exitCode: 7 } },
 				},
 			],
 		},
@@ -70,6 +76,13 @@ function archiveParallelTools(): void {
 	assert.equal(turn.entries[2]?.items[1]?.toolCallId, "b");
 	assert.equal(turn.entries[2].items[1].text, "时间工具错误");
 	assert.notEqual(turn.entries[2].items[0]?.id, turn.entries[2].items[1].id);
+	const executionId: string | undefined = turn.entries[2].items[2]?.id;
+	assert.ok(executionId !== undefined);
+	const hits: ReturnType<typeof searchHistory> = searchHistory(turn, { query: "job-1", role: "tool" });
+	assert.equal(hits.items[0]?.id, executionId);
+	const saved: ReturnType<typeof readHistoryItem> = readHistoryItem(turn, { id: executionId });
+	assert.equal(saved.toolCallId, "c");
+	assert.ok(saved.text.includes("\"exitCode\":7"));
 }
 
 /** 验证档案的 UTF-8 字节上限正好位于多字节字符中间时保留完整码点 */
