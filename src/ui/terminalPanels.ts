@@ -16,7 +16,7 @@ import { safeTerminalText } from "./terminalTranscript.js";
 
 export type TGuidePage = "help" | "status";
 const versionField: unknown = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
-const version: string = versionField instanceof Object && "version" in versionField
+export const terminalVersion: string = versionField instanceof Object && "version" in versionField
 	&& typeof versionField.version === "string" ? ` (v${versionField.version})` : "";
 
 /**
@@ -39,7 +39,7 @@ export function displayDirectory(workspace: string): string {
  * @param workspace 当前会话真实的执行根
  */
 export function sessionHeader(workspace: string): StyledText {
-	return t`\n  ${bold(">_ Nano CLI Agent")}${dim(version)}\n     ${dim(displayDirectory(workspace))}`;
+	return t`\n  ${bold(">_ Nano CLI Agent")}${dim(terminalVersion)}\n     ${dim(displayDirectory(workspace))}`;
 }
 
 /** 输入框上方共用的快捷键和状态面板 */

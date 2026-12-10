@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { type CapturedSpan, RGBA } from "@opentui/core";
+import { type CapturedSpan, type Renderable, RGBA } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
@@ -181,15 +181,26 @@ function unexpectedExit(): void {
 async function startAndHelp(): Promise<void> {
 	const fixture: TestRendererSetup = await createTestRenderer({ width: 120, height: 32, kittyKeyboard: true });
 	const app: LocalController = new LocalController();
-	app.update({ messages: [] });
+	app.update({
+		messages: [], gitWorkspace: { branch: "feature/welcome", head: "a00123456789" }, gatewayConfigured: true,
+	});
 	const theme: ITerminalTheme = terminalTheme({ defaultBackground: "#101010", defaultForeground: "#F0F0F0" });
 	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit, theme);
 	try {
-		await fixture.renderOnce();
+		await fixture.flush();
 		const home: string = fixture.captureCharFrame();
-		assert.match(home, / {2}>_ Nano CLI Agent \(v\d+\./u);
-		assert.match(home, /› Ask nca to do anything/u);
-		assert.match(home, /\? for shortcuts/u);
+		const wordmark: Renderable | undefined = fixture.renderer.root.findDescendantById("welcome-wordmark");
+		assert.ok(wordmark?.visible === true && wordmark.height >= 5);
+		assert.match(home, /Nano CLI Agent/u);
+		assert.match(home, /v\d+\.\d+\.\d+/u);
+		assert.match(home, /› Ask nca about your project · \/ for commands/u);
+		assert.equal(home.match(/test-model/gu)?.length, 1);
+		assert.match(home, /E:\\专案/u);
+		assert.match(home, /feature\/welcome/u);
+		assert.match(home, /workspace/u);
+		assert.match(home, /Files · patch · shell/u);
+		assert.match(home, /API key configured/u);
+		assert.match(home, /Ctrl\+C 退出/u);
 
 		/**
 		 * 查找使用暗色终端混合底色的输入区
@@ -205,6 +216,13 @@ async function startAndHelp(): Promise<void> {
 		}
 
 		assert.ok(composerFound);
+		app.update({ gitWorkspace: { head: "b00123456789" }, executionAvailable: false });
+		await fixture.flush();
+		const detached: string = fixture.captureCharFrame();
+		assert.match(detached, /detached b001234/u);
+		assert.match(detached, /Tools\s+unavailable/u);
+		assert.doesNotMatch(detached, /feature\/welcome/u);
+
 		fixture.mockInput.pressKey("/");
 		await fixture.renderOnce();
 		assert.match(fixture.captureCharFrame(), /› \/help/u);
@@ -240,6 +258,48 @@ async function startAndHelp(): Promise<void> {
 		fixture.mockInput.pressEscape();
 		await fixture.renderOnce();
 		assert.match(fixture.captureCharFrame(), /请保留中文草稿/u);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 浅色和窄窗保留可用首页，鼠标入口复用真实命令，已有会话让出欢迎区 */
+async function welcomeActions(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 43, height: 14, useMouse: true });
+	const app: LocalController = new LocalController();
+	app.update({ messages: [], sessionId: "first" });
+	const theme: ITerminalTheme = terminalTheme({ defaultBackground: "#F5F5F5", defaultForeground: "#202020" });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit, theme);
+	try {
+		await fixture.flush();
+		const compact: string = fixture.captureCharFrame();
+		assert.equal(fixture.renderer.root.findDescendantById("welcome-wordmark")?.visible, false);
+		assert.match(compact, /Nano CLI Agent/u);
+		assert.match(compact, /\/resume/u);
+		assert.match(compact, /\/permissions/u);
+		assert.match(compact, /test-model/u);
+		assert.match(compact, /E:\\专案/u);
+		assert.match(compact, /Ask nca · \/ for commands/u);
+
+		fixture.resize(96, 30);
+		await fixture.flush();
+		const resume: Renderable | undefined = fixture.renderer.root.findDescendantById("welcome-resume");
+		assert.ok(resume !== undefined && resume.width > 0 && resume.height > 0);
+		await fixture.mockMouse.click(resume.x + 1, resume.y);
+		const permission: Renderable | undefined = fixture.renderer.root.findDescendantById("welcome-permissions");
+		assert.ok(permission !== undefined && permission.width > 0 && permission.height > 0);
+		await fixture.mockMouse.click(permission.x + 1, permission.y);
+		assert.deepEqual(app.submissions, ["/resume", "/permissions"]);
+
+		app.update({ messages: [{ id: 1, role: "user", content: "开始实现" }], streamingText: "" });
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /开始实现/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /\/resume/u);
+		app.update({ messages: [], streamingText: undefined, sessionId: "second" });
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /\/resume/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /开始实现/u);
 	} finally {
 		dispose();
 		await fixture.dispose();
@@ -637,6 +697,7 @@ async function switchSession(): Promise<void> {
 }
 
 void test("OpenTUI 首页提供命令与快捷键帮助，窄屏审批返回后保留草稿", startAndHelp);
+void test("OpenTUI 在亮色窄屏显示欢迎页，操作入口可点击并随新会话恢复", welcomeActions);
 void test("OpenTUI 审批独占输入并绑定已渲染的请求编号", approvalKeys);
 void test("OpenTUI 保留 Unicode 草稿，Esc 依次收起菜单和工具详情再取消轮次", composeAndInspect);
 void test("OpenTUI PTY 切换、resize、审批和回收彼此隔离", switchTerminalJobs);

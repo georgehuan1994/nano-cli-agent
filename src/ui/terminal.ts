@@ -1,7 +1,7 @@
 // 底部输入、菜单与审批布局移植自 OpenAI Codex CLI，事件仍由 nca 控制器结算
 // 上游许可、版权及源码版本见 licenses/codex
 import {
-	bold, BoxRenderable, type CliRenderer, type CliRendererErrorEvent, CliRenderEvents, createCliRenderer, dim,
+	bold, BoxRenderable, type CliRenderer, type CliRendererErrorEvent, CliRenderEvents, createCliRenderer, dim, fg,
 	type KeyEvent, type PasteEvent, type RenderContext, ScrollBoxRenderable, t, TextareaRenderable,
 	TextAttributes, TextRenderable,
 } from "@opentui/core";
@@ -18,6 +18,7 @@ import {
 } from "./terminalPanels.js";
 import { type ITerminalTheme, readTerminalTheme, terminalTheme } from "./terminalTheme.js";
 import { safeTerminalText, TerminalTranscript } from "./terminalTranscript.js";
+import { TerminalWelcome, type TWelcomeAction } from "./terminalWelcome.js";
 
 /** 渲染器只持有交互所需的控制器接口 */
 export type TTerminalController = Pick<TerminalController,
@@ -107,6 +108,7 @@ class TerminalView {
 	private readonly guide: TerminalGuide;
 	private readonly picker: TerminalSessionPicker;
 	private readonly transcript: TerminalTranscript;
+	private readonly welcome: TerminalWelcome;
 	private readonly terminal: TerminalPane;
 	private readonly composer: BoxRenderable;
 	private readonly editor: TextareaRenderable;
@@ -160,6 +162,7 @@ class TerminalView {
 		this.guide = new TerminalGuide(context, theme);
 		this.picker = new TerminalSessionPicker(context, theme);
 		this.transcript = new TerminalTranscript(context, theme, sessionHeader(controller.snapshot().workspaceRoot));
+		this.welcome = new TerminalWelcome(context, theme, this.runWelcomeAction.bind(this));
 		this.terminal = new TerminalPane(
 			context, controller.attachTerminal.bind(controller), this.focusEditor.bind(this), theme,
 		);
@@ -167,7 +170,7 @@ class TerminalView {
 			id: "composer", flexGrow: 1, flexBasis: 0, minWidth: 0, wrapMode: "word",
 			backgroundColor: theme.composer, focusedBackgroundColor: theme.composer,
 			textColor: theme.text, placeholderColor: theme.muted, cursorColor: theme.text,
-			placeholder: t`${dim("Ask nca to do anything")}`, onSubmit: this.submitDraft.bind(this),
+			onSubmit: this.submitDraft.bind(this),
 			keyBindings: [
 				{ name: "return", action: "submit" },
 				{ name: "return", shift: true, action: "newline" },
@@ -181,7 +184,7 @@ class TerminalView {
 				: { border: ["top", "bottom"], borderColor: theme.composerRule }),
 		});
 		this.composer.add(new TextRenderable(context, {
-			content: t`${bold("›")} `, fg: theme.text, width: 2, flexShrink: 0,
+			content: t`${bold("›")} `, fg: theme.accent, width: 2, flexShrink: 0,
 		}));
 		this.composer.add(this.editor);
 		this.commandMenu = new BoxRenderable(context, {
@@ -201,6 +204,7 @@ class TerminalView {
 			id: "session-status", fg: theme.muted, wrapMode: "word", flexShrink: 0, maxHeight: 5, marginX: 2,
 		});
 		this.layout.add(this.transcript.root);
+		this.layout.add(this.welcome.root);
 		this.layout.add(this.terminal.view);
 		this.layout.add(this.guide.view);
 		this.layout.add(this.commandMenu);
@@ -319,6 +323,14 @@ class TerminalView {
 		this.terminal.update(state.jobs, this.renderer.height);
 		this.guide.show(!this.inputBlocked && !this.commandMenu.visible ? this.guidePage : undefined,
 			state, tokenLine(state.usage, state.contextWindow));
+		const empty: boolean = state.messages.length === 0 && state.liveTools.length === 0
+			&& state.streamingText === undefined;
+		this.welcome.root.visible = empty && !this.inputBlocked;
+		this.transcript.root.visible = !this.welcome.root.visible;
+		if (this.welcome.root.visible) {
+			this.welcome.update(state);
+		}
+
 		this.transcript.update(state);
 		this.updateStatus(state);
 	}
@@ -362,7 +374,7 @@ class TerminalView {
 	}
 
 	/**
-	 * 计算输入下方的模型、目录和本地运行状态
+	 * 计算输入下方的模型、目录、权限和本地运行状态
 	 * @param state 控制器提供的当前状态
 	 */
 	private updateStatus(state: ITerminalState): void {
@@ -371,7 +383,10 @@ class TerminalView {
 			? ` · Context ${String(Math.round(100 * contextUsed / state.contextWindow))}% used` : "";
 		const effort: string = state.reasoningEffort === undefined ? "" : ` ${state.reasoningEffort}`;
 		const model: string = safeTerminalText(state.model) + effort;
-		const lines: string[] = [`${model} · ${displayDirectory(state.workspaceRoot)}${context}`];
+		const scope: string = !state.executionAvailable ? "本地执行不可用"
+			: state.scope === "workspace" ? "工作区权限" : "宿主权限";
+		const lines: string[] = this.welcome.root.visible ? []
+			: [`${model} · ${scope} · ${displayDirectory(state.workspaceRoot)}${context}`];
 
 		if (state.sessionSwitching === true) {
 			lines.push("正在切换会话…");
@@ -410,7 +425,7 @@ class TerminalView {
 				const unsent: string = this.editor.plainText.trim() === "" ? "" : "Draft not sent · ";
 				lines.push(`${unsent}esc to interrupt`);
 			} else if (this.editor.plainText === "") {
-				lines.push("? for shortcuts");
+				lines.push(this.welcome.root.visible ? "Ctrl+C 退出" : "? for shortcuts");
 			}
 		}
 
@@ -419,6 +434,30 @@ class TerminalView {
 			this.footerText = footer;
 			this.footer.content = footer;
 		}
+	}
+
+	/**
+	 * 让欢迎页快捷入口复用正常的本地命令与帮助面板
+	 * @param action 点击的入口
+	 */
+	private runWelcomeAction(action: TWelcomeAction): void {
+		if (!this.welcome.root.visible || this.inputBlocked || this.terminal.focused) {
+			return;
+		}
+
+		if (action === "help") {
+			this.toggleHelp();
+		} else {
+			this.guidePage = undefined;
+			this.refresh();
+			void this.controller.submit(`/${action}`);
+		}
+	}
+
+	/** 切换快捷键面板并维持编辑器焦点 */
+	private toggleHelp(): void {
+		this.guidePage = this.guidePage === "help" ? undefined : "help";
+		this.refresh();
 	}
 
 	/** 更新编辑草稿影响的菜单、输入框高度和底栏 */
@@ -693,8 +732,7 @@ class TerminalView {
 
 		if (key.name === "?" && this.editor.plainText === "") {
 			consume(key);
-			this.guidePage = this.guidePage === "help" ? undefined : "help";
-			this.refresh();
+			this.toggleHelp();
 		} else if (key.name === "escape") {
 			if (this.handleEscape(state.streamingText !== undefined)) {
 				consume(key);
@@ -784,9 +822,12 @@ class TerminalView {
 
 	/** 在较矮的终端保留对话空间，并更新交互窗格布局 */
 	private readonly onResize: () => void = (): void => {
+		const prompt: string = this.renderer.width >= 50 ? "Ask nca about your project" : "Ask nca";
+		this.editor.placeholder = t`${dim(`${prompt} · `)}${fg(this.theme.accent)("/")}${dim(" for commands")}`;
 		this.resizeComposer();
 		this.guide.resize(this.renderer.width, this.renderer.height);
 		this.picker.resize(this.renderer.height);
+		this.welcome.resize(this.renderer.width, this.renderer.height);
 		this.resizeApproval();
 		this.refresh();
 	};

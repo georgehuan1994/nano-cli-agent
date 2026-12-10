@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmdirSync,rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -254,6 +255,8 @@ async function approveRealToolTurn(context: TestContext): Promise<void> {
 		config, directory, "workspace", createBackend(launches, processHandle),
 	);
 	try {
+		await controller.submit("/permissions");
+		assert.equal(controller.snapshot().permissionStatus, "当前写入范围为 workspace · 区外写入及交互终端等宿主操作需审批");
 		const approved: Promise<void> = controller.submit("先运行");
 		const first: IApprovalView = await waitForApproval(controller);
 		assert.equal(first.request.toolCallId, "approved-tool");
@@ -273,6 +276,10 @@ async function approveRealToolTurn(context: TestContext): Promise<void> {
 		assert.equal(started.exitCode, undefined);
 		const job: ITerminalState["jobs"][number] | undefined = finished.jobs.at(0);
 		assert.ok(job);
+		assert.equal(
+			controller.snapshot().permissionStatus,
+			"当前写入范围为 workspace · 区外写入及交互终端等宿主操作需审批 · /permissions workspace 回收宿主作业",
+		);
 		const terminal: IExecutionTerminal | undefined = controller.attachTerminal(job.sessionId, ignoreTerminalOutput);
 		assert.ok(terminal);
 		const resize: Promise<void> = terminal.resize(80, 24);
@@ -304,6 +311,11 @@ async function approveRealToolTurn(context: TestContext): Promise<void> {
 		assert.equal(requests[3]?.includes("获准后完成"), true);
 		assert.equal(requests[3].includes("取消本轮"), false);
 		assert.deepEqual(readInputHistory(), ["先运行", "取消本轮", "后续对话"]);
+		await controller.submit("/permissions workspace");
+		assert.equal(controller.snapshot().scope, "workspace");
+		assert.equal(controller.snapshot().jobs.at(0)?.status, "stopped");
+		await controller.submit("/permissions");
+		assert.equal(controller.snapshot().permissionStatus, "当前写入范围为 workspace · 区外写入及交互终端等宿主操作需审批");
 		const closing: Promise<void> = controller.submit("等待关闭");
 		await waitForApproval(controller);
 		await controller.close();
@@ -364,8 +376,9 @@ async function commandOutcomes(context: TestContext): Promise<void> {
 
 /** 只用本地控制命令收回宿主权限和退出 */
 async function handleLocalActions(): Promise<void> {
-	const controller: TerminalController = new TerminalController(config, process.cwd(), "host");
+	const controller: TerminalController = new TerminalController({ ...config, apiKey: " " }, process.cwd(), "host");
 	try {
+		assert.equal(controller.snapshot().gatewayConfigured, false);
 		await controller.submit("/permissions host");
 		assert.equal(controller.snapshot().scope, "host");
 		await controller.submit("/permissions workspace");
@@ -385,7 +398,8 @@ async function reportWriteScope(): Promise<void> {
 	try {
 		await controller.submit("/permissions");
 		assert.equal(
-			controller.snapshot().permissionStatus, "当前写入范围为 host · /permissions workspace 收回宿主权限",
+			controller.snapshot().permissionStatus,
+			"当前写入范围为 host（按当前系统账户权限执行） · /permissions workspace 恢复工作区限制",
 		);
 		assert.equal(controller.snapshot().scope, "host");
 
@@ -395,12 +409,42 @@ async function reportWriteScope(): Promise<void> {
 
 		await controller.submit("/permissions");
 		assert.equal(
-			controller.snapshot().permissionStatus, "当前写入范围为 workspace · /permissions workspace 收回宿主权限",
+			controller.snapshot().permissionStatus, "当前写入范围为 workspace · 区外写入及交互终端等宿主操作需审批",
 		);
 		assert.equal(controller.snapshot().scope, "workspace");
+		await controller.submit("/permissions workspace");
+		assert.equal(controller.snapshot().permissionStatus, "当前写入范围为 workspace · 区外写入及交互终端等宿主操作需审批");
 		assert.deepEqual(controller.snapshot().messages, []);
 	} finally {
 		await controller.close();
+	}
+}
+
+/** 只浏览界面、查看权限或重复新建时，不产生持久化会话目录 */
+async function leaveBlankSessionsUnwritten(): Promise<void> {
+	const directory: string = mkdtempSync(join(tmpdir(), "nca-empty-session-"));
+	const stateDirectory: string = join(directory, "state");
+	const controller: TerminalController = new TerminalController(
+		config, directory, "workspace", undefined, new SessionStore(stateDirectory),
+	);
+	try {
+		await controller.initialize();
+		assert.equal(controller.snapshot().gitWorkspace, undefined);
+		await controller.submit("/permissions");
+		await controller.submit("/new");
+		await controller.submit("   ");
+		await controller.submit("/new");
+		await controller.submit("/resume");
+		assert.deepEqual(controller.snapshot().sessionPicker, []);
+		assert.equal(controller.snapshot().sessionId, undefined);
+		assert.equal(existsSync(stateDirectory), false);
+	} finally {
+		try {
+			await controller.close();
+			assert.equal(existsSync(stateDirectory), false);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
 	}
 }
 
@@ -411,7 +455,8 @@ async function reportWriteScope(): Promise<void> {
 async function switchPersistentSessions(context: TestContext): Promise<void> {
 	const original: string = process.cwd();
 	const directory: string = mkdtempSync(join(tmpdir(), "nca-session-controller-"));
-	const store: SessionStore = new SessionStore(join(directory, "state"));
+	const stateDirectory: string = join(directory, "state");
+	const store: SessionStore = new SessionStore(stateDirectory);
 	const requests: string[] = [];
 	/**
 	 * 保存实际发送到网关的消息并返回确定性结果
@@ -432,9 +477,12 @@ async function switchPersistentSessions(context: TestContext): Promise<void> {
 	const second: TerminalController = new TerminalController(config, directory, "workspace", undefined, store);
 	try {
 		await first.initialize();
+		assert.equal(first.snapshot().sessionId, undefined);
+		assert.equal(existsSync(stateDirectory), false);
+		await first.submit("第一段独立会话");
 		const id: string | undefined = first.snapshot().sessionId;
 		assert.ok(id !== undefined);
-		await first.submit("第一段独立会话");
+		assert.equal(first.snapshot().scope, "host");
 		assert.equal(requests.length, 1);
 
 		await second.initialize("list");
@@ -447,7 +495,8 @@ async function switchPersistentSessions(context: TestContext): Promise<void> {
 		assert.equal(second.snapshot().messages.at(-1)?.role, "assistant");
 
 		await first.submit("/new");
-		assert.notEqual(first.snapshot().sessionId, id);
+		assert.equal(first.snapshot().sessionId, undefined);
+		assert.deepEqual(readdirSync(stateDirectory), [id]);
 		assert.equal(first.snapshot().scope, "workspace");
 		assert.deepEqual(first.snapshot().messages, []);
 		await second.submit(`/resume ${id}`);
@@ -464,9 +513,76 @@ async function switchPersistentSessions(context: TestContext): Promise<void> {
 	}
 }
 
+/**
+ * 从 Git 工作树初始化欢迎页，切换分支及分离 HEAD 后刷新本地状态
+ * @param context 用确定性响应隔离第一次发送的模型请求
+ */
+async function refreshWelcomeRevision(context: TestContext): Promise<void> {
+	const original: string = process.cwd();
+	const directory: string = mkdtempSync(join(tmpdir(), "nca-welcome-git-"));
+	const stateDirectory: string = join(directory, "state");
+	const controller: TerminalController = new TerminalController(
+		config, directory, "workspace", undefined, new SessionStore(stateDirectory),
+	);
+
+	/**
+	 * 在临时目录运行 Git 且使用每次调用的配置
+	 * @param args Git 子命令及参数
+	 */
+	function git(...args: string[]): string {
+		return execFileSync("git", ["-c", "core.hooksPath=disabled-test-hooks", ...args], {
+			cwd: directory, encoding: "utf8", windowsHide: true,
+		}).trim();
+	}
+
+	/** 用假网关完成首轮应答，以便从持久化会话回到欢迎页 */
+	function mockFetch(): Promise<Response> {
+		return Promise.resolve(streamCompletion({ content: "已启动会话" }, "stop"));
+	}
+
+	context.mock.method(globalThis, "fetch", mockFetch);
+	process.chdir(directory);
+	try {
+		git("init", "--initial-branch=welcome-main", "--quiet");
+		git(
+			"-c", "user.name=nca-test", "-c", "user.email=test@example.invalid",
+			"commit", "--no-gpg-sign", "--allow-empty", "--quiet", "-m", "fixture",
+		);
+		const head: string = git("rev-parse", "HEAD");
+		await controller.initialize();
+		assert.deepEqual(controller.snapshot().gitWorkspace, { branch: "welcome-main", head });
+		assert.equal(controller.snapshot().gatewayConfigured, true);
+		assert.equal(existsSync(stateDirectory), false);
+
+		await controller.submit("开始测试会话");
+		const sessionId: string | undefined = controller.snapshot().sessionId;
+		assert.ok(sessionId !== undefined);
+		git("checkout", "-b", "welcome-next", "--quiet");
+		await controller.submit("/new");
+		assert.deepEqual(controller.snapshot().gitWorkspace, { branch: "welcome-next", head });
+		assert.equal(controller.snapshot().sessionId, undefined);
+		assert.deepEqual(readdirSync(stateDirectory), [sessionId]);
+
+		git("checkout", "--detach", "--quiet", "HEAD");
+		await controller.submit("/new");
+		assert.deepEqual(controller.snapshot().gitWorkspace, { head });
+		assert.deepEqual(readdirSync(stateDirectory), [sessionId]);
+	} finally {
+		await controller.close();
+		process.chdir(original);
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+const gitAvailable: boolean = spawnSync("git", ["--version"], { stdio: "ignore", windowsHide: true }).status === 0;
+
 void test("ApprovalBroker 展示完整补丁并拒绝已取消或用过的审批 ID", approvalsAreBoundToCurrentRequest);
 void test("TerminalController 只执行获准的 host 工具，取消审批后恢复且不补发 PTY 输入", approveRealToolTurn);
 void test("TerminalController 按 execCommand 的退出码显示通过或失败", commandOutcomes);
 void test("TerminalController 在本地处理 /permissions workspace 和 quit", handleLocalActions);
 void test("TerminalController 的无参 /permissions 报告当前写入范围且不影响撤权命令", reportWriteScope);
+void test("TerminalController 打开后只使用 /new 和其他本地命令时不创建会话日志", leaveBlankSessionsUnwritten);
 void test("TerminalController 用 /new 与 /resume 切换持久化会话并保护双开时的只读状态", switchPersistentSessions);
+void test("TerminalController 启动即读取 Git branch，并在 /new 后刷新分支和分离 HEAD", {
+	skip: !gitAvailable,
+}, refreshWelcomeRevision);

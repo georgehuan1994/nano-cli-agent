@@ -54,6 +54,13 @@ export interface IToolMessage {
 
 export type TTerminalMessage = ITextMessage | IToolMessage;
 
+export interface ITerminalGitWorkspace {
+	/** 当前工作树上的分支名，分离 HEAD 时省略 */
+	readonly branch?: string | undefined;
+	/** 当前提交的对象 ID，尚无提交时省略 */
+	readonly head?: string | undefined;
+}
+
 export interface ITerminalState {
 	/** 已经定稿的会话记录 */
 	readonly messages: readonly TTerminalMessage[];
@@ -65,8 +72,12 @@ export interface ITerminalState {
 	readonly model: string;
 	/** 当前模型配置的推理强度 */
 	readonly reasoningEffort?: IOpenAIConfig["reasoningEffort"];
+	/** 是否配置了网关 API Key，不代表已经验证连接 */
+	readonly gatewayConfigured?: boolean;
 	/** 执行会话固定的实际工作目录 */
 	readonly workspaceRoot: string;
+	/** 最近一次本地查询发现的 Git 分支或提交 */
+	readonly gitWorkspace?: ITerminalGitWorkspace | undefined;
 	/** 本轮规则文件路径，或最近一次规则检查的状态 */
 	readonly projectInstructions: string;
 	/** 执行会话的当前写入范围 */
@@ -81,7 +92,7 @@ export interface ITerminalState {
 	readonly contextWindow: number | undefined;
 	/** 当前独占用户输入的宿主审批 */
 	readonly approval: IApprovalView | undefined;
-	/** 最近一次本地权限操作的结果 */
+	/** 当前权限摘要或最近一次本地权限操作的结果 */
 	readonly permissionStatus: string | undefined;
 	/** 界面应停止接收输入并退出 */
 	readonly exitRequested: boolean;
@@ -106,6 +117,35 @@ interface IActiveView {
 	readonly confirmed: Set<string>;
 	/** 拼接助手发来的原始文本，再整体进行终端过滤 */
 	text: string;
+}
+
+type TSessionDestination = "new" | "first-turn" | {
+	/** 用户明确选中的已保存会话 */
+	readonly id: string;
+};
+
+const showWriteScope: unique symbol = Symbol("showWriteScope");
+
+/**
+ * 判断是否还有可以通过权限命令回收的宿主作业
+ * @param job 当前会话中已交回的作业
+ */
+function isActiveHostJob(job: IExecutionSummary): boolean {
+	return job.scope === "host" && (job.status === "running" || job.status === "stopping");
+}
+
+/**
+ * 解释当前默认写入范围，并提供适用于现有授权的操作提示
+ * @param scope 当前会话的默认写入范围
+ * @param jobs 本会话仍可访问的作业
+ */
+function describeWriteScope(scope: TWriteScope, jobs: readonly IExecutionSummary[]): string {
+	if (scope === "host") {
+		return "当前写入范围为 host（按当前系统账户权限执行） · /permissions workspace 恢复工作区限制";
+	}
+
+	const description: string = "当前写入范围为 workspace · 区外写入及交互终端等宿主操作需审批";
+	return jobs.some(isActiveHostJob) ? `${description} · /permissions workspace 回收宿主作业` : description;
 }
 
 /**
@@ -243,6 +283,8 @@ export class TerminalController {
 	readonly #effectIds: Map<string, number> = new Map();
 	#runtime: SessionRuntime;
 	#unsubscribe: () => void;
+	#workspaceLookup: Promise<ISessionWorkspace> | undefined;
+	#gitWorkspace: ITerminalGitWorkspace | undefined;
 	#inputHistory: string[] = readInputHistory();
 	#messages: readonly TTerminalMessage[] = [];
 	#nextId: number = 0;
@@ -250,7 +292,7 @@ export class TerminalController {
 	#sessionPicker: readonly ISessionSummary[] | undefined;
 	#sessionNotice: string | undefined;
 	#transition: Promise<void> | undefined;
-	#permissionStatus: string | undefined;
+	#permissionStatus: string | typeof showWriteScope | undefined;
 	#terminalWrites: AbortController = new AbortController();
 	#exitRequested: boolean = false;
 	#closing: Promise<void> | undefined;
@@ -281,14 +323,16 @@ export class TerminalController {
 	}
 
 	/**
-	 * 打开启动参数指定的会话、选择器或新的持久化会话
+	 * 打开启动参数指定的会话或选择器，普通启动先使用空白会话
 	 * @param selection 可选的会话选择或精确 ID
 	 */
 	public async initialize(selection?: TResumeRequest): Promise<void> {
 		if (selection === "list") {
 			await this.#openPicker();
+		} else if (selection !== undefined) {
+			await this.#switchSession(selection, this.#initialScope);
 		} else {
-			await this.#switchSession(selection?.id, this.#initialScope);
+			await this.#refreshGitWorkspace();
 		}
 	}
 
@@ -305,21 +349,26 @@ export class TerminalController {
 
 	/** 读取当前状态及作业最新进度，供渲染器重绘 */
 	public snapshot(): ITerminalState {
+		const scope: TWriteScope = this.#runtime.execution.scope;
+		const jobs: readonly IExecutionSummary[] = this.#runtime.execution.listExecutions();
 		return {
 			messages: this.#messages,
 			liveTools: this.#active === undefined ? [] : [...this.#active.tools.values()],
 			streamingText: this.#active === undefined ? undefined : safeText(this.#active.text),
 			model: safeText(this.#config.modelName),
 			reasoningEffort: this.#config.reasoningEffort,
+			gatewayConfigured: this.#config.apiKey.trim() !== "",
 			workspaceRoot: safeText(this.#workspaceRoot),
+			gitWorkspace: this.#gitWorkspace,
 			projectInstructions: safeText(this.#runtime.projectInstructions),
-			scope: this.#runtime.execution.scope,
+			scope,
 			executionAvailable: this.#runtime.execution.available,
-			jobs: this.#runtime.execution.listExecutions(),
+			jobs,
 			usage: this.#runtime.usage,
 			contextWindow: this.#config.contextWindow,
 			approval: this.#approvals.active,
-			permissionStatus: this.#permissionStatus,
+			permissionStatus: this.#permissionStatus === showWriteScope
+				? describeWriteScope(scope, jobs) : this.#permissionStatus,
 			exitRequested: this.#exitRequested,
 			sessionId: this.#runtime.sessionId,
 			sessionNotice: this.#sessionNotice ?? this.#runtime.notice,
@@ -363,7 +412,7 @@ export class TerminalController {
 						await this.revokeHost();
 					} else {
 						this.#permissionStatus = command.argumentsText === ""
-							? `当前写入范围为 ${this.#runtime.execution.scope} · /permissions workspace 收回宿主权限`
+							? showWriteScope
 							: "可用权限命令为 /permissions workspace。";
 						this.#notify();
 					}
@@ -390,7 +439,13 @@ export class TerminalController {
 		appendInputHistory(prompt);
 		this.#inputHistory = deduplicateInputHistory([...this.#inputHistory, prompt]);
 		if (this.#store !== undefined && this.#runtime.sessionId === undefined) {
-			await this.#sessionCommand("new", "");
+			try {
+				await this.#switchSession("first-turn", this.#runtime.execution.scope);
+			} catch (error) {
+				this.#reportSessionError(error);
+				return;
+			}
+
 			if (!this.#canSubmitManaged()) {
 				return;
 			}
@@ -419,12 +474,14 @@ export class TerminalController {
 			return;
 		}
 
-		this.#permissionStatus = "当前写入范围为 workspace，正在回收宿主作业。";
+		const execution: SessionRuntime["execution"] = this.#runtime.execution;
+		const hadHost: boolean = execution.scope === "host" || execution.listExecutions().some(isActiveHostJob);
+		this.#permissionStatus = hadHost ? "当前写入范围为 workspace，正在回收宿主作业。" : showWriteScope;
 		try {
-			const cleanup: Promise<void> = this.#runtime.execution.revokeHost();
+			const cleanup: Promise<void> = execution.revokeHost();
 			this.#notify();
 			await cleanup;
-			this.#permissionStatus = "当前写入范围为 workspace，宿主权限已收回。";
+			this.#permissionStatus = hadHost ? "当前写入范围为 workspace，宿主权限已收回。" : showWriteScope;
 		} catch {
 			this.#permissionStatus = "当前写入范围为 workspace，部分宿主作业回收失败。";
 		}
@@ -546,13 +603,46 @@ export class TerminalController {
 		});
 	}
 
+	/** 合并正在进行的工作区查询，供界面和存储使用同一份结果 */
+	#readWorkspace(): Promise<ISessionWorkspace> {
+		this.#workspaceLookup ??= this.#queryWorkspace();
+		return this.#workspaceLookup;
+	}
+
+	/** 读取工作区身份，提取可在欢迎页展示的 Git 字段 */
+	async #queryWorkspace(): Promise<ISessionWorkspace> {
+		try {
+			const workspace: ISessionWorkspace = await readSessionWorkspace(this.#workspaceRoot);
+			const { branch, head }: ISessionWorkspace = workspace;
+			if (!this.#isExiting()) {
+				this.#gitWorkspace = branch === undefined && head === undefined ? undefined : {
+					...(branch === undefined ? {} : { branch: safeText(branch) }),
+					...(head === undefined ? {} : { head: safeText(head) }),
+				};
+			}
+
+			return workspace;
+		} finally {
+			this.#workspaceLookup = undefined;
+		}
+	}
+
+	/** 欢迎页无需持久化身份，查询失败时仍进入空白会话 */
+	async #refreshGitWorkspace(): Promise<void> {
+		try {
+			await this.#readWorkspace();
+		} catch {
+			this.#gitWorkspace = undefined;
+		}
+	}
+
 	/** 按执行根加载可在本终端中续接的会话 */
 	async #openPicker(): Promise<void> {
 		if (this.#store === undefined) {
 			return;
 		}
 
-		const workspace: ISessionWorkspace = await readSessionWorkspace(this.#workspaceRoot);
+		const workspace: ISessionWorkspace = await this.#readWorkspace();
 		const sessions: readonly ISessionSummary[] = await this.#store.list(workspace);
 		if (!this.#exitRequested) {
 			this.#sessionNotice = undefined;
@@ -572,37 +662,49 @@ export class TerminalController {
 		}
 
 		try {
-			if (action === "new" && argumentText !== "") {
-				throw new Error("用法：/new");
-			}
+			if (action === "new") {
+				if (argumentText !== "") {
+					throw new Error("用法：/new");
+				}
 
-			if (action === "resume" && argumentText === "") {
+				await this.#switchSession("new", "workspace");
+			} else if (argumentText === "") {
 				await this.#openPicker();
 			} else {
-				await this.#switchSession(action === "new" ? undefined : argumentText, "workspace");
+				await this.#switchSession({ id: argumentText }, "workspace");
 			}
 		} catch (error) {
-			this.#sessionNotice = error instanceof Error ? error.message : "无法打开会话。";
-			this.#notify();
+			this.#reportSessionError(error);
 		}
 	}
 
 	/**
+	 * 让会话打开错误在当前终端可见
+	 * @param error 会话仓库或运行时返回的错误
+	 */
+	#reportSessionError(error: unknown): void {
+		this.#sessionNotice = error instanceof Error ? error.message : "无法打开会话。";
+		this.#notify();
+	}
+
+	/**
 	 * 串行切换会话，并在完成前暂停终端输入
-	 * @param id 恢复已有会话时的精确编号，省略则新建
+	 * @param destination 新空白会话、首次提交或精确恢复的目标
 	 * @param scope 用户文档允许的新会话起始写入范围
 	 */
-	async #switchSession(id: string | undefined, scope: TWriteScope): Promise<void> {
+	async #switchSession(destination: TSessionDestination, scope: TWriteScope): Promise<void> {
 		if (this.#exitRequested || this.#store === undefined) {
 			return;
 		}
 
+		const id: string | undefined = typeof destination === "object" ? destination.id : undefined;
 		if (id !== undefined && id === this.#runtime.sessionId && !this.#runtime.readOnly) {
 			this.dismissSessionPicker();
 			return;
 		}
 
-		const change: Promise<void> = this.#openSession(this.#store, id, scope);
+		const change: Promise<void> = destination === "new"
+			? this.#replaceRuntime(scope) : this.#openSession(this.#store, id, scope);
 		this.#transition = change;
 		this.#terminalWrites.abort();
 		this.#notify();
@@ -625,20 +727,30 @@ export class TerminalController {
 	 * @param scope 新打开的执行会话的初始许可
 	 */
 	async #openSession(store: SessionStore, id: string | undefined, scope: TWriteScope): Promise<void> {
-		const workspace: ISessionWorkspace = await readSessionWorkspace(this.#workspaceRoot);
+		const workspace: ISessionWorkspace = await this.#readWorkspace();
 		// 同一个会话因本地写入故障进入只读时，先交还旧的写入权再重查日志
 		if (id !== undefined && id === this.#runtime.sessionId) {
 			await this.#runtime.close();
 		}
 
 		const journal: ISessionJournal = id === undefined ? await store.create(workspace) : await store.open(workspace, id);
+		await this.#replaceRuntime(scope, journal, workspace);
+	}
+
+	/**
+	 * 止住旧运行时再切换视图，未开始的新会话只创建内存状态
+	 * @param scope 新会话的起始权限
+	 * @param journal 首次提交或恢复时打开的日志，空白状态可省略
+	 * @param workspace 打开日志时的工作区信息
+	 */
+	async #replaceRuntime(scope: TWriteScope, journal?: ISessionJournal, workspace?: ISessionWorkspace): Promise<void> {
 		let installed: boolean = false;
 		try {
 			if (this.#isExiting()) {
 				return;
 			}
 
-			await this.#runtime.close();
+			await Promise.all([this.#runtime.close(), journal === undefined ? this.#refreshGitWorkspace() : undefined]);
 			if (this.#isExiting()) {
 				return;
 			}
@@ -654,7 +766,7 @@ export class TerminalController {
 			this.#restoreDisplay();
 		} finally {
 			if (!installed) {
-				await journal.close();
+				await journal?.close();
 			}
 		}
 	}

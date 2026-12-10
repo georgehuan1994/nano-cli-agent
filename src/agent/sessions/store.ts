@@ -55,6 +55,8 @@ interface IParsedLog {
 	readonly tail?: Buffer | undefined;
 	/** 意外的完整行或未来版本导致日志不能再写 */
 	readonly readOnlyReason?: string | undefined;
+	/** 已识别较新格式，旧版前缀缺少输入时仍可能有可恢复的记录 */
+	readonly futureVersion?: true;
 	/** 首条较新记录仍能可靠核对归属时，供列表和只读打开使用 */
 	readonly futureIdentity?: IFutureSessionIdentity | undefined;
 }
@@ -168,7 +170,7 @@ function syncDirectory(directory: string): void {
  */
 function futureLog(error: SessionFormatVersionError, events: ISessionEvent[], id: string, offset: number): IParsedLog {
 	return {
-		events, completeBytes: offset, readOnlyReason: error.message,
+		events, completeBytes: offset, readOnlyReason: error.message, futureVersion: true,
 		futureIdentity: events.length === 0 && error.identity?.sessionId === id ? error.identity : undefined,
 	};
 }
@@ -262,7 +264,7 @@ function matchesWorkspace(log: IParsedLog, requested: ISessionWorkspace): boolea
  * 从首条输入和轮次终态重建一项列表记录
  * @param log 已通过工作区匹配的完整事件前缀和身份
  */
-function summarize({ events, futureIdentity }: IParsedLog): ISessionSummary | undefined {
+function summarize({ events, futureIdentity, futureVersion }: IParsedLog): ISessionSummary | undefined {
 	const first: ISessionEvent | undefined = events[0];
 	if (first?.data.type !== "session.created") {
 		return futureIdentity === undefined ? undefined : {
@@ -288,10 +290,15 @@ function summarize({ events, futureIdentity }: IParsedLog): ISessionSummary | un
 		}
 	}
 
+	// 旧版可能在打开界面时只写入身份事件，这类日志没有可以续接的用户输入
+	if (title === undefined && futureVersion !== true) {
+		return undefined;
+	}
+
 	return {
-		id: first.sessionId, title: title === undefined || title === "" ? "新会话" : title,
+		id: first.sessionId, title: title === undefined ? "较新版本的会话" : title === "" ? "新会话" : title,
 		updatedAt: events.at(-1)?.at ?? first.at,
-		branch: first.data.workspace.branch, incomplete: openTurns.size > 0 || !lastTurnCompleted,
+		branch: first.data.workspace.branch, incomplete: title === undefined || openTurns.size > 0 || !lastTurnCompleted,
 	};
 }
 

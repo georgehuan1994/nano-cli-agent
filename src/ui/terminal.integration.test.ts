@@ -5,7 +5,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,7 @@ const cliEntry: string = fileURLToPath(new URL("../cli.ts", import.meta.url));
 const launcher: string = fileURLToPath(new URL("../../dist/native/nano-windows-launcher.exe", import.meta.url));
 const hasConpty: boolean = process.platform === "win32" && process.arch === "x64" && existsSync(launcher);
 const installedBin: string | undefined = process.env["NANO_WINDOWS_PACKAGE_E2E_BIN"];
+const fixtureModel: string = "nca-conpty-model";
 
 interface IChatMessage {
 	/** 请求消息的角色，用于判断 SDK 是否已经执行工具 */
@@ -79,7 +80,7 @@ async function readChat(request: IncomingMessage): Promise<IChatBody> {
  */
 function sendChat(response: ServerResponse, delta: object, finished: boolean): void {
 	const chunk: object = {
-		id: "nca-smoke", model: "fixture", created: 1,
+		id: "nca-smoke", model: fixtureModel, created: 1,
 		choices: [{ index: 0, delta, finish_reason: finished ? "stop" : "tool_calls" }],
 	};
 	response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -160,7 +161,7 @@ function invocation(
 		...windowsChildEnvironment(workspace, scratch),
 		USERPROFILE: profile,
 		OPENAI_BASE_URL: `http://127.0.0.1:${String(port)}/v1`,
-		OPENAI_API_KEY: "local-fixture", OPENAI_MODEL: "fixture",
+		OPENAI_API_KEY: "local-fixture", OPENAI_MODEL: fixtureModel,
 	};
 	if (bin === undefined) {
 		return {
@@ -288,14 +289,14 @@ async function interactiveConpty(bin?: string): Promise<void> {
 		assert.ok(port !== undefined);
 		active = await startConpty(invocation(workspace, scratch, port, bin));
 		const { press, waitFor, offset, output, job }: IConpty = active;
-		await waitFor("Ask nca to do anything", 0, 20_000);
+		await waitFor("Ask nca", 0, 20_000);
 		const helpStart: number = offset();
 		await press("/help\r");
 		await waitFor("Shift+Enter", helpStart);
 		const closeHelp: number = offset();
 		await press("\u001b");
 		// 等待独立 Esc 解码并完成收起，避免紧邻的普通输入被 ConPTY 合并为 Alt 按键
-		await waitFor("for shortcuts", closeHelp);
+		await waitFor(/for shortcuts|Ctrl\+C 退出/u, closeHelp);
 		if (bin !== undefined) {
 			const sentinel: string = join(scratch, "outside.txt");
 			await writeFile(sentinel, "workspace fixture", "utf8");
@@ -353,7 +354,7 @@ async function interactiveConpty(bin?: string): Promise<void> {
 			const id: string | undefined = ids[0];
 			assert.ok(id !== undefined);
 			active = await startConpty(invocation(workspace, scratch, port, bin, "resume", id));
-			await active.waitFor("Ask nca to do anything", 0, 20_000);
+			await active.waitFor("Ask nca", 0, 20_000);
 			await active.press("/status\r");
 			await active.waitFor(id);
 			await active.press("\u0003");
@@ -390,6 +391,7 @@ async function projectRulesConpty(): Promise<void> {
 	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nca-rules-"));
 	const repository: string = join(scratch, "checkout");
 	const workspace: string = join(repository, "execution-child");
+	const branch: string = "conpty-welcome-branch";
 	const rulesPath: string = join(repository, "AGENTS.md");
 	const rootMarker: string = "从工作树根加载的规则 NCA-M1A";
 	const updatedMarker: string = "下一轮自动加载的新规则 NCA-UPDATED";
@@ -424,7 +426,9 @@ async function projectRulesConpty(): Promise<void> {
 	let active: IConpty | undefined;
 	try {
 		await mkdir(workspace, { recursive: true });
-		execFileSync("git", ["init", "--quiet"], { cwd: repository, stdio: "ignore", windowsHide: true });
+		execFileSync("git", ["init", "--quiet", "--initial-branch", branch], {
+			cwd: repository, stdio: "ignore", windowsHide: true,
+		});
 		await Promise.all([
 			writeFile(rulesPath, `${rootMarker}\n`, "utf8"),
 			writeFile(join(workspace, "AGENTS.md"), `${childMarker}\n`, "utf8"),
@@ -435,12 +439,18 @@ async function projectRulesConpty(): Promise<void> {
 		const address: ReturnType<Server["address"]> = server.address();
 		const port: number | undefined = typeof address === "object" ? address?.port : undefined;
 		assert.ok(port !== undefined);
-		active = await startConpty(invocation(workspace, scratch, port));
-		await active.waitFor("Ask nca to do anything", 0, 20_000);
+		const launch: IWindowsInvocation = invocation(workspace, scratch, port);
+		// 让欢迎页使用真实的主目录缩写，状态面板仍核对完整执行目录
+		active = await startConpty({ ...launch, env: { ...launch.env, USERPROFILE: scratch } });
+		await active.waitFor("Ask nca", 0, 20_000);
+		await active.waitFor("Nano CLI Agent");
 
-		// 保证状态面板能在一行内输出完整的规则路径，避免把软换行当成路径不匹配
+		// 保证启动状态和规则路径均能完整输出，避免把软换行当成路径不匹配
 		assert.ok(active.job.resizeTerminal !== undefined);
-		await active.job.resizeTerminal(Math.max(120, rulesPath.length + 30), 32, AbortSignal.timeout(2_000));
+		await active.job.resizeTerminal(Math.max(140, workspace.length + 65), 32, AbortSignal.timeout(2_000));
+		await active.waitFor(fixtureModel);
+		await active.waitFor(join("~", relative(scratch, workspace)));
+		await active.waitFor(branch);
 		const statusStart: number = active.offset();
 		await active.press("/status\r");
 		await active.waitFor("Session status", statusStart);
@@ -450,7 +460,7 @@ async function projectRulesConpty(): Promise<void> {
 
 		const closeStatus: number = active.offset();
 		await active.press("\u001b");
-		await active.waitFor("for shortcuts", closeStatus);
+		await active.waitFor(/for shortcuts|Ctrl\+C 退出/u, closeStatus);
 		const requestStart: number = active.offset();
 		await active.press("m1a-rules-check\r");
 		await active.waitFor("m1a-rules-replied-1", requestStart);
@@ -508,6 +518,29 @@ const verificationSource: string = [
 	"assert.equal(permissions('workspace', 'host'), 'workspace');",
 	"",
 ].join("\n");
+
+/**
+ * 等待首条输入开始后创建唯一会话，允许目录晚于终端输入出现
+ * @param directory 夹具独占的状态目录
+ */
+async function waitForFirstSession(directory: string): Promise<string> {
+	const signal: AbortSignal = AbortSignal.timeout(8_000);
+	let ids: string[] = [];
+	while (ids.length === 0) {
+		if (existsSync(directory)) {
+			ids = await readdir(directory);
+		}
+
+		if (ids.length === 0) {
+			await delay(30, undefined, { signal });
+		}
+	}
+
+	assert.equal(ids.length, 1);
+	const id: string | undefined = ids[0];
+	assert.ok(id !== undefined);
+	return id;
+}
 
 /**
  * 读取一次完整进程结束后留下的 JSONL 事实
@@ -644,19 +677,17 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		await writeFile(join(workspace, "permissions.test.cjs"), verificationSource, "utf8");
 		const launch: IWindowsInvocation = invocation(workspace, scratch, port);
 		active = await startConpty(launch);
-		await active.waitFor("Ask nca to do anything", 0, 20_000);
-		const ids: string[] = await readdir(stateRoot);
-		assert.equal(ids.length, 1);
-		const id: string | undefined = ids[0];
-		assert.ok(id !== undefined);
+		await active.waitFor("Ask nca", 0, 20_000);
+		assert.equal(existsSync(stateRoot), false);
 		await active.press("m0-edit\r");
+		const id: string = await waitForFirstSession(stateRoot);
 
 		if (killed) {
 			const signal: AbortSignal = AbortSignal.timeout(8_000);
 			if (scenario === "before-write") {
 				const path: string = join(stateRoot, id, "events.jsonl");
 				// 确认完整的进程启动记录已落盘，但命令仍在首次写入前等待
-				while (!/"type":"operation\.finished"[^\n]+\n/u.test(await readFile(path, "utf8"))) {
+				while (!existsSync(path) || !/"type":"operation\.finished"[^\n]+\n/u.test(await readFile(path, "utf8"))) {
 					await delay(30, undefined, { signal });
 				}
 
@@ -713,7 +744,7 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		}
 
 		active = await startConpty(invocation(workspace, scratch, port, undefined, "resume", id));
-		await active.waitFor("Ask nca to do anything", 0, 20_000);
+		await active.waitFor("Ask nca", 0, 20_000);
 		await active.waitFor("m0-edit");
 		await active.waitFor(killed ? "execCommand · 待核实" : "execCommand · 通过 (退出码 0)");
 		const statusStart: number = active.offset();
@@ -726,12 +757,18 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		assert.equal(calls, 1);
 		assert.equal(probes.has("m1b-resume-check"), false);
 
+		const resumeRequestStart: number = active.offset();
 		await active.press("m1b-resume-check\r");
 		await active.waitFor("m1b-resume-check-replied");
 		const resumed: readonly IChatMessage[] = probes.get("m1b-resume-check") ?? [];
 		if (scenario === "complete") {
 			assertCompletedHistory(resumed);
 			assert.equal(resumed.at(-1)?.content, "m1b-resume-check");
+			await active.waitFor("for shortcuts", resumeRequestStart);
+			const newStart: number = active.offset();
+			await active.press("/new\r");
+			await active.waitFor("Ctrl+C 退出", newStart);
+			assert.deepEqual(await readdir(stateRoot), [id]);
 		} else {
 			assert.equal(resumed.length, 2);
 			const recovered: string = resumed.at(-1)?.content ?? "";
@@ -745,8 +782,13 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
 		assert.deepEqual(await readdir(stateRoot), [id]);
 		if (scenario === "complete") {
-			active = await startConpty(launch);
-			await active.waitFor("Ask nca to do anything", 0, 20_000);
+			active = await startConpty(invocation(workspace, scratch, port, undefined, "resume"));
+			await active.waitFor("恢复当前目录的会话", 0, 20_000);
+			await active.waitFor("m0-edit");
+			assert.deepEqual(await readdir(stateRoot), [id]);
+			const pickerStart: number = active.offset();
+			await active.press("\u001b");
+			await active.waitFor("Ask nca", pickerStart);
 			await active.press("m1b-fresh-check\r");
 			await active.waitFor("m1b-fresh-check-replied");
 			const fresh: readonly IChatMessage[] = probes.get("m1b-fresh-check") ?? [];
@@ -787,9 +829,9 @@ if (installedBin === undefined) {
 	void test("OpenTUI 在真实 ConPTY 上取消、批准、输入并撤销宿主作业",
 		{ skip: !hasConpty }, interactiveSourceConpty);
 	const fixtureOptions: { skip: boolean; timeout: number } = { skip: !hasConpty, timeout: 65_000 };
-	void test("M1a ConPTY 从 Git 子目录显示并逐轮加载根级 AGENTS.md",
+	void test("M1a ConPTY 从 Git 子目录显示启动信息并逐轮加载根级 AGENTS.md",
 		fixtureOptions, projectRulesConpty);
-	void test("M1b ConPTY 恢复成功轮次的工具配对，普通启动仍新开会话",
+	void test("M1b ConPTY 恢复成功轮次的工具配对，重启列表跳过空会话",
 		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "complete"));
 	void test("M1b ConPTY 在首次写入前强制终止，resume 不执行旧命令",
 		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "before-write"));

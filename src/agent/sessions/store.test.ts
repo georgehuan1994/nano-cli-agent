@@ -100,6 +100,49 @@ async function restoreSession(context: TestContext): Promise<void> {
 }
 
 /**
+ * 列表只包含已开始的会话，保留旧版空日志供直接按 ID 查看
+ * @param context 管理各类会话的独立状态目录
+ */
+async function omitLegacyEmptySession(context: TestContext): Promise<void> {
+	const { state, workspace, store }: IStoreFixture = await createFixture(context);
+	const empty: ISessionJournal = await store.create(workspace);
+	await empty.close();
+	const log: string = join(state, empty.id, "events.jsonl");
+	const original: Buffer = await readFile(log);
+	assert.deepEqual(await store.list(workspace), []);
+
+	const interrupted: ISessionJournal = await store.create(workspace);
+	try {
+		interrupted.append({ type: "turn.started", turnId: "one", prompt: "恢复中断任务" });
+	} finally {
+		await interrupted.close();
+	}
+
+	const failed: ISessionJournal = await store.create(workspace);
+	try {
+		failed.append({ type: "turn.started", turnId: "one", prompt: "恢复失败任务" });
+		failed.append({ type: "turn.finished", turnId: "one", status: "failed", text: "网关失败" });
+	} finally {
+		await failed.close();
+	}
+
+	assert.deepEqual(new Set(await store.list(workspace)), new Set([
+		{ id: failed.id, title: "恢复失败任务", updatedAt: failed.events.at(-1)?.at, branch: undefined, incomplete: true },
+		{
+			id: interrupted.id, title: "恢复中断任务", updatedAt: interrupted.events.at(-1)?.at,
+			branch: undefined, incomplete: true,
+		},
+	]));
+	assert.deepEqual(await readFile(log), original);
+	const previous: ISessionJournal = await store.open(workspace, empty.id);
+	try {
+		assert.deepEqual(previous.events, empty.events);
+	} finally {
+		await previous.close();
+	}
+}
+
+/**
  * 匹配修复时留下的字节级备份文件
  * @param name 当前会话目录中的一项文件名
  */
@@ -206,7 +249,8 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	const writer: ISessionJournal = await store.create(workspace);
 	await writer.close();
 	const log: string = join(state, writer.id, "events.jsonl");
-	const future: string = (await readFile(log, "utf8")).replace("\"version\":1", "\"version\":2");
+	const original: string = await readFile(log, "utf8");
+	const future: string = original.replace("\"version\":1", "\"version\":2");
 	await writeFile(log, future, "utf8");
 	const reader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
@@ -222,6 +266,18 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	await writeFile(log, future.replace(writer.id, "wrong-id"), "utf8");
 	await assert.rejects(store.open(workspace, writer.id), /无法读取/u);
 	assert.deepEqual(await store.list(workspace), []);
+
+	const mixed: string = `${original}${JSON.stringify({ version: 2, seq: 2, sessionId: writer.id })}\n`;
+	await writeFile(log, mixed, "utf8");
+	assert.equal((await store.list(workspace))[0]?.id, writer.id);
+	const mixedReader: ISessionJournal = await store.open(workspace, writer.id);
+	try {
+		assert.deepEqual(mixedReader.events, writer.events);
+		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 2/u);
+		assert.equal(await readFile(log, "utf8"), mixed);
+	} finally {
+		await mixedReader.close();
+	}
 }
 
 /**
@@ -326,6 +382,7 @@ async function identifyGitWorkspace(context: TestContext): Promise<void> {
 
 const gitAvailable: boolean = spawnSync("git", ["--version"], { stdio: "ignore", windowsHide: true }).status === 0;
 void test("SessionStore 恢复完整消息和晚到的 job.finished，并隔离执行根", restoreSession);
+void test("SessionStore 隐藏只有 session.created 的旧会话，保留已开始的中断和失败会话", omitLegacyEmptySession);
 void test("SessionStore 只有持有独占 IPC 的日志能备份并修复截断尾行", repairTruncatedTail);
 void test("SessionStore 发现损坏 JSONL 或较新版本时保留原日志并打开只读前缀", keepDamagedLog);
 void test("SessionStore 根据兼容的 session.created 身份只读打开未来版本", openFutureSession);
