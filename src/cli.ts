@@ -166,6 +166,7 @@ async function main(): Promise<void> {
 				"Nano CLI Agent",
 				"",
 				`在交互式终端运行 pnpm start ${WRITE_SCOPE_USAGE}。`,
+				"在空白输入区按 / 打开命令菜单，按 ? 或输入 /help 查看快捷键。",
 				"写入范围默认为 workspace，输入 /permissions workspace 可收回宿主权限。",
 				"输入 exit、quit 或按 Ctrl+C 退出。",
 				"",

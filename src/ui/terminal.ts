@@ -1,12 +1,20 @@
+// 底部输入、菜单与审批布局移植自 OpenAI Codex CLI，事件仍由 nca 控制器结算
+// 上游许可、版权及源码版本见 licenses/codex
 import {
-	BoxRenderable, type CliRenderer, type CliRendererErrorEvent, CliRenderEvents, createCliRenderer, type KeyEvent,
-	type PasteEvent, type RenderContext, ScrollBoxRenderable, TextareaRenderable, TextAttributes, TextRenderable,
+	bold, BoxRenderable, type CliRenderer, type CliRendererErrorEvent, CliRenderEvents, createCliRenderer, dim,
+	type KeyEvent, type PasteEvent, type RenderContext, ScrollBoxRenderable, t, TextareaRenderable,
+	TextAttributes, TextRenderable,
 } from "@opentui/core";
 
 import type { ITokenUsageInfo } from "../types.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
 import type { ITerminalState, TerminalController } from "./controller.js";
 import { TerminalPane } from "./terminalPane.js";
+import {
+	commandMatches, displayDirectory, sessionHeader, terminalCommands, TerminalGuide, type TGuidePage,
+	type TTerminalCommand,
+} from "./terminalPanels.js";
+import { type ITerminalTheme, readTerminalTheme, terminalTheme } from "./terminalTheme.js";
 import { safeTerminalText, TerminalTranscript } from "./terminalTranscript.js";
 
 /** 渲染器只持有交互所需的控制器接口 */
@@ -22,6 +30,13 @@ interface IApprovalChoice {
 	readonly label: string;
 }
 
+interface IApprovalRow {
+	/** 固定宽度的选择标记和序号 */
+	readonly marker: TextRenderable;
+	/** 允许多行的授权说明 */
+	readonly label: TextRenderable;
+}
+
 interface IDraft {
 	/** 翻阅历史前保存的草稿 */
 	text: string;
@@ -30,10 +45,16 @@ interface IDraft {
 }
 
 const choices: readonly IApprovalChoice[] = [
-	{ decision: "deny", label: "拒绝" },
-	{ decision: "once", label: "仅本次" },
-	{ decision: "session", label: "本会话" },
+	{ decision: "once", label: "Yes, proceed" },
+	{ decision: "session", label: "Yes, and approve for this session" },
+	{ decision: "deny", label: "No, and tell nca what to do differently (esc)" },
 ];
+const defaultApprovalChoice: number = choices.length - 1;
+const approvalHeadings: Readonly<Record<IApprovalView["request"]["action"]["kind"], string>> = {
+	patch: "Would you like to make the following edits?",
+	input: "Would you like to send the following input?",
+	launch: "Would you like to run the following command?",
+};
 const tokenNumber: Intl.NumberFormat = new Intl.NumberFormat("zh-CN");
 
 /**
@@ -79,25 +100,35 @@ function tokenLine(usage: ITokenUsageInfo | undefined, contextWindow: number | u
 class TerminalView {
 	private readonly renderer: CliRenderer;
 	private readonly controller: TTerminalController;
+	private readonly theme: ITerminalTheme;
 	private readonly layout: BoxRenderable;
-	private readonly header: TextRenderable;
+	private readonly guide: TerminalGuide;
 	private readonly transcript: TerminalTranscript;
 	private readonly terminal: TerminalPane;
+	private readonly composer: BoxRenderable;
 	private readonly editor: TextareaRenderable;
+	private readonly commandMenu: BoxRenderable;
+	private readonly commandRows: TextRenderable[] = [];
 	private readonly footer: TextRenderable;
 	private readonly approval: BoxRenderable;
+	private readonly approvalTitle: TextRenderable;
 	private readonly approvalScroll: ScrollBoxRenderable;
 	private readonly approvalBody: TextRenderable;
-	private readonly approvalActions: TextRenderable;
+	private readonly approvalClipping: TextRenderable;
+	private readonly approvalRows: IApprovalRow[] = [];
 	private readonly unsubscribe: () => void;
 	private readonly ticker: NodeJS.Timeout;
 	private readonly onExit: () => void;
 	private approvalId: string | undefined;
 	private paintedApprovalId: string | undefined;
-	private approvalChoice: number = 0;
+	private guidePage: TGuidePage | undefined;
+	private matches: readonly TTerminalCommand[] = [];
+	private commandInput: string = "";
+	private commandIndex: number = 0;
+	private approvalChoice: number = defaultApprovalChoice;
+	private composerHeight: number = 3;
 	private historyIndex: number | undefined;
 	private unsent: IDraft | undefined;
-	private headerText: string = "";
 	private footerText: string = "";
 	private disposed: boolean = false;
 
@@ -106,63 +137,109 @@ class TerminalView {
 	 * @param renderer 负责外层终端的渲染器
 	 * @param controller 业务状态和受信任输入入口
 	 * @param onExit 会话要求结束时的回调
+	 * @param theme 当前外层终端色板派生出的样式
 	 */
-	public constructor(renderer: CliRenderer, controller: TTerminalController, onExit: () => void) {
+	public constructor(
+		renderer: CliRenderer, controller: TTerminalController, onExit: () => void, theme: ITerminalTheme,
+	) {
 		this.renderer = renderer;
 		this.controller = controller;
 		this.onExit = onExit;
+		this.theme = theme;
 		const context: RenderContext = renderer.root.ctx;
+		renderer.setBackgroundColor(theme.background);
 		this.layout = new BoxRenderable(context, {
-			id: "nano", width: "100%", height: "100%", flexDirection: "column", backgroundColor: "#111D2A",
+			id: "nano", width: "100%", height: "100%", flexDirection: "column",
+			backgroundColor: theme.background,
 		});
-		this.header = new TextRenderable(context, {
-			fg: "#9CE3FA", attributes: TextAttributes.BOLD, wrapMode: "word",
-			width: "100%", flexShrink: 0, maxHeight: 3,
-		});
-		this.transcript = new TerminalTranscript(context);
+		this.guide = new TerminalGuide(context, theme);
+		this.transcript = new TerminalTranscript(context, theme, sessionHeader(controller.snapshot().workspaceRoot));
 		this.terminal = new TerminalPane(
-			context, controller.attachTerminal.bind(controller), this.focusEditor.bind(this),
+			context, controller.attachTerminal.bind(controller), this.focusEditor.bind(this), theme,
 		);
 		this.editor = new TextareaRenderable(context, {
-			id: "composer", width: "100%", height: 3, flexShrink: 0, wrapMode: "word",
-			backgroundColor: "#142538", focusedBackgroundColor: "#20384D", textColor: "#F0F6FC",
-			placeholder: "输入消息…", onSubmit: this.submitDraft.bind(this),
+			id: "composer", flexGrow: 1, flexBasis: 0, minWidth: 0, wrapMode: "word",
+			backgroundColor: theme.composer, focusedBackgroundColor: theme.composer,
+			textColor: theme.text, placeholderColor: theme.muted, cursorColor: theme.text,
+			placeholder: t`${dim("Ask nca to do anything")}`, onSubmit: this.submitDraft.bind(this),
 			keyBindings: [
 				{ name: "return", action: "submit" },
 				{ name: "return", shift: true, action: "newline" },
 				{ name: "linefeed", action: "newline" },
 			],
 		});
-		this.footer = new TextRenderable(context, {
-			id: "session-status", fg: "#A9BBCD", wrapMode: "word", width: "100%", flexShrink: 0, maxHeight: 5,
+		this.composer = new BoxRenderable(context, {
+			height: 3, flexDirection: "row", flexShrink: 0,
+			backgroundColor: theme.composer,
+			...(theme.composerRule === undefined ? { paddingY: 1 }
+				: { border: ["top", "bottom"], borderColor: theme.composerRule }),
 		});
-		this.layout.add(this.header);
+		this.composer.add(new TextRenderable(context, {
+			content: t`${bold("›")} `, fg: theme.text, width: 2, flexShrink: 0,
+		}));
+		this.composer.add(this.editor);
+		this.commandMenu = new BoxRenderable(context, {
+			flexShrink: 0, flexDirection: "column", overflow: "hidden",
+			backgroundColor: theme.background,
+			visible: false,
+		});
+		for (const name of Object.keys(terminalCommands)) {
+			const row: TextRenderable = new TextRenderable(context, {
+				id: `suggest-${name}`, height: 1, flexShrink: 0, truncate: true,
+			});
+			this.commandRows.push(row);
+			this.commandMenu.add(row);
+		}
+
+		this.footer = new TextRenderable(context, {
+			id: "session-status", fg: theme.muted, wrapMode: "word", flexShrink: 0, maxHeight: 5, marginX: 2,
+		});
 		this.layout.add(this.transcript.view);
 		this.layout.add(this.terminal.view);
-		this.layout.add(this.editor);
+		this.layout.add(this.guide.view);
+		this.layout.add(this.commandMenu);
+		this.layout.add(this.composer);
 		this.layout.add(this.footer);
 
 		this.approval = new BoxRenderable(context, {
-			id: "approval", width: "100%", height: "100%", flexDirection: "column",
-			backgroundColor: "#201A0F", paddingX: 1, visible: false,
+			id: "approval", width: "100%", flexDirection: "column", paddingTop: 1,
+			backgroundColor: theme.background, flexShrink: 0, visible: false,
 		});
-		this.approval.add(new TextRenderable(context, {
-			content: "确认宿主权限", fg: "#F8CC86", height: 1, attributes: TextAttributes.BOLD, flexShrink: 0,
-		}));
+		this.approvalTitle = new TextRenderable(context, {
+			fg: theme.text, attributes: TextAttributes.BOLD, wrapMode: "word", flexShrink: 0, marginX: 2,
+		});
+		this.approval.add(this.approvalTitle);
 		this.approvalScroll = new ScrollBoxRenderable(context, {
-			width: "100%", flexGrow: 1, flexBasis: 0, minHeight: 1,
+			flexGrow: 1, flexBasis: 0, minHeight: 1, marginX: 2, marginY: 1,
+			scrollbarOptions: { visible: false },
 		});
 		this.approvalBody = new TextRenderable(context, {
-			fg: "#F4E5C9", width: "100%", wrapMode: "char", flexShrink: 0,
+			fg: theme.text, width: "100%", wrapMode: "word", flexShrink: 0,
 		});
 		this.approvalScroll.add(this.approvalBody);
 		this.approval.add(this.approvalScroll);
-		this.approvalActions = new TextRenderable(context, {
-			fg: "#F8CC86", wrapMode: "word", width: "100%", flexShrink: 0, maxHeight: 4,
+		this.approvalClipping = new TextRenderable(context, {
+			content: "  […] PgUp / PgDn to view all", fg: theme.muted, height: 1, flexShrink: 0, visible: false,
 		});
-		this.approval.add(this.approvalActions);
+		this.approval.add(this.approvalClipping);
+		for (const choice of choices) {
+			const row: BoxRenderable = new BoxRenderable(context, { flexDirection: "row", flexShrink: 0 });
+			const marker: TextRenderable = new TextRenderable(context, { width: 5, height: 1, flexShrink: 0 });
+			const label: TextRenderable = new TextRenderable(context, {
+				content: choice.label, flexGrow: 1, flexBasis: 0, minWidth: 0, wrapMode: "word", marginRight: 2,
+			});
+			row.add(marker);
+			row.add(label);
+			this.approval.add(row);
+			this.approvalRows.push({ marker, label });
+		}
+
+		this.approval.add(new TextRenderable(context, {
+			content: t`${dim("Press enter to confirm or esc to cancel")}`, fg: theme.text,
+			wrapMode: "word", flexShrink: 0, marginX: 2,
+		}));
+		this.layout.add(this.approval);
 		renderer.root.add(this.layout);
-		renderer.root.add(this.approval);
 
 		const update: () => void = this.refresh.bind(this);
 		this.unsubscribe = controller.subscribe(update);
@@ -173,6 +250,8 @@ class TerminalView {
 		renderer.keyInput.prependListener("paste", this.onPaste);
 		renderer.on(CliRenderEvents.RESIZE, this.onResize);
 		renderer.on(CliRenderEvents.FRAME, this.onFrame);
+		this.editor.onContentChange = this.updateDraft.bind(this);
+		this.onResize();
 		this.refresh();
 		this.focusEditor();
 	}
@@ -193,7 +272,6 @@ class TerminalView {
 		this.renderer.off(CliRenderEvents.FRAME, this.onFrame);
 		this.terminal.dispose();
 		this.layout.destroyRecursively();
-		this.approval.destroyRecursively();
 	}
 
 	/** 读取状态并优先展示独占式审批 */
@@ -212,43 +290,43 @@ class TerminalView {
 		if (approval?.id !== this.approvalId) {
 			this.approvalId = approval?.id;
 			this.paintedApprovalId = undefined;
-			this.approvalChoice = 0;
+			this.approvalChoice = defaultApprovalChoice;
 			this.terminal.setBlocked(approval !== undefined);
-			this.layout.visible = approval === undefined;
+			this.composer.visible = approval === undefined;
+			this.footer.visible = approval === undefined;
 			this.approval.visible = approval !== undefined;
 			if (approval === undefined) {
 				this.focusEditor();
 			} else {
 				this.editor.blur();
+				this.approvalTitle.content = approvalHeadings[approval.request.action.kind];
 				this.approvalBody.content = approval.text;
+				this.resizeApproval();
 				this.approvalScroll.scrollTo(0);
 				this.showApprovalChoice();
 				this.renderer.requestRender();
 			}
 		}
 
+		this.commandMenu.visible = approval === undefined && this.matches.length > 0;
 		this.terminal.update(state.jobs, this.renderer.height);
+		this.guide.show(approval === undefined && !this.commandMenu.visible ? this.guidePage : undefined,
+			state, tokenLine(state.usage, state.contextWindow));
 		this.transcript.update(state);
 		this.updateStatus(state);
 	}
 
 	/**
-	 * 计算标题和本地运行状态，只有变化时才更新终端组件
+	 * 计算输入下方的模型、目录和本地运行状态
 	 * @param state 控制器提供的当前状态
 	 */
 	private updateStatus(state: ITerminalState): void {
-		const scope: string = state.executionAvailable ? state.scope : `${state.scope} · 本地执行不可用`;
-		const header: string = `Nano CLI Agent · ${state.model}\n${state.workspaceRoot} · ${scope}`;
-		if (header !== this.headerText) {
-			this.headerText = header;
-			this.header.content = header;
-		}
-
-		const lines: string[] = [];
-		const usage: string = tokenLine(state.usage, state.contextWindow);
-		if (usage !== "") {
-			lines.push(usage);
-		}
+		const contextUsed: number | undefined = state.usage?.contextTokens;
+		const context: string = contextUsed !== undefined && state.contextWindow !== undefined && state.contextWindow > 0
+			? ` · Context ${String(Math.round(100 * contextUsed / state.contextWindow))}% used` : "";
+		const effort: string = state.reasoningEffort === undefined ? "" : ` ${state.reasoningEffort}`;
+		const model: string = safeTerminalText(state.model) + effort;
+		const lines: string[] = [`${model} · ${displayDirectory(state.workspaceRoot)}${context}`];
 
 		if (state.permissionStatus !== undefined) {
 			lines.push(safeTerminalText(state.permissionStatus));
@@ -270,12 +348,70 @@ class TerminalView {
 			lines.push(this.terminal.focused ? "F6 返回对话 · F7 切换作业" : "F6 去交互终端 · F7 切换作业");
 		}
 
-		lines.push("Enter 发送 · Shift+Enter 换行 · Alt+↑/↓/Enter 查看工具 · Esc 取消 · Ctrl+C 退出");
+		if (!this.commandMenu.visible) {
+			if (this.guidePage !== undefined) {
+				lines.push(this.guidePage === "help" ? "? / esc close" : "esc close");
+			} else if (state.streamingText !== undefined) {
+				const unsent: string = this.editor.plainText.trim() === "" ? "" : "Draft not sent · ";
+				lines.push(`${unsent}esc to interrupt`);
+			} else if (this.editor.plainText === "") {
+				lines.push("? for shortcuts");
+			}
+		}
+
 		const footer: string = lines.join("\n");
 		if (footer !== this.footerText) {
 			this.footerText = footer;
 			this.footer.content = footer;
 		}
+	}
+
+	/** 更新编辑草稿影响的菜单、输入框高度和底栏 */
+	private updateDraft(): void {
+		this.updateCommandMatches();
+		this.resizeComposer();
+		this.updateStatus(this.controller.snapshot());
+	}
+
+	/** 根据当前草稿更新可用的命令建议 */
+	private updateCommandMatches(): void {
+		const input: string = this.editor.plainText;
+		if (input === this.commandInput) {
+			return;
+		}
+
+		this.commandInput = input;
+		this.matches = commandMatches(input);
+		this.commandIndex = 0;
+		this.renderCommandMenu();
+	}
+
+	/** 绘制命令建议和当前高亮选项 */
+	private renderCommandMenu(): void {
+		const state: ITerminalState = this.controller.snapshot();
+		this.commandMenu.visible = state.approval === undefined && this.matches.length > 0;
+		for (const [index, row] of this.commandRows.entries()) {
+			const name: TTerminalCommand | undefined = this.matches[index];
+			row.visible = name !== undefined;
+			if (name !== undefined) {
+				const selected: boolean = index === this.commandIndex;
+				const command: string = name;
+				const padding: string = " ".repeat(Math.max(2, 14 - command.length));
+				if (selected) {
+					row.content = `› ${command}${padding}${terminalCommands[name]}`;
+				} else {
+					row.content = t`  ${bold(command)}${padding}${dim(terminalCommands[name])}`;
+				}
+
+				row.attributes = selected ? this.theme.selectionAttributes : 0;
+				row.fg = selected ? this.theme.selectionText : this.theme.text;
+				row.bg = selected ? this.theme.selection : this.theme.background;
+			}
+		}
+
+		this.guide.show(this.commandMenu.visible || state.approval !== undefined ? undefined : this.guidePage,
+			state, tokenLine(state.usage, state.contextWindow));
+		this.updateStatus(state);
 	}
 
 	/** 只有审批结束且界面存活时才恢复编辑器焦点 */
@@ -289,13 +425,32 @@ class TerminalView {
 	private submitDraft(): void {
 		const draft: string = this.editor.plainText;
 		const prompt: string = draft.trim();
-		const local: boolean = /^(?:(?:exit|quit)$|\/permissions(?:\s|$))/iu.test(prompt);
+		const name: string = prompt.toLowerCase();
+		const local: boolean = /^(?:(?:\/exit|exit|quit)$|\/permissions(?:\s|$))/iu.test(prompt);
 		const state: ITerminalState = this.controller.snapshot();
-		if (prompt.length === 0 || state.approval !== undefined || (state.streamingText !== undefined && !local)) {
+		if (prompt.length === 0 || state.approval !== undefined) {
 			return;
 		}
 
+		if (name === "/home" || name === "/help" || name === "/status") {
+			this.editor.setText("");
+			this.updateDraft();
+			this.guidePage = name === "/home" ? undefined : name === "/help" ? "help" : "status";
+			if (name === "/home") {
+				this.transcript.view.scrollTo(0);
+			}
+
+			this.refresh();
+			return;
+		}
+
+		if (state.streamingText !== undefined && !local) {
+			return;
+		}
+
+		this.guidePage = undefined;
 		this.editor.setText("");
+		this.updateDraft();
 		this.historyIndex = undefined;
 		this.unsent = undefined;
 		void this.controller.submit(draft);
@@ -340,12 +495,14 @@ class TerminalView {
 
 	/** 突出当前选择，拒绝始终是新请求的默认项 */
 	private showApprovalChoice(): void {
-		const labels: string[] = [];
-		for (const [index, choice] of choices.entries()) {
-			labels.push(index === this.approvalChoice ? `【${choice.label}】` : choice.label);
+		for (const [index, row] of this.approvalRows.entries()) {
+			const selected: boolean = index === this.approvalChoice;
+			row.marker.content = `${selected ? "›" : " "} ${String(index + 1)}. `;
+			row.marker.fg = selected ? this.theme.accent : this.theme.text;
+			row.label.fg = row.marker.fg;
+			row.marker.attributes = selected ? TextAttributes.BOLD : 0;
+			row.label.attributes = row.marker.attributes;
 		}
-
-		this.approvalActions.content = `${labels.join("   ")}\n←/→ 选择 · Enter 确认 · Esc 取消本轮 · PgUp/PgDn 滚动`;
 	}
 
 	/**
@@ -410,7 +567,28 @@ class TerminalView {
 			return;
 		}
 
-		if (key.name === "escape" && state.streamingText !== undefined) {
+		if (key.name === "/" && !key.shift && !key.ctrl && !key.meta && !key.option && this.editor.plainText === "") {
+			consume(key);
+			this.editor.setText("/");
+			this.editor.gotoBufferEnd();
+			this.updateCommandMatches();
+			return;
+		}
+
+		this.updateCommandMatches();
+		if (this.commandMenu.visible && this.handleMenuKey(key)) {
+			return;
+		}
+
+		if (key.name === "?" && this.editor.plainText === "") {
+			consume(key);
+			this.guidePage = this.guidePage === "help" ? undefined : "help";
+			this.refresh();
+		} else if (key.name === "escape" && this.guidePage !== undefined) {
+			consume(key);
+			this.guidePage = undefined;
+			this.refresh();
+		} else if (key.name === "escape" && state.streamingText !== undefined) {
 			consume(key);
 			this.controller.cancelTurn();
 		} else if ((key.meta || key.option) && (key.name === "up" || key.name === "down")) {
@@ -421,13 +599,43 @@ class TerminalView {
 			this.transcript.toggleSelected();
 		} else if (key.name === "pageup" || key.name === "pagedown") {
 			consume(key);
-			this.transcript.view.scrollBy(key.name === "pageup" ? -1 : 1, "viewport");
+			const activeView: ScrollBoxRenderable = this.guide.view.visible ? this.guide.view : this.transcript.view;
+			activeView.scrollBy(key.name === "pageup" ? -1 : 1, "viewport");
 		} else if (!key.shift && !key.ctrl && !key.meta && !key.option && (key.name === "up" || key.name === "down")) {
 			if (this.browseHistory(key.name === "up" ? -1 : 1)) {
 				consume(key);
 			}
 		}
 	};
+
+	/**
+	 * 处理命令菜单的导航和选择，其余输入继续交给编辑器
+	 * @param key 最新终端键盘事件
+	 */
+	private handleMenuKey(key: KeyEvent): boolean {
+		if (key.name === "up" || key.name === "down") {
+			const shift: number = key.name === "up" ? -1 : 1;
+			this.commandIndex = (this.commandIndex + this.matches.length + shift) % this.matches.length;
+			this.renderCommandMenu();
+		} else if (key.name === "escape") {
+			this.matches = [];
+			this.renderCommandMenu();
+		} else if ((key.name === "return" || key.name === "tab") && !key.shift && !key.ctrl && !key.meta) {
+			const selected: TTerminalCommand | undefined = this.matches[this.commandIndex];
+			if (selected !== undefined) {
+				this.editor.setText(key.name === "tab" ? `${selected} ` : selected);
+				this.editor.gotoBufferEnd();
+				if (key.name === "return") {
+					this.submitDraft();
+				}
+			}
+		} else {
+			return false;
+		}
+
+		consume(key);
+		return true;
+	}
 
 	/**
 	 * 阻止释放按键被转发给审批之后的终端组件
@@ -452,13 +660,47 @@ class TerminalView {
 	/** 审批内容至少出现在一帧后才能接受确认 */
 	private readonly onFrame: () => void = (): void => {
 		this.paintedApprovalId = this.approvalId;
+		if (this.approvalId === undefined && !this.terminal.focused) {
+			this.updateCommandMatches();
+			this.resizeComposer();
+		} else if (this.approvalId !== undefined) {
+			const visible: boolean = this.approvalScroll.scrollHeight > this.approvalScroll.viewport.height
+				+ (this.approvalClipping.visible ? 1 : 0);
+			if (this.approvalClipping.visible !== visible) {
+				this.approvalClipping.visible = visible;
+			}
+		}
 	};
 
 	/** 在较矮的终端保留对话空间，并更新交互窗格布局 */
 	private readonly onResize: () => void = (): void => {
-		this.editor.height = Math.max(1, Math.min(4, Math.floor(this.renderer.height * 0.17)));
+		this.resizeComposer();
+		this.guide.resize(this.renderer.width, this.renderer.height);
+		this.resizeApproval();
 		this.refresh();
 	};
+
+	/** 编辑区随草稿增长并为对话保留空间 */
+	private resizeComposer(): void {
+		const rows: number = Math.max(this.editor.lineCount, this.editor.virtualLineCount);
+		const height: number = 2 + Math.min(rows, Math.max(1, Math.floor(this.renderer.height / 4)));
+		if (height !== this.composerHeight) {
+			this.composerHeight = height;
+			this.composer.height = height;
+		}
+	}
+
+	/** 将审批放在底部，长命令和补丁可独立滚动 */
+	private resizeApproval(): void {
+		const body: string = this.controller.snapshot().approval?.text ?? "";
+		const width: number = Math.max(1, this.renderer.width - 5);
+		let bodyRows: number = 0;
+		for (const line of body.split("\n")) {
+			bodyRows += Math.max(1, Math.ceil(line.length / width));
+		}
+
+		this.approval.height = Math.min(this.renderer.height, 8 + bodyRows + (this.renderer.width < 50 ? 2 : 0));
+	}
 }
 
 /**
@@ -466,10 +708,13 @@ class TerminalView {
  * @param renderer 会话使用的渲染器
  * @param controller 会话业务接口
  * @param onExit 用户退出会话时的处理函数
+ * @param theme 当前终端色板派生出的样式
  * @returns 清理界面资源的函数
  */
-export function mountTerminal(renderer: CliRenderer, controller: TTerminalController, onExit: () => void): () => void {
-	const view: TerminalView = new TerminalView(renderer, controller, onExit);
+export function mountTerminal(
+	renderer: CliRenderer, controller: TTerminalController, onExit: () => void, theme: ITerminalTheme = terminalTheme(),
+): () => void {
+	const view: TerminalView = new TerminalView(renderer, controller, onExit, theme);
 	return view.dispose.bind(view);
 }
 
@@ -512,8 +757,9 @@ export async function runTerminal(controller: TerminalController, signal?: Abort
 			return;
 		}
 
-		dispose = mountTerminal(renderer, controller, stop);
+		const theme: ITerminalTheme = await readTerminalTheme(renderer);
 		if (!renderer.isDestroyed) {
+			dispose = mountTerminal(renderer, controller, stop, theme);
 			renderer.start();
 		}
 

@@ -4,6 +4,7 @@ import {
 
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
 import type { TerminalController } from "./controller.js";
+import type { ITerminalTheme } from "./terminalTheme.js";
 import { safeTerminalText } from "./terminalTranscript.js";
 
 interface ITerminalSlot {
@@ -38,19 +39,21 @@ export class TerminalPane {
 	 * @param context 主界面渲染上下文
 	 * @param subscribe 将 UI 附加到指定作业的入口
 	 * @param onClosed 活跃屏幕被回收时交回界面焦点的回调
+	 * @param theme 主界面采用的宿主色板
 	 */
 	public constructor(
 		context: RenderContext, subscribe: TerminalController["attachTerminal"], onClosed: () => void,
+		theme: ITerminalTheme,
 	) {
 		this.context = context;
 		this.subscribe = subscribe;
 		this.onClosed = onClosed;
 		this.view = new BoxRenderable(context, {
 			id: "job-terminal", flexDirection: "column", width: "100%", flexShrink: 0, height: 8,
-			backgroundColor: "#0B141E", visible: false,
+			backgroundColor: theme.background, visible: false,
 		});
 		this.heading = new TextRenderable(context, {
-			height: 1, flexShrink: 0, truncate: true, fg: "#79DAF7", width: "100%",
+			height: 1, flexShrink: 0, truncate: true, fg: theme.accent, width: "100%",
 		});
 		this.view.add(this.heading);
 	}

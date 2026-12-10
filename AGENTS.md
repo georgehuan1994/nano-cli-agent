@@ -40,7 +40,7 @@ interface IModelConfig {
 
 ## 项目约定
 
-- 保持现有职责边界：`src/cli.ts` 负责入口和命令分发，`src/agent/` 负责 Agent 运行逻辑，`src/ui/` 负责 Ink 界面，`src/eval/` 负责评估。复用已有工具和类型，避免无关重构。
+- 保持现有职责边界：`src/cli.ts` 负责入口和命令分发，`src/agent/` 负责 Agent 运行逻辑，`src/ui/` 负责 OpenTUI 界面，`src/eval/` 负责评估。复用已有工具和类型，避免无关重构。
 - 保留 TypeScript ESM 的相对导入 `.js` 扩展名和类型导入写法。函数返回类型、`const` 类型标注及格式按 [docs/eslint-rules.md](docs/eslint-rules.md) 执行。
 - 辅助函数和命名回调要在首次使用前定义，不依赖函数提升绕过 `@typescript-eslint/no-use-before-define`。
 - 新文件使用 UTF-8 和 LF，文件末尾保留一个换行符，不留额外空行。
@@ -58,12 +58,12 @@ interface IModelConfig {
 - 仅在用户明确要求时创建提交。保留用户现有的 Git 作者身份，不修改 Git 配置。
 - 用户要求“提交仓库中的改动”时，默认创建提交、推送独立分支并向默认分支创建 GitHub PR，完成后提供 PR 链接。不直接推送默认分支，也不擅自合并 PR。用户明确要求仅本地提交时，不推送或创建 PR。
 - 提交消息遵循 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/v1.0.0/)。标题写作 `type(scope): description`，`type` 按改动选择，例如 `feat`、`fix`、`docs`。`description` 使用中文描述改动内容，保留被测 API、术语或值的英文。
-- 提交 Agent 参与的改动时，在消息末尾加入下面的 `Co-authored-by` trailer。trailer 区块与标题或正文之间留一行空白，同一身份只列一次。
+- Codex 参与改动时，在提交消息末尾加入下面的 `Co-authored-by` trailer。其他 Agent 参与时使用各自的共同署名。trailer 区块与标题或正文之间留一行空白，同一身份只列一次。
 
 ```text
-docs: document commit conventions
+docs(agent): 更新提交署名约定
 
-Co-authored-by: Copilot <223556219+copilot@users.noreply.github.com>
+Co-authored-by: Codex <noreply@openai.com>
 ```
 
-- Pair Extraordinaire 要求共同署名的改动通过 GitHub PR 合并。使用 squash merge 时保留最终提交中的共同署名；Copilot 署名是否计入成就，以 GitHub 实际判定为准。
+- 使用 squash merge 时，在最终提交中保留实际参与者的共同署名。

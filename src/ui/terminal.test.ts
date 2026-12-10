@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { type CapturedSpan, RGBA } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
 import type { ITerminalState } from "./controller.js";
 import { mountTerminal, type TTerminalController } from "./terminal.js";
+import { type ITerminalTheme, terminalTheme } from "./terminalTheme.js";
 
 interface IDecision {
 	/** 被本次输入处理的审批请求编号 */
@@ -168,6 +170,73 @@ function unexpectedExit(): void {
 	assert.fail("unexpected terminal exit");
 }
 
+/** 检查正式界面的首页、命令菜单、帮助及审批返回后的草稿 */
+async function startAndHelp(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 120, height: 32, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	app.update({ messages: [] });
+	const theme: ITerminalTheme = terminalTheme({ defaultBackground: "#101010", defaultForeground: "#F0F0F0" });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit, theme);
+	try {
+		await fixture.renderOnce();
+		const home: string = fixture.captureCharFrame();
+		assert.match(home, / {2}>_ Nano CLI Agent \(v\d+\./u);
+		assert.match(home, /› Ask nca to do anything/u);
+		assert.match(home, /\? for shortcuts/u);
+
+		/**
+		 * 查找使用暗色终端混合底色的输入区
+		 * @param span 当前帧的一段同色文本
+		 */
+		function hasComposerFill(span: CapturedSpan): boolean {
+			return span.text.includes("Ask nca") && span.bg.equals(RGBA.fromHex("#2C2C2C"));
+		}
+
+		let composerFound: boolean = false;
+		for (const line of fixture.captureSpans().lines) {
+			composerFound ||= line.spans.some(hasComposerFill);
+		}
+
+		assert.ok(composerFound);
+		fixture.mockInput.pressKey("/");
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /› \/help/u);
+		fixture.mockInput.pressArrow("down");
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /› \/status/u);
+		fixture.mockInput.pressEnter();
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /Session status/u);
+		fixture.mockInput.pressEscape();
+		fixture.mockInput.pressKey("?");
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /Keyboard shortcuts/u);
+		assert.match(fixture.captureCharFrame(), /Shift\+Enter/u);
+		fixture.mockInput.pressEscape();
+
+		fixture.resize(80, 24);
+		app.update({ streamingText: "" });
+		await fixture.mockInput.pasteBracketedText("请保留中文草稿");
+		fixture.mockInput.pressEnter();
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /Draft not sent/u);
+		assert.match(fixture.captureCharFrame(), /请保留中文草稿/u);
+		assert.deepEqual(app.submissions, []);
+
+		fixture.resize(43, 14);
+		app.update({ approval: approval("draft") });
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /Would you like to make the following/u);
+		assert.match(fixture.captureCharFrame(), /Press enter to confirm/u);
+		fixture.mockInput.pressEscape();
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /请保留中文草稿/u);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
 /** OpenTUI 用渲染帧和请求编号屏蔽抢先、粘贴和迟到的审批输入 */
 async function approvalKeys(): Promise<void> {
 	const fixture: TestRendererSetup = await createTestRenderer({ width: 72, height: 20, kittyKeyboard: true });
@@ -182,7 +251,7 @@ async function approvalKeys(): Promise<void> {
 		assert.match(frame, /fixture-reason/u);
 		assert.match(frame, /目标路径 E:\\专案\\外部.txt/u);
 		assert.match(frame, /\+更新🙂/u);
-		assert.match(frame, /【拒绝】/u);
+		assert.match(frame, /› 3\. No, and tell nca/u);
 		assert.doesNotMatch(frame, /test-model/u);
 		await fixture.mockInput.pasteBracketedText("untrusted paste\n");
 		fixture.mockInput.pressEnter();
@@ -304,6 +373,7 @@ async function switchTerminalJobs(): Promise<void> {
 	}
 }
 
+void test("OpenTUI 首页提供命令与快捷键帮助，窄屏审批返回后保留草稿", startAndHelp);
 void test("OpenTUI 审批独占输入并绑定已渲染的请求编号", approvalKeys);
 void test("OpenTUI 支持 Unicode 多行编辑、历史、resize 和工具折叠", composeAndInspect);
 void test("OpenTUI PTY 切换、resize、审批和回收彼此隔离", switchTerminalJobs);

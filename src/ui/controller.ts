@@ -54,6 +54,8 @@ export interface ITerminalState {
 	readonly streamingText: string | undefined;
 	/** 当前模型标识 */
 	readonly model: string;
+	/** 当前模型配置的推理强度 */
+	readonly reasoningEffort?: IOpenAIConfig["reasoningEffort"];
 	/** 执行会话固定的实际工作目录 */
 	readonly workspaceRoot: string;
 	/** 执行会话的当前写入范围 */
@@ -185,6 +187,7 @@ export class TerminalController {
 			liveTools: this.#active === undefined ? [] : [...this.#active.tools.values()],
 			streamingText: this.#active === undefined ? undefined : safeText(this.#active.text),
 			model: safeText(this.#config.modelName),
+			reasoningEffort: this.#config.reasoningEffort,
 			workspaceRoot: safeText(this.#session.workspaceRoot),
 			scope: this.#session.scope,
 			executionAvailable: this.#session.available,
@@ -221,7 +224,7 @@ export class TerminalController {
 			return;
 		}
 
-		if (command === "exit" || command === "quit") {
+		if (command === "/exit" || command === "exit" || command === "quit") {
 			this.requestExit();
 			return;
 		}
@@ -231,7 +234,9 @@ export class TerminalController {
 			if (args.length === 1 && args[0] === "workspace") {
 				await this.revokeHost();
 			} else {
-				this.#permissionStatus = "可用权限命令为 /permissions workspace。";
+				this.#permissionStatus = args.length === 0
+					? `当前写入范围为 ${this.#session.scope} · /permissions workspace 收回宿主权限`
+					: "可用权限命令为 /permissions workspace。";
 				this.#notify();
 			}
 

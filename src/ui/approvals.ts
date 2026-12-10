@@ -49,15 +49,17 @@ export function displayText(text: string): string {
  */
 function approvalText(approval: IHostApproval, workspaceRoot: string): string {
 	const { action, reason }: IHostApproval = approval;
-	const fields: string[] = ["请求权限 host", `理由 ${reason}`];
+	const fields: string[] = ["Environment: local (host)", "", `Reason: ${reason}`, ""];
 	switch (action.kind) {
 		case "launch": {
 			const { request }: typeof action = action;
-			fields.push(`工作目录 ${request.cwd}`, `说明 ${request.description}`, `输入方式 ${request.inputMode}`);
+			fields.push(
+				`Directory: ${request.cwd}`, `Description: ${request.description}`, `Input mode: ${request.inputMode}`, "",
+			);
 			if (request.action.kind === "command") {
-				fields.push("命令", request.action.command);
+				fields.push(`$ ${request.action.command}`);
 			} else {
-				fields.push(`源码 ${request.action.language}`, request.action.source);
+				fields.push(`Source (${request.action.language}):`, request.action.source);
 			}
 
 			break;
@@ -65,12 +67,12 @@ function approvalText(approval: IHostApproval, workspaceRoot: string): string {
 
 		case "input":
 			fields.push(
-				`工作目录 ${action.job.cwd}`, `作业 ${action.job.description} (${action.job.sessionId})`,
-				`关闭标准输入 ${action.closeStdin ? "是" : "否"}`, "将发送的输入", action.chars,
+				`Directory: ${action.job.cwd}`, `Job: ${action.job.description} (${action.job.sessionId})`,
+				`Close stdin: ${action.closeStdin ? "yes" : "no"}`, "Input:", action.chars,
 			);
 			break;
 		case "patch":
-			fields.push(`工作目录 ${workspaceRoot}`, "目标路径", ...action.paths, "完整补丁", action.patch);
+			fields.push(`Directory: ${workspaceRoot}`, "Paths:", ...action.paths, "", "Patch:", action.patch);
 			break;
 	}
 

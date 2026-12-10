@@ -13,7 +13,8 @@
 	"files": [
 		"dist/",
 		"!dist/**/*.test.js",
-		"evals/data/"
+		"evals/data/",
+		"licenses/"
 	],
 	"scripts": {
 		"start": "tsx src/cli.ts",

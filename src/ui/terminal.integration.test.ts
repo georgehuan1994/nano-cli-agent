@@ -42,18 +42,41 @@ function isUserMessage(message: IChatMessage): boolean {
 }
 
 /**
- * 用回环响应固定模型的工具选择和参数，并返回便于终端断言的摘要
+ * 读取回环网关收到的请求消息
  * @param request 本地 Chat Completions 请求
- * @param response 返回给 AI SDK 的 SSE 流
  */
-async function reply(request: IncomingMessage, response: ServerResponse): Promise<void> {
+async function readChat(request: IncomingMessage): Promise<IChatBody> {
 	let body: string = "";
 	request.setEncoding("utf8");
 	for await (const chunk of request as AsyncIterable<string>) {
 		body += chunk;
 	}
 
-	const data: IChatBody = JSON.parse(body) as IChatBody;
+	return JSON.parse(body) as IChatBody;
+}
+
+/**
+ * 发送一帧完整的兼容网关流
+ * @param response 返回给 SDK 的 SSE 响应
+ * @param delta 助手文本或工具调用
+ * @param finished 是否已有最终答复
+ */
+function sendChat(response: ServerResponse, delta: object, finished: boolean): void {
+	const chunk: object = {
+		id: "nca-smoke", model: "fixture", created: 1,
+		choices: [{ index: 0, delta, finish_reason: finished ? "stop" : "tool_calls" }],
+	};
+	response.writeHead(200, { "Content-Type": "text/event-stream" });
+	response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+}
+
+/**
+ * 用回环响应固定模型的工具选择和参数，并返回便于终端断言的摘要
+ * @param request 本地 Chat Completions 请求
+ * @param response 返回给 AI SDK 的 SSE 流
+ */
+async function reply(request: IncomingMessage, response: ServerResponse): Promise<void> {
+	const data: IChatBody = await readChat(request);
 	const last: IChatMessage | undefined = data.messages.at(-1);
 	const finished: boolean = last?.role === "tool";
 	const prompt: string | undefined = [...data.messages].reverse().find(isUserMessage)?.content;
@@ -87,12 +110,7 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
 			},
 		}],
 	};
-	const chunk: object = {
-		id: "stage3-smoke", model: "fixture", created: 1,
-		choices: [{ index: 0, delta, finish_reason: finished ? "stop" : "tool_calls" }],
-	};
-	response.writeHead(200, { "Content-Type": "text/event-stream" });
-	response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+	sendChat(response, delta, finished);
 }
 
 /**
@@ -138,15 +156,24 @@ function invocation(workspace: string, scratch: string, port: number, bin?: stri
 	};
 }
 
+interface IConpty {
+	/** 真实终端字节的当前位置 */
+	readonly offset: () => number;
+	/** 向活动会话输入真实按键 */
+	readonly press: (chars: string) => Promise<void>;
+	/** 等待终端出现唯一标记 */
+	readonly waitFor: (marker: string | RegExp, since?: number, timeoutMs?: number) => Promise<string>;
+	/** 底层作业，负责退出和清理 */
+	readonly job: IRunningProcess;
+	/** 获取完整的终端字节 */
+	readonly output: () => string;
+}
+
 /**
- * 从真实控制台操作 CLI 的宿主审批、键盘输入与撤销
- * @param bin 安装生成的命令，省略时从源码启动
+ * 启动真实 ConPTY 供宿主审批和自开发用例共用
+ * @param request 本次源码或安装入口的启动参数
  */
-async function interactiveConpty(bin?: string): Promise<void> {
-	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nano-conpty-"));
-	const workspace: string = join(scratch, "workspace");
-	const server: Server = createServer(handleRequest);
-	let job: IRunningProcess | undefined;
+async function startConpty(request: IWindowsInvocation): Promise<IConpty> {
 	let transcript: string = "";
 	const decoder: TextDecoder = new TextDecoder();
 	/**
@@ -164,23 +191,67 @@ async function interactiveConpty(bin?: string): Promise<void> {
 	 * 等待具有唯一标记的实际终端文本
 	 * @param marker 预期可在一帧内出现的文本
 	 * @param since 从这个原始输出位置开始查找
+	 * @param timeoutMs 启动和已经就绪后的操作使用不同等待时间
 	 */
-	async function waitFor(marker: string | RegExp, since: number = 0): Promise<string> {
-		const deadline: number = performance.now() + 7_000;
+	async function waitFor(marker: string | RegExp, since: number = 0, timeoutMs: number = 7_000): Promise<string> {
+		/**
+		 * 文字标记按原样对比，带加号的快捷键不能被解释为正则
+		 * @param value 已移除终端控制序列的输出
+		 */
+		function found(value: string): boolean {
+			return typeof marker === "string" ? value.includes(marker) : value.search(marker) >= 0;
+		}
+
+		const deadline: number = performance.now() + timeoutMs;
 		let text: string = stripVTControlCharacters(transcript.slice(since));
-		while (text.search(marker) < 0 && performance.now() < deadline) {
+		while (!found(text) && performance.now() < deadline) {
 			await delay(15);
 			text = stripVTControlCharacters(transcript.slice(since));
 		}
 
-		assert.ok(text.search(marker) >= 0, [
+		assert.ok(found(text), [
 			`未等到终端输出 ${String(marker)}`,
-			`夹具 ${workspace}`,
-			`入口 ${bin ?? cliEntry}`,
+			`夹具 ${request.workspaceRoot}`,
+			`入口 ${request.program}`,
 			text.slice(-3_000),
 		].join("\n"));
 		return text;
 	}
+
+	const result: TBackendStart = await startWindowsHost(request, capture, AbortSignal.timeout(8_000));
+	assert.equal(result.status, "started", JSON.stringify(result));
+	const job: IRunningProcess = result.process;
+
+	/**
+	 * 在同一个真实控制台发送用户输入
+	 * @param chars 键盘字符或转义序列
+	 */
+	function press(chars: string): Promise<void> {
+		return job.writeStdin(chars, AbortSignal.timeout(2_000));
+	}
+
+	/** 标记下次断言开始读取的位置 */
+	function offset(): number {
+		return transcript.length;
+	}
+
+	/** 汇总真实终端返回的字节 */
+	function output(): string {
+		return transcript;
+	}
+
+	return { press, waitFor, offset, output, job };
+}
+
+/**
+ * 从真实控制台操作 CLI 的宿主审批、键盘输入与撤销
+ * @param bin 安装生成的命令，省略时从源码启动
+ */
+async function interactiveConpty(bin?: string): Promise<void> {
+	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nano-conpty-"));
+	const workspace: string = join(scratch, "workspace");
+	const server: Server = createServer(handleRequest);
+	let active: IConpty | undefined;
 
 	try {
 		server.listen(0, "127.0.0.1");
@@ -189,21 +260,16 @@ async function interactiveConpty(bin?: string): Promise<void> {
 		const address: ReturnType<Server["address"]> = server.address();
 		const port: number | undefined = typeof address === "object" ? address?.port : undefined;
 		assert.ok(port !== undefined);
-		const result: TBackendStart = await startWindowsHost(
-			invocation(workspace, scratch, port, bin), capture, AbortSignal.timeout(8_000),
-		);
-		assert.equal(result.status, "started", JSON.stringify(result));
-		const interactiveJob: IRunningProcess = result.process;
-		job = interactiveJob;
-		/**
-		 * 在同一个真实控制台发送用户输入
-		 * @param chars 键盘字符或转义序列
-		 */
-		async function press(chars: string): Promise<void> {
-			await interactiveJob.writeStdin(chars, AbortSignal.timeout(2_000));
-		}
-
-		await waitFor("Nano");
+		active = await startConpty(invocation(workspace, scratch, port, bin));
+		const { press, waitFor, offset, output, job }: IConpty = active;
+		await waitFor("Ask nca to do anything", 0, 20_000);
+		const helpStart: number = offset();
+		await press("/help\r");
+		await waitFor("Shift+Enter", helpStart);
+		const closeHelp: number = offset();
+		await press("\u001b");
+		// 等待独立 Esc 解码并完成收起，避免紧邻的普通输入被 ConPTY 合并为 Alt 按键
+		await waitFor("for shortcuts", closeHelp);
 		if (bin !== undefined) {
 			const sentinel: string = join(scratch, "outside.txt");
 			await writeFile(sentinel, "workspace fixture", "utf8");
@@ -211,23 +277,23 @@ async function interactiveConpty(bin?: string): Promise<void> {
 			await waitFor("workspace-job-exited-0");
 			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "written in workspace");
 			assert.equal(await readFile(sentinel, "utf8"), "workspace fixture");
-			const denyStart: number = transcript.length;
+			const denyStart: number = offset();
 			await press("deny terminal\r");
-			await waitFor("【拒绝】", denyStart);
+			await waitFor("› 3. No, and tell nca", denyStart);
 			await press("\r");
 			await waitFor("pty-job-denied", denyStart);
 		}
 
-		const cancelStart: number = transcript.length;
+		const cancelStart: number = offset();
 		await press("cancel terminal\r");
-		await waitFor("【拒绝】", cancelStart);
+		await waitFor("› 3. No, and tell nca", cancelStart);
 		await press("\u001b");
 		await waitFor("可以继续输入");
-		const approvalStart: number = transcript.length;
+		const approvalStart: number = offset();
 		await press("run terminal\r");
 		await waitFor("stage3-probe-approval", approvalStart);
 		await press("\u001b[C");
-		await waitFor("【仅本次】", approvalStart);
+		await waitFor("› 1. Yes, proceed", approvalStart);
 		await press("\r");
 		await waitFor("F6 去交互终端", approvalStart);
 		await press("\u001b[17~");
@@ -251,10 +317,10 @@ async function interactiveConpty(bin?: string): Promise<void> {
 		const exited: TBackendExit = await Promise.race([job.exited, delay(6_000, undefined, { ref: false })])
 			?? { status: "spawn_failed", message: "终端未按时退出" };
 		assert.deepEqual(exited, { status: "exited", exitCode: 0 });
-		assert.ok(transcript.includes("\u001b[?1049l"));
+		assert.ok(output().includes("\u001b[?1049l"));
 	} finally {
 		try {
-			await job?.stop();
+			await active?.job.stop();
 		} finally {
 			server.closeAllConnections();
 			server.close();
@@ -277,9 +343,195 @@ async function interactiveInstalledConpty(): Promise<void> {
 	await interactiveConpty(await realpath(installedBin));
 }
 
+type TSelfDevelopmentCase = "complete" | "before-result" | "after-result";
+
+const initialPermissions: string = [
+	"module.exports = (arg, scope) => arg === 'workspace' ? 'workspace' : 'usage';",
+	"",
+].join("\n");
+const editedPermissions: string = [
+	"/** Return the visible scope or process an explicit workspace request. */",
+	"module.exports = (arg, scope) => arg === undefined ? scope : (arg === 'workspace' ? 'workspace' : 'usage');",
+	"",
+].join("\n");
+const verificationSource: string = [
+	"const assert = require('node:assert/strict');",
+	"const permissions = require('./permissions.cjs');",
+	"assert.equal(permissions(undefined, 'host'), 'host');",
+	"assert.equal(permissions('workspace', 'host'), 'workspace');",
+	"",
+].join("\n");
+
+/**
+ * 在真实 ConPTY 上重现写入和模型请求终态之间的三个时间窗口
+ * @param scenario 决定保留最终答复、在结果前终止或在结果后断开连接
+ */
+async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<void> {
+	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nano-m0-conpty-"));
+	const workspace: string = join(scratch, "workspace");
+	const sourcePath: string = join(workspace, "permissions.cjs");
+	const receipt: string = join(workspace, "runs.txt");
+	let calls: number = 0;
+	let receivedResult: TExecutionResult | undefined;
+	let resumedWithToolHistory: boolean | undefined;
+	let failure: unknown;
+
+	/**
+	 * 按用户输入及已到达的工具结果推进固定脚本
+	 * @param request 当前模型请求
+	 * @param response 当前 SSE 响应
+	 */
+	async function respond(request: IncomingMessage, response: ServerResponse): Promise<void> {
+		const { messages }: IChatBody = await readChat(request);
+		const last: IChatMessage | undefined = messages.at(-1);
+		if (last?.content === "m0-check") {
+			/** 判断后续请求是否带着上一轮工具历史
+			 * @param message 请求包含的一条消息
+			 */
+			function isTool(message: IChatMessage): boolean {
+				return message.role === "tool";
+			}
+
+			resumedWithToolHistory = messages.some(isTool);
+			sendChat(response, { role: "assistant", content: "m0-check-replied" }, true);
+			return;
+		}
+
+		if (last?.role === "tool") {
+			receivedResult = JSON.parse(last.content ?? "null") as TExecutionResult;
+			if (scenario === "after-result") {
+				// 回环服务已收到真实工具结果，断开发生在生成用户可见答复之前
+				/** SSE 已送到 SDK 后关闭连接，避免将断开当成可重试的连接建立失败 */
+				function drop(): void {
+					response.destroy();
+				}
+
+				response.writeHead(200, { "Content-Type": "text/event-stream" });
+				response.write(": tool result received\n\n", drop);
+				return;
+			}
+
+			sendChat(response, { role: "assistant", content: "m0-edit-and-test-completed" }, true);
+			return;
+		}
+
+		assert.equal(last?.content, "m0-edit");
+		calls++;
+		const command: string = [
+			`[IO.File]::WriteAllText((Join-Path $PWD 'permissions.cjs'), '${
+				editedPermissions.replaceAll("'", "''")
+			}')`,
+			"[IO.File]::AppendAllText((Join-Path $PWD 'runs.txt'), \"write`n\")",
+			scenario === "before-result" ? "Start-Sleep -Seconds 30" : "node permissions.test.cjs",
+		].join("; ");
+		sendChat(response, {
+			role: "assistant",
+			tool_calls: [{
+				index: 0, id: "m0-apply", type: "function",
+				function: {
+					name: "execCommand",
+					arguments: JSON.stringify({
+						command, description: "M0 写入权限示例并验证", timeoutMs: 35_000, yieldTimeMs: 10_000,
+					}),
+				},
+			}],
+		}, false);
+	}
+
+	/**
+	 * 将网关脚本错误交回测试线程
+	 * @param request 本次模型请求
+	 * @param response 用于结束挂起连接的响应
+	 */
+	function handle(request: IncomingMessage, response: ServerResponse): void {
+		/**
+		 * 保存首个响应错误并结束连接
+		 * @param error 回环网关内的测试异常
+		 */
+		function fail(error: unknown): void {
+			failure ??= error;
+			response.destroy();
+		}
+
+		void respond(request, response).catch(fail);
+	}
+
+	const server: Server = createServer(handle);
+	let active: IConpty | undefined;
+	try {
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address: ReturnType<Server["address"]> = server.address();
+		const port: number | undefined = typeof address === "object" ? address?.port : undefined;
+		assert.ok(port !== undefined);
+		await mkdir(workspace);
+		await writeFile(sourcePath, initialPermissions, "utf8");
+		await writeFile(join(workspace, "permissions.test.cjs"), verificationSource, "utf8");
+		const launch: IWindowsInvocation = invocation(workspace, scratch, port);
+		active = await startConpty(launch);
+		await active.waitFor("Ask nca to do anything", 0, 20_000);
+		await active.press("m0-edit\r");
+
+		if (scenario === "before-result") {
+			const signal: AbortSignal = AbortSignal.timeout(8_000);
+			while (!existsSync(receipt) || await readFile(receipt, "utf8") !== "write\n") {
+				await delay(30, undefined, { signal });
+			}
+
+			// 从磁盘确认写入已发生，确保终止点在工具首份结果之前
+			assert.equal(await readFile(sourcePath, "utf8"), editedPermissions);
+			assert.equal(receivedResult, undefined);
+			await active.job.stop();
+		} else {
+			await active.waitFor(scenario === "complete" ? "m0-edit-and-test-completed" : /模型请求失败|网关请求失败/u);
+			assert.equal(receivedResult?.status, "exited");
+			assert.equal(receivedResult.exitCode, 0, JSON.stringify(receivedResult.output.chunks));
+			await active.press("m0-check\r");
+			await active.waitFor("m0-check-replied");
+			assert.equal(resumedWithToolHistory, scenario === "complete");
+			await active.press("\u0003");
+			assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+		}
+
+		active = await startConpty(launch);
+		await active.waitFor("Ask nca to do anything", 0, 20_000);
+		await active.press("m0-check\r");
+		await active.waitFor("m0-check-replied");
+		await active.press("\u0003");
+		assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+		assert.equal(resumedWithToolHistory, false);
+		assert.equal(calls, 1);
+		assert.equal(await readFile(receipt, "utf8"), "write\n");
+		assert.equal(await readFile(sourcePath, "utf8"), editedPermissions);
+	} catch (error) {
+		if (failure !== undefined) {
+			throw new AggregateError([error, failure], "回环网关执行 M0 脚本失败", { cause: error });
+		}
+
+		throw error;
+	} finally {
+		try {
+			await active?.job.stop();
+		} finally {
+			server.closeAllConnections();
+			server.close();
+			if (await realpath(scratch) === scratch) {
+				await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+			}
+		}
+	}
+}
+
 if (installedBin === undefined) {
 	void test("OpenTUI 在真实 ConPTY 上取消、批准、输入并撤销宿主作业",
 		{ skip: !hasConpty }, interactiveSourceConpty);
+	const fixtureOptions: { skip: boolean; timeout: number } = { skip: !hasConpty, timeout: 65_000 };
+	void test("M0 ConPTY 正常完成权限改动和定向验证，重启后不重放",
+		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "complete"));
+	void test("M0 ConPTY 在写入后、工具结果前退出，保留磁盘改动且不重放",
+		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "before-result"));
+	void test("M0 ConPTY 在工具结果后断开网关，保留磁盘改动并记录会话基线",
+		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "after-result"));
 } else {
 	void test("Windows 安装命令验证 workspace 边界、宿主审批与 ConPTY 回收",
 		{ timeout: 60_000 }, interactiveInstalledConpty);

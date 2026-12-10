@@ -457,7 +457,7 @@ ESM（ECMAScript Modules）是现代 JavaScript 的标准模块格式，用 `imp
 
 FFI（Foreign Function Interface）允许 JavaScript 加载原生 DLL 并调用其函数。OpenTUI 的 Node 路线要求 Node.js 26.4.0 或更高，并在启动 Node 时传入 `--experimental-ffi`。Nano 首发限定在 26.x，以 pnpm 安装仓库自己的 Node。Windows x64 需要匹配的 `@opentui/core-win32-x64` 原生包。它以可选依赖分发，其他平台可跳过，Windows x64 的原生渲染仍需实际安装。导入 Core 只验证模块加载，创建渲染器才会调用原生库。 [Node.js FFI](https://nodejs.org/download/release/v26.4.0/docs/api/ffi.html) · [OpenTUI 部署](https://opentui.com/docs/ship/deploy/)
 
-交互入口计划先检查运行时，再用 `import()` 动态加载 Core。需要补上 FFI 启动参数时，用 `process.execPath` 指向的实际 Node 可执行文件、项目确定的脚本路径和固定启动参数重启一次，并沿用原终端和退出状态。开发入口用仓库的 `tsx` 加载 TypeScript，发布入口执行 `dist` 内的 JavaScript。`--help` 和 `eval` 无需初始化 TUI。 [Node.js `process.execPath`](https://nodejs.org/api/process.html#processexecpath) · [tsx 加载方式](https://tsx.hirok.io/dev-api/node-cli) · [阶段 0 实施计划](local-execution-implementation-plan.md#阶段-0--核验运行时和进程原语)
+交互入口计划先检查运行时，再用 `import()` 动态加载 Core。需要补上 FFI 启动参数时，用 `process.execPath` 指向的实际 Node 可执行文件、项目确定的脚本路径和固定启动参数重启一次，并沿用原终端和退出状态。开发入口用仓库的 `tsx` 加载 TypeScript，发布入口执行 `dist` 内的 JavaScript。`--help` 和 `eval` 无需初始化 TUI。 [Node.js `process.execPath`](https://nodejs.org/api/process.html#processexecpath) · [tsx 加载方式](https://tsx.hirok.io/dev-api/node-cli) · [阶段 0 实施计划](https://github.com/georgehuan1994/nano-cli-agent/blob/5e5133120ecc853c94deb94e695f77c34abe01ac/docs/local-execution-implementation-plan.md#阶段-0--核验运行时和进程原语)
 
 ## Sandboxed Execution
 
@@ -507,7 +507,7 @@ PowerShell 的 `FullLanguage` 允许完整语言功能，`ConstrainedLanguage` �
 
 ### 阶段 0 的最小依赖探针验证什么？
 
-探针是只有必要依赖和断言的小程序。从打包产物和干净目录安装，可以核对匹配平台的原生库和运行资产是否齐全。实际创建渲染器、画一帧和销毁，用来验证渲染及外层终端恢复。真实 ConPTY 验证交互输入、输出、行列数变化、退出和清理。单独的 AclSandbox 探针验证工作区写入、流式输入输出及进程树回收。验收记录固定通过的依赖版本和发现的兼容性限制。 [阶段 0 实施计划](local-execution-implementation-plan.md#阶段-0--核验运行时和进程原语)
+探针是只有必要依赖和断言的小程序。从打包产物和干净目录安装，可以核对匹配平台的原生库和运行资产是否齐全。实际创建渲染器、画一帧和销毁，用来验证渲染及外层终端恢复。真实 ConPTY 验证交互输入、输出、行列数变化、退出和清理。单独的 AclSandbox 探针验证工作区写入、流式输入输出及进程树回收。验收记录固定通过的依赖版本和发现的兼容性限制。 [阶段 0 实施计划](https://github.com/georgehuan1994/nano-cli-agent/blob/5e5133120ecc853c94deb94e695f77c34abe01ac/docs/local-execution-implementation-plan.md#阶段-0--核验运行时和进程原语)
 
 ## 本项目的执行方案取舍
 
@@ -520,4 +520,4 @@ PowerShell 的 `FullLanguage` 允许完整语言功能，`ConstrainedLanguage` �
 | 怎样替换 Ink？ | 保留或扩展 Ink、用 Rust Ratatui 写薄前端、用 OpenTUI 保留 TypeScript。 | 选 OpenTUI Core 与 node-pty，现有 TypeScript 代码和界面可共用同一个 Node 运行时。开发时由 pnpm 安装项目级 Node 26，交互入口开启 FFI。 [OpenTUI 运行时支持](https://opentui.com/docs/getting-started/runtime-support/) |
 | 受限模式也开放 PTY 吗？ | 两种权限模式都接 PTY，或先验证本机权限模式的 ConPTY。 | 首版在本机权限模式开放 PTY，默认受限模式先提供可续接管道。受限 PTY 要额外验证受限令牌、终端启动方式和后代进程回收的组合。 |
 
-当前交互工具注册表还未注册真实 Shell。单轮 `shell-tools` 目前只评估是否选择 `runCommand`，多轮评估使用内存工作区模拟 `ls` 和 `cat`。迁移后，选择评估应检验模型能否在 Shell、文件工具和直接回答之间正确路由。模拟评估检验多步行为，Windows 本机集成测试检验真实写入、权限审批、输出截断、PTY 和进程回收。执行契约、依赖验证和每个阶段的完成条件见实施计划。 [当前工具注册表](../src/agent/tools/registry.ts) · [现有评估说明](../README.md#运行评估) · [分阶段实施计划](local-execution-implementation-plan.md)
+当前交互工具注册表还未注册真实 Shell。单轮 `shell-tools` 目前只评估是否选择 `runCommand`，多轮评估使用内存工作区模拟 `ls` 和 `cat`。迁移后，选择评估应检验模型能否在 Shell、文件工具和直接回答之间正确路由。模拟评估检验多步行为，Windows 本机集成测试检验真实写入、权限审批、输出截断、PTY 和进程回收。执行契约、依赖验证和每个阶段的完成条件见实施计划。 [当前工具注册表](../src/agent/tools/registry.ts) · [现有评估说明](../README.md#运行评估) · [分阶段实施计划](https://github.com/georgehuan1994/nano-cli-agent/blob/5e5133120ecc853c94deb94e695f77c34abe01ac/docs/local-execution-implementation-plan.md)

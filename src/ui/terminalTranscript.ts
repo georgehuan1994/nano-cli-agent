@@ -1,10 +1,14 @@
+// 对话行的提示符和底色移植自 OpenAI Codex CLI 的 history_cell/messages.rs
+// 上游许可、版权及源码版本见 licenses/codex
 import { stripVTControlCharacters } from "node:util";
 
 import {
-	BoxRenderable, type MouseEvent, type RenderContext, ScrollBoxRenderable, TextAttributes, TextRenderable,
+	BoxRenderable, type MouseEvent, type RenderContext, ScrollBoxRenderable, type StyledText, TextAttributes,
+	TextRenderable,
 } from "@opentui/core";
 
 import type { ITerminalState, TTerminalMessage } from "./controller.js";
+import type { ITerminalTheme } from "./terminalTheme.js";
 
 interface IMessageRow {
 	/** 该消息在会话区中的布局 */
@@ -16,20 +20,6 @@ interface IMessageRow {
 	/** 这一行最近一次展示的数据 */
 	message: TTerminalMessage;
 }
-
-interface IRoleStyle {
-	/** 可见的消息来源 */
-	label: string;
-	/** 来源的文字颜色 */
-	fg: string;
-}
-
-const roleStyle: Readonly<Record<Exclude<TTerminalMessage["role"], "tool">, IRoleStyle>> = {
-	user: { label: "你", fg: "#79DAF7" },
-	assistant: { label: "助手", fg: "#95D6AC" },
-	error: { label: "请求失败", fg: "#FF9A93" },
-	cancelled: { label: "已取消", fg: "#F6CB91" },
-};
 
 /**
  * 在过滤控制字符时保留可用于普通文本排版的字符
@@ -52,7 +42,10 @@ export class TerminalTranscript {
 	/** 用于对话布局的滚动容器 */
 	public readonly view: ScrollBoxRenderable;
 	private readonly context: RenderContext;
+	private readonly theme: ITerminalTheme;
+	private readonly streamingRow: BoxRenderable;
 	private readonly streaming: TextRenderable;
+	private readonly working: TextRenderable;
 	private readonly rows: Map<number, IMessageRow> = new Map<number, IMessageRow>();
 	private readonly expanded: Set<number> = new Set<number>();
 	private selected: number | undefined;
@@ -62,18 +55,37 @@ export class TerminalTranscript {
 	/**
 	 * 建立一个随内容变化保持位置的对话区
 	 * @param context 承载本次会话的唯一渲染上下文
+	 * @param theme 根据宿主终端色板计算的样式
+	 * @param header 第一组历史行中显示的会话标题
 	 */
-	public constructor(context: RenderContext) {
+	public constructor(context: RenderContext, theme: ITerminalTheme, header: StyledText) {
 		this.context = context;
+		this.theme = theme;
 		this.view = new ScrollBoxRenderable(context, {
-			id: "conversation", flexGrow: 1, flexBasis: 0, minHeight: 1, width: "100%", paddingX: 1,
+			id: "conversation", flexGrow: 1, flexBasis: 0, width: "100%",
 			stickyScroll: true, stickyStart: "bottom",
 			contentOptions: { flexDirection: "column" },
+			scrollbarOptions: { visible: false },
 		});
+		this.view.add(new TextRenderable(context, {
+			id: "session-header", content: header, fg: theme.text, wrapMode: "word", flexShrink: 0,
+			width: "100%", marginBottom: 1,
+		}));
+		this.streamingRow = new BoxRenderable(context, {
+			width: "100%", flexShrink: 0, flexDirection: "row", marginBottom: 1, visible: false,
+		});
+		this.streamingRow.add(new TextRenderable(context, {
+			content: "• ", fg: theme.muted, width: 2, flexShrink: 0, height: 1,
+		}));
 		this.streaming = new TextRenderable(context, {
-			id: "streaming", fg: "#95D6AC", wrapMode: "word", flexShrink: 0, width: "100%", visible: false,
+			id: "streaming", fg: theme.text, wrapMode: "word", flexGrow: 1, flexBasis: 0, minWidth: 0,
 		});
-		this.view.add(this.streaming);
+		this.streamingRow.add(this.streaming);
+		this.working = new TextRenderable(context, {
+			content: "• Working", fg: theme.muted, flexShrink: 0, height: 1, visible: false,
+		});
+		this.view.add(this.streamingRow);
+		this.view.add(this.working);
 	}
 
 	/**
@@ -94,7 +106,7 @@ export class TerminalTranscript {
 			if (existing === undefined) {
 				const row: IMessageRow = this.createRow(message);
 				this.rows.set(message.id, row);
-				this.view.add(row.root, index);
+				this.view.add(row.root, index + 1);
 				this.updateRow(row);
 			} else if (existing.message !== message) {
 				existing.message = message;
@@ -117,10 +129,11 @@ export class TerminalTranscript {
 
 		if (state.streamingText !== this.lastStream) {
 			this.lastStream = state.streamingText;
-			this.streaming.visible = state.streamingText !== undefined;
-			this.streaming.content = state.streamingText === undefined || state.streamingText === ""
-				? "助手正在回复…" : `助手\n${safeTerminalText(state.streamingText)}`;
+			this.streaming.content = safeTerminalText(state.streamingText ?? "");
+			this.streamingRow.visible = state.streamingText !== undefined && state.streamingText !== "";
 		}
+
+		this.working.visible = state.streamingText === "" && state.liveTools.length === 0;
 	}
 
 	/**
@@ -196,15 +209,20 @@ export class TerminalTranscript {
 			}
 		};
 
+		const tool: boolean = message.role === "tool";
+		const user: boolean = message.role === "user";
 		const root: BoxRenderable = new BoxRenderable(this.context, {
-			id: `conversation-${String(message.id)}`, width: "100%", flexDirection: "column", flexShrink: 0, marginBottom: 1,
+			id: `conversation-${String(message.id)}`, width: "100%", flexDirection: tool ? "column" : "row",
+			flexShrink: 0, marginBottom: 1,
+			...(user ? { backgroundColor: this.theme.prompt, paddingY: 1, paddingRight: 1 } : {}),
 		});
 		const title: TextRenderable = new TextRenderable(this.context, {
-			attributes: TextAttributes.BOLD, wrapMode: "word", width: "100%", flexShrink: 0,
-			...(message.role === "tool" ? { onMouseDown: click } : {}),
+			attributes: TextAttributes.BOLD, wrapMode: "word", flexShrink: 0,
+			...(tool ? { width: "100%", onMouseDown: click } : { width: 2, height: 1 }),
 		});
 		const body: TextRenderable = new TextRenderable(this.context, {
-			width: "100%", wrapMode: "word", flexShrink: 0, fg: "#E4ECF4",
+			wrapMode: "word", fg: user ? this.theme.promptText : this.theme.text,
+			...(tool ? { width: "100%", flexShrink: 0, marginLeft: 2 } : { flexGrow: 1, flexBasis: 0, minWidth: 0 }),
 		});
 		root.add(title);
 		root.add(body);
@@ -231,9 +249,8 @@ export class TerminalTranscript {
 		if (message.role === "tool") {
 			const expanded: boolean = this.expanded.has(message.id);
 			const selected: boolean = this.selected === message.id;
-			const marker: string = selected ? "› " : "";
-			row.title.fg = selected ? "#F9E0A5" : "#D6B16E";
-			row.title.content = `${marker}${expanded ? "▾" : "▸"} ${safeTerminalText(message.name)} · ${message.status}`;
+			row.title.fg = message.status === "失败" ? this.theme.error : selected ? this.theme.accent : this.theme.muted;
+			row.title.content = `${expanded ? "↳" : "•"} ${safeTerminalText(message.name)} · ${message.status}`;
 			row.body.visible = expanded;
 			if (expanded) {
 				const detail: string = message.detail === undefined
@@ -244,9 +261,9 @@ export class TerminalTranscript {
 			return;
 		}
 
-		const style: IRoleStyle = roleStyle[message.role];
-		row.title.fg = style.fg;
-		row.title.content = style.label;
+		row.title.fg = message.role === "error" ? this.theme.error
+			: message.role === "user" ? this.theme.promptText : this.theme.muted;
+		row.title.content = message.role === "user" ? "› " : "• ";
 		row.body.visible = true;
 		row.body.content = safeTerminalText(message.content);
 	}

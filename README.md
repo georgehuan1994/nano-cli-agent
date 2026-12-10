@@ -48,8 +48,13 @@ Linux 发布包只携带示例配置。运行时优先读取当前进程的环�
 
 ## 使用终端助手
 
+全屏 TUI 的启动区、对话、输入框、命令菜单、快捷键面板与审批布局移植自 Codex CLI `0.174.0-alpha.17`，配色跟随终端默认色板。[上游来源与许可证](licenses/codex/README.md)
+
 | 操作 | 按键或命令 |
 | --- | --- |
+| 回到会话起始位置 | `/home`。 |
+| 打开快捷键帮助或会话状态 | 空白输入区按 `?`，或输入 `/help`、`/status`。 |
+| 查找命令 | 在空白输入区键入 `/`，用 ↑ / ↓ 选择、Enter 执行、Tab 补全。 |
 | 发送消息或插入换行 | Enter 或 Shift+Enter。支持直接粘贴多行文本。 |
 | 浏览输入历史 | ↑ / ↓。返回最新位置可恢复未提交的草稿。 |
 | 查看已执行的工具 | 滚动对话，用 Alt+↑ / ↓ 选中工具记录，再用 Alt+Enter 展开或折叠。 |
@@ -70,7 +75,7 @@ Linux 发布包只携带示例配置。运行时优先读取当前进程的环�
 | Linux x64 | 命令使用 Bash。工作区与隔离的临时目录可写，区外普通文件按账户权限可读。区内嵌套挂载会阻止受限启动，联网和交互 PTY 需要宿主授权。 |
 | Windows x64 | 命令优先使用 PowerShell 7，回退到 Windows PowerShell 5.1。首次受限写入会给当前用户拥有的 NTFS 工作区设置持续保留的 ACL 和 Low 完整性标签。读取和联网沿用宿主账户权限。 |
 
-工作区需要位于 Nano 和 Node 的运行文件之外。已有的跨边界硬链接可能共享写入影响，结构化补丁会拒绝修改具有多个硬链接的文件。Linux 的受限工作区还须避开显式配置文件。 [Windows 执行边界及验收记录](docs/local-execution-implementation-plan.md)
+工作区需要位于 Nano 和 Node 的运行文件之外。已有的跨边界硬链接可能共享写入影响，结构化补丁会拒绝修改具有多个硬链接的文件。Linux 的受限工作区还须避开显式配置文件。 [Windows 执行边界及历史验收记录](https://github.com/georgehuan1994/nano-cli-agent/blob/5e5133120ecc853c94deb94e695f77c34abe01ac/docs/local-execution-implementation-plan.md)
 
 需要宿主权限时，审批会展示操作、工作目录和请求理由。默认选中「拒绝」。用方向键选择「仅本次」或「本会话」并按 Enter 确认，按 Esc 取消本轮。也可以通过 `nca --write-scope host` 在启动时授权。输入 `/permissions workspace` 会撤销宿主权限并停止当前会话的宿主作业。
 
@@ -88,6 +93,8 @@ pnpm start
 在仓库根目录根据 `.env.example` 准备 `.env`，或在终端直接设置网关变量。Linux 的原生构建需要 C 编译器及 Linux 开发头文件。Windows x64 使用系统自带的 .NET Framework 编译器。只重建本地执行监督器时，可在对应平台运行 `pnpm build:linux` 或 `pnpm build:windows`。
 
 源码默认以当前目录为工作区。从源码测试受限写入时，可先构建，再使用 Nano 仓库外的目录作为工作区，同时传入项目 Node、CLI 入口和配置文件的绝对路径。在 VS Code 中，F5 的「调试 Nano CLI Agent」适合调试界面。Windows x64 的「调试 Nano CLI Agent（本地执行）」会在检出目录外准备运行副本，支持在当前仓库测试受限写入并命中源码断点。 [VS Code 配置](.vscode/launch.json)
+
+回环测试和真实模型测量见 [M0 自开发基线](docs/nca-m0-baseline.md)。
 
 ### 生成安装包与验收
 
