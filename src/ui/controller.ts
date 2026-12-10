@@ -7,10 +7,14 @@ import type {
 	IExecutionBackend, IExecutionSummary, IExecutionTerminal, TTerminalEvent, TWriteScope,
 } from "../agent/execution/types.js";
 import { type IRunResult, runAgent, type TToolEvent } from "../agent/runAgent.js";
+import {
+	findProjectInstructionsPath, type IProjectInstructions, readProjectInstructions,
+} from "../agent/system/projectInstructions.js";
 import { traceTurn } from "../laminar.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { ApprovalBroker, displayText, type IApprovalView, type TApprovalDecision } from "./approvals.js";
 import { appendInputHistory, deduplicateInputHistory, readInputHistory } from "./inputHistory.js";
+import { parseTerminalCommand } from "./terminalCommands.js";
 
 export interface ITextMessage {
 	/** 会话内用于显示和导航的唯一消息序号 */
@@ -36,7 +40,11 @@ export interface IToolMessage {
 	/** 被调用的工具名 */
 	readonly name: string;
 	/** 工具执行的当前阶段 */
-	readonly status: "执行中" | "未完成" | "已完成" | "失败";
+	readonly status: "执行中" | "已启动" | "回收中" | "待核实" | "已完成" | "通过" | "部分完成" | "失败";
+	/** 仅在进程确实返回退出码时显示 */
+	readonly exitCode?: number;
+	/** 成功完成且可以和相邻只读工具合并展示 */
+	readonly readOnly?: true;
 	/** 发送给工具的参数文本 */
 	readonly input: string;
 	/** 尚未收到工具结果时省略 */
@@ -58,6 +66,8 @@ export interface ITerminalState {
 	readonly reasoningEffort?: IOpenAIConfig["reasoningEffort"];
 	/** 执行会话固定的实际工作目录 */
 	readonly workspaceRoot: string;
+	/** 本轮规则文件路径，或最近一次规则检查的状态 */
+	readonly projectInstructions: string;
 	/** 执行会话的当前写入范围 */
 	readonly scope: TWriteScope;
 	/** 当前进程是否有支持的本地执行后端 */
@@ -107,6 +117,62 @@ function formatToolValue(value: unknown): string {
 	return captured.truncated ? `${captured.text}\n[显示已截断]` : captured.text;
 }
 
+const readOnlyTools: ReadonlySet<string> = new Set([
+	"getCurrentDateTime", "listExecutions", "listFiles", "readFile", "readHistoryItem", "searchFiles", "searchHistory",
+	"webSearch",
+]);
+const toolsWithOutcomes: ReadonlySet<string> = new Set([
+	"applyPatch", "execCommand", "listFiles", "readFile", "runCode", "searchFiles", "stopExecution", "writeStdin",
+]);
+type TToolOutcome = Pick<IToolMessage, "status" | "exitCode" | "readOnly">;
+
+/**
+ * 把实际工具结果和 SDK 的成功交付分别解释为界面状态
+ * @param name 生产工具名
+ * @param output 工具交回 SDK 的结果
+ */
+function toolOutcome(name: string, output: unknown): TToolOutcome {
+	if (!toolsWithOutcomes.has(name)) {
+		return readOnlyTools.has(name) ? { status: "已完成", readOnly: true } : { status: "已完成" };
+	}
+
+	if (!(output instanceof Object) || !("status" in output)) {
+		return { status: "待核实" };
+	}
+
+	switch (output.status) {
+		case "ok":
+			return { status: "已完成", readOnly: true };
+		case "binary":
+		case "applied":
+			return { status: "已完成" };
+		case "conflict":
+			return "applied" in output && Array.isArray(output.applied) && output.applied.length > 0
+				? { status: "部分完成" } : { status: "失败" };
+		case "exited": {
+			const code: unknown = "exitCode" in output ? output.exitCode : undefined;
+			return typeof code === "number" ? { status: code === 0 ? "通过" : "失败", exitCode: code } : { status: "待核实" };
+		}
+
+		case "running":
+			return { status: "已启动" };
+		case "stopping":
+			return { status: "回收中" };
+		case "stopped":
+			return { status: name === "stopExecution" ? "已完成" : "失败" };
+		case "denied":
+		case "unavailable":
+		case "spawn_failed":
+		case "cancelled":
+		case "not_found":
+		case "invalid_input":
+		case "timed_out":
+			return { status: "失败" };
+	}
+
+	return { status: "待核实" };
+}
+
 /**
  * 从当前工具事件创建用于界面展示的快照
  * @param event 来自 SDK 的工具事件
@@ -119,15 +185,18 @@ function toToolMessage(event: TToolEvent, id: number): IToolMessage {
 	switch (event.type) {
 		case "tool-call":
 			break;
-		case "tool-result":
+		case "tool-result": {
+			const preliminary: boolean = event.preliminary === true;
 			return {
 				...pending,
-				status: event.preliminary === true ? "执行中" : "已完成",
+				...(preliminary ? {} : toolOutcome(event.toolName, event.output)),
 				detail: {
-					label: event.preliminary === true ? "中间输出" : "输出",
+					label: preliminary ? "中间输出" : "输出",
 					content: formatToolValue(event.output),
 				},
 			};
+		}
+
 		case "tool-error":
 			return { ...pending, status: "失败", detail: { label: "错误", content: formatToolValue(event.error) } };
 	}
@@ -148,6 +217,8 @@ export class TerminalController {
 	#nextId: number = 0;
 	#active: IActiveTurn | undefined;
 	#activeTask: Promise<void> | undefined;
+	#projectInstructions: string = "尚未检查";
+	#projectInstructionsCheck: Promise<string | undefined> | undefined;
 	#usage: ITokenUsageInfo | undefined;
 	#permissionStatus: string | undefined;
 	#terminalWrites: AbortController = new AbortController();
@@ -189,6 +260,7 @@ export class TerminalController {
 			model: safeText(this.#config.modelName),
 			reasoningEffort: this.#config.reasoningEffort,
 			workspaceRoot: safeText(this.#session.workspaceRoot),
+			projectInstructions: safeText(this.#projectInstructions),
 			scope: this.#session.scope,
 			executionAvailable: this.#session.available,
 			jobs: this.#session.listExecutions(),
@@ -219,28 +291,34 @@ export class TerminalController {
 	 * @param prompt 编辑器提交的完整文本
 	 */
 	public async submit(prompt: string): Promise<void> {
-		const command: string = prompt.trim().toLowerCase();
-		if (command === "" || this.#exitRequested || this.#approvals.active !== undefined) {
+		if (prompt.trim() === "" || this.#exitRequested || this.#approvals.active !== undefined) {
 			return;
 		}
 
-		if (command === "/exit" || command === "exit" || command === "quit") {
-			this.requestExit();
-			return;
-		}
+		const command: ReturnType<typeof parseTerminalCommand> = parseTerminalCommand(prompt);
+		if (command !== undefined) {
+			switch (command.action) {
+				case "exit":
+					this.requestExit();
+					return;
+				case "permissions":
+					if (command.argumentsText.trimEnd().toLowerCase() === "workspace") {
+						await this.revokeHost();
+					} else {
+						this.#permissionStatus = command.argumentsText === ""
+							? `当前写入范围为 ${this.#session.scope} · /permissions workspace 收回宿主权限`
+							: "可用权限命令为 /permissions workspace。";
+						this.#notify();
+					}
 
-		const [name, ...args]: string[] = command.split(/\s+/u);
-		if (name === "/permissions") {
-			if (args.length === 1 && args[0] === "workspace") {
-				await this.revokeHost();
-			} else {
-				this.#permissionStatus = args.length === 0
-					? `当前写入范围为 ${this.#session.scope} · /permissions workspace 收回宿主权限`
-					: "可用权限命令为 /permissions workspace。";
-				this.#notify();
+					return;
+				case "status":
+					await this.#checkProjectInstructions();
+					return;
+				case "help":
+				case "home":
+					return;
 			}
-
-			return;
 		}
 
 		if (this.#active !== undefined) {
@@ -252,6 +330,8 @@ export class TerminalController {
 		this.#appendText("user", prompt);
 		const turn: IActiveTurn = { lifetime: new AbortController(), tools: new Map(), text: "" };
 		this.#active = turn;
+		this.#projectInstructionsCheck = undefined;
+		this.#projectInstructions = "正在读取";
 		const task: Promise<void> = this.#runTurn(turn, prompt);
 		this.#activeTask = task;
 		this.#notify();
@@ -401,6 +481,47 @@ export class TerminalController {
 		this.#messages = [...this.#messages, { id: this.#nextId++, role, content: safeText(content) }];
 	}
 
+	/** 空闲时发现规则路径，有活动轮次时继续显示该轮使用的快照 */
+	async #checkProjectInstructions(): Promise<void> {
+		if (this.#active !== undefined || this.#projectInstructionsCheck !== undefined) {
+			return;
+		}
+
+		const check: Promise<string | undefined> = findProjectInstructionsPath(this.#session.workspaceRoot);
+		this.#projectInstructionsCheck = check;
+		let description: string;
+		try {
+			description = await check ?? "未发现";
+		} catch (error) {
+			description = error instanceof Error ? error.message : "无法检查规则文件";
+		}
+
+		// 新轮次开始后由该轮负责更新状态，避免旧的目录检查覆盖实际指令路径
+		if (this.#projectInstructionsCheck === check) {
+			this.#projectInstructionsCheck = undefined;
+			this.#projectInstructions = description;
+			this.#notify();
+		}
+	}
+
+	/**
+	 * 在请求模型前读取一次项目规则并更新界面
+	 * @param signal 当前轮次的取消信号
+	 */
+	async #loadProjectInstructions(signal: AbortSignal): Promise<IProjectInstructions | undefined> {
+		try {
+			const instructions: IProjectInstructions | undefined =
+				await readProjectInstructions(this.#session.workspaceRoot, signal);
+			signal.throwIfAborted();
+			this.#projectInstructions = instructions?.path ?? "未发现";
+			this.#notify();
+			return instructions;
+		} catch (error) {
+			this.#projectInstructions = signal.aborted ? "读取已取消" : "读取失败";
+			throw error;
+		}
+	}
+
 	/**
 	 * 保留本轮工具详情与最终消息，并保持执行工作区跨轮持续
 	 * @param turn 当前活动轮次
@@ -430,14 +551,17 @@ export class TerminalController {
 			}
 		};
 
-		/** 将实际模型调用和回调绑定到同一个轮次 */
-		const run: () => Promise<IRunResult> = (): Promise<IRunResult> =>
-			runAgent(this.#config, this.#history, prompt, {
-				onToken, onToolEvent, abortSignal: turn.lifetime.signal, executionSession: this.#session,
-			});
 		let role: ITextMessage["role"] = "assistant";
 		let response: string;
 		try {
+			const projectInstructions: IProjectInstructions | undefined =
+				await this.#loadProjectInstructions(turn.lifetime.signal);
+			/** 让同一轮的所有请求与上下文估算使用已读取的规则 */
+			const run: () => Promise<IRunResult> = (): Promise<IRunResult> =>
+				runAgent(this.#config, this.#history, prompt, {
+					onToken, onToolEvent, abortSignal: turn.lifetime.signal, executionSession: this.#session,
+					...(projectInstructions === undefined ? {} : { projectInstructions }),
+				});
 			const result: IRunResult = await traceTurn(this.#sessionId, run);
 			turn.lifetime.signal.throwIfAborted();
 			this.#usage = result.usage;
@@ -455,7 +579,7 @@ export class TerminalController {
 		this.#active = undefined;
 		const tools: IToolMessage[] = [];
 		for (const message of turn.tools.values()) {
-			tools.push(message.status === "执行中" ? { ...message, status: "未完成" } : message);
+			tools.push(message.status === "执行中" ? { ...message, status: "待核实" } : message);
 		}
 
 		this.#messages = [...this.#messages, ...tools];

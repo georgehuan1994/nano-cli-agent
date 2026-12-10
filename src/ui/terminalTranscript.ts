@@ -3,11 +3,11 @@
 import { stripVTControlCharacters } from "node:util";
 
 import {
-	BoxRenderable, type MouseEvent, type RenderContext, ScrollBoxRenderable, type StyledText, TextAttributes,
-	TextRenderable,
+	BoxRenderable, MarkdownRenderable, type MouseEvent, type Renderable, RenderableEvents, type RenderContext,
+	ScrollBoxRenderable, type StyledText, SyntaxStyle, TextAttributes, TextRenderable,
 } from "@opentui/core";
 
-import type { ITerminalState, TTerminalMessage } from "./controller.js";
+import type { ITerminalState, IToolMessage, TTerminalMessage } from "./controller.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
 
 interface IMessageRow {
@@ -16,9 +16,46 @@ interface IMessageRow {
 	/** 消息标题或工具状态 */
 	readonly title: TextRenderable;
 	/** 正文或工具展开后的参数与结果 */
-	readonly body: TextRenderable;
+	readonly body: TextRenderable | MarkdownRenderable;
 	/** 这一行最近一次展示的数据 */
 	message: TTerminalMessage;
+	/** 是否展开工具的输入与输出 */
+	expanded: boolean;
+}
+
+interface IToolGroup {
+	/** 对话区中用于选择和展开这组工具的标题 */
+	readonly title: TextRenderable;
+	/** 是否显示组内各条工具记录 */
+	expanded: boolean;
+	/** 连续成功的只读工具记录数 */
+	count: number;
+}
+
+type TToolEntry = IMessageRow | IToolGroup;
+
+/**
+ * 只有结果已确认的只读工具可以归入一组
+ * @param row 会话中当前位置的行
+ */
+function canGroup(row: IMessageRow | undefined): boolean {
+	return row?.message.role === "tool" && row.message.readOnly === true && row.message.status === "已完成";
+}
+
+/**
+ * 检查工具条目是否已经展开
+ * @param entry 组标题或独立工具记录
+ */
+function hasOpenDetails(entry: TToolEntry): boolean {
+	return entry.expanded;
+}
+
+/**
+ * 检查本轮是否有正在等待工具结果的调用
+ * @param message 当前活动轮次中的工具记录
+ */
+function isCalling(message: IToolMessage): boolean {
+	return message.status === "执行中";
 }
 
 /**
@@ -39,17 +76,23 @@ export function safeTerminalText(value: string): string {
 
 /** 渲染并跟踪可滚动的对话与单独展开的工具记录 */
 export class TerminalTranscript {
+	/** 对话区与其外侧的回到底部入口 */
+	public readonly root: BoxRenderable;
 	/** 用于对话布局的滚动容器 */
 	public readonly view: ScrollBoxRenderable;
 	private readonly context: RenderContext;
 	private readonly theme: ITerminalTheme;
+	private readonly markdownStyle: SyntaxStyle;
+	private readonly bottomLink: TextRenderable;
 	private readonly streamingRow: BoxRenderable;
-	private readonly streaming: TextRenderable;
+	private readonly streaming: MarkdownRenderable;
 	private readonly working: TextRenderable;
 	private readonly rows: Map<number, IMessageRow> = new Map<number, IMessageRow>();
-	private readonly expanded: Set<number> = new Set<number>();
-	private selected: number | undefined;
-	private toolIds: number[] = [];
+	private readonly groups: Map<number, IToolGroup> = new Map<number, IToolGroup>();
+	private groupByRow: Map<IMessageRow, IToolGroup> = new Map<IMessageRow, IToolGroup>();
+	private orderedRows: readonly IMessageRow[] = [];
+	private selected: TToolEntry | undefined;
+	private toolEntries: readonly TToolEntry[] = [];
 	private lastStream: string | undefined;
 
 	/**
@@ -61,8 +104,18 @@ export class TerminalTranscript {
 	public constructor(context: RenderContext, theme: ITerminalTheme, header: StyledText) {
 		this.context = context;
 		this.theme = theme;
+		this.root = new BoxRenderable(context, {
+			width: "100%", flexDirection: "column", flexGrow: 1, flexBasis: 0, minHeight: 0,
+		});
+		this.markdownStyle = SyntaxStyle.fromStyles({
+			default: { fg: theme.text },
+			"markup.heading": { bold: true },
+			"markup.raw": { fg: theme.accent },
+			"markup.link": { fg: theme.accent, underline: true },
+		}, context.nativeScene);
+		this.root.once(RenderableEvents.DESTROYED, this.markdownStyle.destroy.bind(this.markdownStyle));
 		this.view = new ScrollBoxRenderable(context, {
-			id: "conversation", flexGrow: 1, flexBasis: 0, width: "100%",
+			id: "conversation", flexGrow: 1, flexBasis: 0, width: "100%", minHeight: 0,
 			stickyScroll: true, stickyStart: "bottom",
 			contentOptions: { flexDirection: "column" },
 			scrollbarOptions: { visible: false },
@@ -77,8 +130,9 @@ export class TerminalTranscript {
 		this.streamingRow.add(new TextRenderable(context, {
 			content: "• ", fg: theme.muted, width: 2, flexShrink: 0, height: 1,
 		}));
-		this.streaming = new TextRenderable(context, {
-			id: "streaming", fg: theme.text, wrapMode: "word", flexGrow: 1, flexBasis: 0, minWidth: 0,
+		this.streaming = new MarkdownRenderable(context, {
+			id: "streaming", syntaxStyle: this.markdownStyle, fg: theme.text, streaming: true,
+			flexGrow: 1, flexBasis: 0, minWidth: 0,
 		});
 		this.streamingRow.add(this.streaming);
 		this.working = new TextRenderable(context, {
@@ -86,6 +140,16 @@ export class TerminalTranscript {
 		});
 		this.view.add(this.streamingRow);
 		this.view.add(this.working);
+		this.bottomLink = new TextRenderable(context, {
+			id: "conversation-latest", content: "  ↓ 回到底部 · Ctrl+End", fg: theme.accent,
+			height: 1, flexShrink: 0, visible: false, onMouseDown: this.clickBottomLink.bind(this),
+		});
+		this.root.add(this.view);
+		this.root.add(this.bottomLink);
+		const updateBottomLink: () => void = this.updateBottomLink.bind(this);
+		this.view.verticalScrollBar.onChange = updateBottomLink;
+		this.view.content.onSizeChange = updateBottomLink;
+		this.view.viewport.onSizeChange = updateBottomLink;
 	}
 
 	/**
@@ -95,36 +159,36 @@ export class TerminalTranscript {
 	public update(state: ITerminalState): void {
 		const messages: readonly TTerminalMessage[] = [...state.messages, ...state.liveTools];
 		const current: Set<number> = new Set<number>();
-		const toolIds: number[] = [];
+		const ordered: IMessageRow[] = [];
+		let rowsChanged: boolean = messages.length !== this.orderedRows.length;
 		for (const [index, message] of messages.entries()) {
 			current.add(message.id);
-			if (message.role === "tool") {
-				toolIds.push(message.id);
+			let row: IMessageRow | undefined = this.rows.get(message.id);
+			if (row === undefined) {
+				row = this.createRow(message);
+				this.rows.set(message.id, row);
+				this.updateRow(row);
+			} else if (row.message !== message) {
+				row.message = message;
+				this.updateRow(row);
+				rowsChanged = true;
 			}
 
-			const existing: IMessageRow | undefined = this.rows.get(message.id);
-			if (existing === undefined) {
-				const row: IMessageRow = this.createRow(message);
-				this.rows.set(message.id, row);
-				this.view.add(row.root, index + 1);
-				this.updateRow(row);
-			} else if (existing.message !== message) {
-				existing.message = message;
-				this.updateRow(existing);
-			}
+			ordered.push(row);
+			rowsChanged ||= row !== this.orderedRows[index];
 		}
 
 		for (const [id, row] of this.rows) {
 			if (!current.has(id)) {
 				this.rows.delete(id);
-				this.expanded.delete(id);
 				row.root.destroyRecursively();
 			}
 		}
 
-		this.toolIds = toolIds;
-		if (this.selected === undefined || !toolIds.includes(this.selected)) {
-			this.select(toolIds.at(-1));
+		// 模型常逐 token 更新正文，只有消息变化时才重排工具组
+		if (rowsChanged) {
+			this.orderedRows = ordered;
+			this.updateGroups();
 		}
 
 		if (state.streamingText !== this.lastStream) {
@@ -133,7 +197,33 @@ export class TerminalTranscript {
 			this.streamingRow.visible = state.streamingText !== undefined && state.streamingText !== "";
 		}
 
-		this.working.visible = state.streamingText === "" && state.liveTools.length === 0;
+		this.working.visible = state.streamingText === "" && !state.liveTools.some(isCalling);
+	}
+
+	/** 回到最新一行并重新跟随新增内容，已在底部时交回快捷键 */
+	public scrollToBottom(): boolean {
+		if (this.view.scrollTop >= this.view.scrollHeight - this.view.viewport.height) {
+			return false;
+		}
+
+		this.view.scrollTo(Infinity);
+		this.bottomLink.visible = false;
+		return true;
+	}
+
+	/** 优先收起选中的详情，其次收起可见条目中仍展开的详情 */
+	public closeDetails(): boolean {
+		const selected: TToolEntry | undefined = this.selected;
+		const group: IToolGroup | undefined = selected !== undefined && "message" in selected
+			? this.groupByRow.get(selected) : undefined;
+		const entry: TToolEntry | undefined = selected?.expanded === true
+			? selected : group ?? this.toolEntries.filter(hasOpenDetails).at(-1);
+		if (entry === undefined) {
+			return false;
+		}
+
+		this.toggle(entry);
+		return true;
 	}
 
 	/**
@@ -141,14 +231,13 @@ export class TerminalTranscript {
 	 * @param direction 负值选择前一项，正值选择后一项
 	 */
 	public selectTool(direction: -1 | 1): void {
-		const position: number = this.selected === undefined ? -1 : this.toolIds.indexOf(this.selected);
-		const selected: number | undefined = this.toolIds[Math.max(
-			0, Math.min(position + direction, this.toolIds.length - 1),
+		const position: number = this.selected === undefined ? -1 : this.toolEntries.indexOf(this.selected);
+		const selected: TToolEntry | undefined = this.toolEntries[Math.max(
+			0, Math.min(position + direction, this.toolEntries.length - 1),
 		)];
 		this.select(selected);
-		const row: IMessageRow | undefined = selected === undefined ? undefined : this.rows.get(selected);
-		if (row !== undefined) {
-			this.view.scrollChildIntoView(row.title);
+		if (selected !== undefined) {
+			this.view.scrollChildIntoView(selected.title);
 		}
 	}
 
@@ -161,36 +250,173 @@ export class TerminalTranscript {
 
 	/**
 	 * 选中对应工具并刷新旧高亮和新高亮
-	 * @param id 新的工具记录编号
+	 * @param entry 将接受键盘详情操作的标题
 	 */
-	private select(id: number | undefined): void {
-		if (id === this.selected) {
+	private select(entry: TToolEntry | undefined): void {
+		if (entry === this.selected) {
 			return;
 		}
 
-		const previous: number | undefined = this.selected;
-		this.selected = id;
+		const previous: TToolEntry | undefined = this.selected;
+		this.selected = entry;
 		this.updateTool(previous);
-		this.updateTool(id);
+		this.updateTool(entry);
 	}
 
 	/**
 	 * 切换详情显隐并保持标题留在可见区
-	 * @param id 要展开或折叠的工具编号
+	 * @param entry 要展开或折叠的工具或只读组
 	 */
-	private toggle(id: number): void {
-		const row: IMessageRow | undefined = this.rows.get(id);
-		if (row === undefined || row.message.role !== "tool") {
-			return;
+	private toggle(entry: TToolEntry): void {
+		this.select(entry);
+		this.view.scrollChildIntoView(entry.title, { align: "nearest" });
+		// 工具输出可比整个视口更长，先锚定标题再改变行高
+		const release: () => void = this.view.anchor(entry.title);
+		entry.expanded = !entry.expanded;
+		this.updateTool(entry);
+		if (!("message" in entry)) {
+			this.updateGroups();
 		}
 
-		this.select(id);
-		this.view.scrollChildIntoView(row.title, { align: "nearest" });
-		if (!this.expanded.delete(id)) {
-			this.expanded.add(id);
+		this.view.afterLayout(release);
+	}
+
+	/** 对连续的成功只读记录建立稳定组，并保留组内的独立详情 */
+	private updateGroups(): void {
+		const visibleTools: TToolEntry[] = [];
+		const groupByRow: Map<IMessageRow, IToolGroup> = new Map<IMessageRow, IToolGroup>();
+		const used: Set<number> = new Set<number>();
+		const nodes: Renderable[] = [];
+		let boundary: number = 0;
+		let group: IToolGroup | undefined;
+		for (const [index, row] of this.orderedRows.entries()) {
+			if (index >= boundary) {
+				boundary = index + 1;
+				group = undefined;
+				if (canGroup(row)) {
+					while (canGroup(this.orderedRows[boundary])) {
+						boundary++;
+					}
+				}
+
+				if (boundary - index >= 2) {
+					const id: number = row.message.id;
+					group = this.getGroup(id, this.orderedRows.slice(index, boundary));
+					used.add(id);
+					nodes.push(group.title);
+					visibleTools.push(group);
+				}
+			}
+
+			nodes.push(row.root);
+			if (group !== undefined) {
+				groupByRow.set(row, group);
+			}
+
+			if (this.groupByRow.has(row) !== (group !== undefined)) {
+				row.root.paddingLeft = group === undefined ? 0 : 2;
+			}
+
+			row.root.visible = group?.expanded ?? true;
+			if (row.root.visible && row.message.role === "tool") {
+				visibleTools.push(row);
+			}
 		}
 
-		this.updateRow(row);
+		for (const [id, previous] of this.groups) {
+			if (!used.has(id)) {
+				this.groups.delete(id);
+				previous.title.destroyRecursively();
+			}
+		}
+
+		this.groupByRow = groupByRow;
+		this.toolEntries = visibleTools;
+		this.placeRows(nodes);
+		if (this.selected === undefined || !visibleTools.includes(this.selected)) {
+			const containing: IToolGroup | undefined = this.selected !== undefined && "message" in this.selected
+				? groupByRow.get(this.selected) : undefined;
+			this.select(containing ?? visibleTools.at(-1));
+		}
+	}
+
+	/**
+	 * 复用每组的标题节点，以便后续成功工具加入时保持选中和展开状态
+	 * @param id 本组第一条工具的编号
+	 * @param members 属于本组的连续工具记录
+	 */
+	private getGroup(id: number, members: readonly IMessageRow[]): IToolGroup {
+		const current: IToolGroup | undefined = this.groups.get(id);
+		if (current !== undefined) {
+			if (current.count !== members.length) {
+				current.count = members.length;
+				this.updateTool(current);
+			}
+
+			return current;
+		}
+
+		const group: IToolGroup = {
+			title: new TextRenderable(this.context, {
+				id: `conversation-group-${String(id)}`, width: "100%", flexShrink: 0, wrapMode: "word", marginBottom: 1,
+				onMouseDown: this.clickGroup.bind(this, id),
+			}),
+			expanded: members.some(hasOpenDetails),
+			count: members.length,
+		};
+		this.groups.set(id, group);
+		this.updateTool(group);
+		return group;
+	}
+
+	/**
+	 * 在标题与流式预览之间放置变动的行，继续使用未变动的节点
+	 * @param nodes 对话消息和工具组标题的最新顺序
+	 */
+	private placeRows(nodes: readonly Renderable[]): void {
+		const present: Renderable[] = [...this.view.getChildren()];
+		for (const [index, node] of nodes.entries()) {
+			const position: number = index + 1;
+			const anchor: Renderable | undefined = present[position];
+			if (node !== anchor) {
+				this.view.insertBefore(node, anchor);
+				const former: number = present.indexOf(node, position + 1);
+				if (former !== -1) {
+					present.splice(former, 1);
+				}
+
+				present.splice(position, 0, node);
+			}
+		}
+	}
+
+	/**
+	 * 直接用鼠标展开一组只读工具
+	 * @param id 组首工具记录编号
+	 * @param event 当前鼠标事件
+	 */
+	private clickGroup(id: number, event: MouseEvent): void {
+		const group: IToolGroup | undefined = this.groups.get(id);
+		if (event.button === 0 && group !== undefined) {
+			event.stopPropagation();
+			this.toggle(group);
+		}
+	}
+
+	/** 只有已经离开最新位置时显示快速回到最新消息的入口 */
+	private updateBottomLink(): void {
+		this.bottomLink.visible = this.view.scrollTop < this.view.scrollHeight - this.view.viewport.height;
+	}
+
+	/**
+	 * 处理回到底部入口的直接点击
+	 * @param event 当前鼠标事件
+	 */
+	private clickBottomLink(event: MouseEvent): void {
+		if (event.button === 0) {
+			event.stopPropagation();
+			this.scrollToBottom();
+		}
 	}
 
 	/**
@@ -203,9 +429,10 @@ export class TerminalTranscript {
 		 * @param event 当前的鼠标事件
 		 */
 		const click: (event: MouseEvent) => void = (event: MouseEvent): void => {
-			if (event.button === 0) {
+			const row: IMessageRow | undefined = this.rows.get(message.id);
+			if (event.button === 0 && row !== undefined) {
 				event.stopPropagation();
-				this.toggle(message.id);
+				this.toggle(row);
 			}
 		};
 
@@ -220,24 +447,37 @@ export class TerminalTranscript {
 			attributes: TextAttributes.BOLD, wrapMode: "word", flexShrink: 0,
 			...(tool ? { width: "100%", onMouseDown: click } : { width: 2, height: 1 }),
 		});
-		const body: TextRenderable = new TextRenderable(this.context, {
-			wrapMode: "word", fg: user ? this.theme.promptText : this.theme.text,
-			...(tool ? { width: "100%", flexShrink: 0, marginLeft: 2 } : { flexGrow: 1, flexBasis: 0, minWidth: 0 }),
-		});
+		const body: TextRenderable | MarkdownRenderable = message.role === "assistant"
+			? new MarkdownRenderable(this.context, {
+					syntaxStyle: this.markdownStyle, fg: this.theme.text, flexGrow: 1, flexBasis: 0, minWidth: 0,
+				})
+			: new TextRenderable(this.context, {
+					wrapMode: "word", fg: user ? this.theme.promptText : this.theme.text,
+					...(tool ? { flexShrink: 0, marginLeft: 2 } : { flexGrow: 1, flexBasis: 0, minWidth: 0 }),
+				});
 		root.add(title);
 		root.add(body);
-		return { root, title, body, message };
+		return { root, title, body, message, expanded: false };
 	}
 
 	/**
-	 * 更新对应工具的标题和详情
-	 * @param id 要重绘的记录编号
+	 * 刷新工具或工具组的标题和详情
+	 * @param entry 要重绘的工具条目
 	 */
-	private updateTool(id: number | undefined): void {
-		const row: IMessageRow | undefined = id === undefined ? undefined : this.rows.get(id);
-		if (row !== undefined) {
-			this.updateRow(row);
+	private updateTool(entry: TToolEntry | undefined): void {
+		if (entry === undefined || entry.title.isDestroyed) {
+			return;
 		}
+
+		if ("message" in entry) {
+			this.updateRow(entry);
+			return;
+		}
+
+		const selected: boolean = this.selected === entry;
+		entry.title.attributes = TextAttributes.BOLD | (selected ? TextAttributes.UNDERLINE : 0);
+		entry.title.fg = selected ? this.theme.accent : this.theme.muted;
+		entry.title.content = `${entry.expanded ? "▾" : "▸"} ${String(entry.count)} 项只读操作`;
 	}
 
 	/**
@@ -247,10 +487,12 @@ export class TerminalTranscript {
 	private updateRow(row: IMessageRow): void {
 		const { message }: IMessageRow = row;
 		if (message.role === "tool") {
-			const expanded: boolean = this.expanded.has(message.id);
-			const selected: boolean = this.selected === message.id;
+			const expanded: boolean = row.expanded;
+			const selected: boolean = this.selected === row;
+			row.title.attributes = TextAttributes.BOLD | (selected ? TextAttributes.UNDERLINE : 0);
 			row.title.fg = message.status === "失败" ? this.theme.error : selected ? this.theme.accent : this.theme.muted;
-			row.title.content = `${expanded ? "↳" : "•"} ${safeTerminalText(message.name)} · ${message.status}`;
+			const exit: string = message.exitCode === undefined ? "" : ` (退出码 ${String(message.exitCode)})`;
+			row.title.content = `${expanded ? "↳" : "•"} ${safeTerminalText(message.name)} · ${message.status}${exit}`;
 			row.body.visible = expanded;
 			if (expanded) {
 				const detail: string = message.detail === undefined

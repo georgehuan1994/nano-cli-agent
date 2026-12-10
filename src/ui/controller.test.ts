@@ -73,8 +73,11 @@ function resolvePath(request: IResolvePathRequest): Promise<TResolvedPath> {
  * 创建会留存启动范围的本地假后端
  * @param launches 用于断言只有批准的请求会实际启动
  * @param terminal 需要模拟输入队列时使用的 PTY 进程
+ * @param exitCode 短命令实际报告给作业管理器的退出码
  */
-function createBackend(launches: ILaunchRequest[], terminal?: IRunningProcess): IExecutionBackend {
+function createBackend(
+	launches: ILaunchRequest[], terminal?: IRunningProcess, exitCode: number = 0,
+): IExecutionBackend {
 	/**
 	 * 启动短命令并返回一段有效的工具输出
 	 * @param request 已经由执行会话确认的启动参数
@@ -92,7 +95,7 @@ function createBackend(launches: ILaunchRequest[], terminal?: IRunningProcess): 
 		return Promise.resolve({
 			status: "started",
 			process: {
-				exited: Promise.resolve<TBackendExit>({ status: "exited", exitCode: 0 }),
+				exited: Promise.resolve<TBackendExit>({ status: "exited", exitCode }),
 				writeStdin: done, closeStdin: done, stop: done,
 			},
 		});
@@ -263,6 +266,10 @@ async function approveRealToolTurn(context: TestContext): Promise<void> {
 		const finished: ITerminalState = controller.snapshot();
 		assert.equal(finished.scope, "workspace");
 		assert.equal(finished.messages.at(-1)?.role, "assistant");
+		const started: ITerminalState["messages"][number] | undefined = finished.messages.at(-2);
+		assert.ok(started?.role === "tool");
+		assert.equal(started.status, "已启动");
+		assert.equal(started.exitCode, undefined);
 		const job: ITerminalState["jobs"][number] | undefined = finished.jobs.at(0);
 		assert.ok(job);
 		const terminal: IExecutionTerminal | undefined = controller.attachTerminal(job.sessionId, ignoreTerminalOutput);
@@ -287,6 +294,9 @@ async function approveRealToolTurn(context: TestContext): Promise<void> {
 		assert.equal(launches.length, 1);
 		assert.equal(controller.snapshot().approval, undefined);
 		assert.equal(controller.snapshot().messages.at(-1)?.role, "cancelled");
+		const unresolved: ITerminalState["messages"][number] | undefined = controller.snapshot().messages.at(-2);
+		assert.ok(unresolved?.role === "tool");
+		assert.equal(unresolved.status, "待核实");
 
 		await controller.submit("后续对话");
 		assert.equal(requests.length, 4);
@@ -306,6 +316,48 @@ async function approveRealToolTurn(context: TestContext): Promise<void> {
 		process.chdir(original);
 		rmSync(join(directory, ".nano-cli-agent-history.jsonl"), { force: true });
 		rmdirSync(directory);
+	}
+}
+
+/**
+ * 用真实 SDK 调用和假后端退出码核对成功和失败的命令标题
+ * @param context 用于恢复网关替身的测试上下文
+ */
+async function commandOutcomes(context: TestContext): Promise<void> {
+	const original: string = process.cwd();
+	const directory: string = mkdtempSync(join(tmpdir(), "nano-command-outcomes-"));
+	let requests: number = 0;
+
+	/** 让 SDK 正常收到每次工具结果并继续返回助手答复 */
+	function mockFetch(): Promise<Response> {
+		requests++;
+		return Promise.resolve(requests % 2 === 0 ? streamCompletion({ content: "步骤结束" }, "stop") : streamCompletion({
+			tool_calls: [{
+				index: 0, id: `command-${String(requests)}`, type: "function",
+				function: { name: "execCommand", arguments: "{\"command\":\"verify\",\"description\":\"验证\"}" },
+			}],
+		}, "tool_calls"));
+	}
+
+	context.mock.method(globalThis, "fetch", mockFetch);
+	process.chdir(directory);
+	try {
+		for (const [code, status] of [[0, "通过"], [7, "失败"]] as const) {
+			const controller: TerminalController =
+				new TerminalController(config, directory, "workspace", createBackend([], undefined, code));
+			try {
+				await controller.submit("验证步骤");
+				const result: ITerminalState["messages"][number] | undefined = controller.snapshot().messages.at(-2);
+				assert.ok(result?.role === "tool");
+				assert.equal(result.status, status);
+				assert.equal(result.exitCode, code);
+			} finally {
+				await controller.close();
+			}
+		}
+	} finally {
+		process.chdir(original);
+		rmSync(directory, { recursive: true, force: true });
 	}
 }
 
@@ -353,5 +405,6 @@ async function reportWriteScope(): Promise<void> {
 
 void test("ApprovalBroker 展示完整补丁并拒绝已取消或用过的审批 ID", approvalsAreBoundToCurrentRequest);
 void test("TerminalController 只执行获准的 host 工具，取消审批后恢复且不补发 PTY 输入", approveRealToolTurn);
+void test("TerminalController 按 execCommand 的退出码显示通过或失败", commandOutcomes);
 void test("TerminalController 在本地处理 /permissions workspace 和 quit", handleLocalActions);
 void test("TerminalController 的无参 /permissions 报告当前写入范围且不影响撤权命令", reportWriteScope);

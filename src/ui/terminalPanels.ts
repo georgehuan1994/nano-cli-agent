@@ -9,45 +9,14 @@ import {
 } from "@opentui/core";
 
 import type { ITerminalState } from "./controller.js";
+import { commandNames, terminalCommands } from "./terminalCommands.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
 import { safeTerminalText } from "./terminalTranscript.js";
 
-/** 首页、帮助与命令菜单共用已实现的命令说明 */
-export type TTerminalCommand = "/help" | "/status" | "/permissions" | "/home" | "/exit";
-export const terminalCommands: Readonly<Record<TTerminalCommand, string>> = {
-	"/help": "show keyboard shortcuts",
-	"/status": "show current session configuration and token usage",
-	"/permissions": "view or change what nca is allowed to do",
-	"/home": "go to the start of the conversation",
-	"/exit": "exit nca",
-};
-
 export type TGuidePage = "help" | "status";
-const commandNames: readonly TTerminalCommand[] = Object.keys(terminalCommands) as TTerminalCommand[];
 const versionField: unknown = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
 const version: string = versionField instanceof Object && "version" in versionField
 	&& typeof versionField.version === "string" ? ` (v${versionField.version})` : "";
-
-/**
- * 判断编辑内容是否可补全为本地命令
- * @param input 当前草稿原文
- */
-export function commandMatches(input: string): TTerminalCommand[] {
-	if (!/^\/[a-z]*$/iu.test(input)) {
-		return [];
-	}
-
-	const prefix: string = input.toLowerCase();
-	/**
-	 * 保留匹配当前前缀的命令
-	 * @param name 命令的规范名称
-	 */
-	function matches(name: TTerminalCommand): boolean {
-		return name.startsWith(prefix);
-	}
-
-	return commandNames.filter(matches);
-}
 
 /**
  * 使用终端原生路径分隔符将主目录缩写为 ~
@@ -79,6 +48,7 @@ export class TerminalGuide {
 	private readonly content: BoxRenderable;
 	private readonly title: TextRenderable;
 	private readonly columns: BoxRenderable;
+	private readonly commands: TextRenderable;
 	private readonly status: TextRenderable;
 	private page: TGuidePage | undefined;
 	private statusText: string = "";
@@ -107,7 +77,10 @@ export class TerminalGuide {
 		const groups: readonly string[][] = [
 			["Compose", "/            Commands", "Shift+Enter  New line", "↑ / ↓        Input history"],
 			["Session", "Enter   Send message", "Esc     Interrupt", "Ctrl+C  Quit", "F6 / F7  Switch terminal or job"],
-			["Transcript", "PgUp / PgDn    Scroll", "Alt+↑ / Alt+↓  Select tool record", "Alt+Enter      Toggle details"],
+			[
+				"Transcript", "PgUp / PgDn    Scroll", "Ctrl+End       Go to latest", "Alt+↑ / Alt+↓  Select tool record",
+				"Alt+Enter      Toggle details",
+			],
 		];
 		for (const [heading, ...keys] of groups) {
 			this.columns.add(new TextRenderable(context, {
@@ -116,11 +89,21 @@ export class TerminalGuide {
 			}));
 		}
 
+		const descriptions: string[] = [];
+		for (const name of commandNames) {
+			descriptions.push(`${name.padEnd(14)}${terminalCommands[name].description}`);
+		}
+
+		this.commands = new TextRenderable(context, {
+			width: "100%", flexShrink: 0, wrapMode: "word", marginTop: 1, fg: theme.text,
+			content: t`${bold("Commands")}\n${descriptions.join("\n")}`,
+		});
 		this.status = new TextRenderable(context, {
 			width: "100%", flexShrink: 0, wrapMode: "word", fg: theme.muted,
 		});
 		this.content.add(this.title);
 		this.content.add(this.columns);
+		this.content.add(this.commands);
 		this.content.add(this.status);
 		this.view.add(this.content);
 	}
@@ -133,7 +116,7 @@ export class TerminalGuide {
 	public resize(width: number, height: number): void {
 		this.columns.flexDirection = width >= 90 ? "row" : "column";
 		this.columns.gap = width >= 90 ? 3 : 1;
-		this.rows = width >= 90 ? 9 : 19;
+		this.rows = width >= 90 ? 17 : 28;
 		this.height = height;
 		this.resizePanel();
 	}
@@ -150,6 +133,7 @@ export class TerminalGuide {
 			this.page = page;
 			this.title.content = t`${bold(page === "help" ? "Keyboard shortcuts" : "Session status")}`;
 			this.columns.visible = page === "help";
+			this.commands.visible = page === "help";
 			this.status.visible = page === "status";
 			this.resizePanel();
 			this.view.scrollTo(0);
@@ -159,6 +143,7 @@ export class TerminalGuide {
 			const details: string = safeTerminalText([
 				`Model:       ${state.model}${state.reasoningEffort === undefined ? "" : ` (${state.reasoningEffort})`}`,
 				`Directory:   ${state.workspaceRoot}`,
+				`AGENTS.md:   ${state.projectInstructions}`,
 				`Permissions: ${state.scope}${state.executionAvailable ? "" : " (local execution unavailable)"}`,
 				`Context:     ${state.contextWindow === undefined ? "not configured" : String(state.contextWindow)}`,
 				...(usage === "" ? [] : [usage]),

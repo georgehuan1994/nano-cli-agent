@@ -155,7 +155,7 @@ function buildDebugCopy(repo, launch, installation) {
 	// 编译器从快照所在的外部目录解析依赖，源码映射仍指向开发者的仓库
 	cpSync(join(repo, "src"), join(launch, "src"), { recursive: true });
 	cpSync(join(repo, "evals", "data"), join(launch, "evals", "data"), { recursive: true });
-	for (const name of ["tsconfig.json", "tsconfig.build.json"]) {
+	for (const name of ["package.json", "tsconfig.json", "tsconfig.build.json"]) {
 		copyFileSync(join(repo, name), join(launch, name));
 	}
 

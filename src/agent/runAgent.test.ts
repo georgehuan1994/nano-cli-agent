@@ -8,6 +8,7 @@ import { traceTurn } from "../laminar.js";
 import type { IOpenAIConfig } from "../types.js";
 import { type HistoryTurn, SessionHistory } from "./context/sessionHistory.js";
 import { type IRunResult, runAgent, type TToolEvent } from "./runAgent.js";
+import type { IProjectInstructions } from "./system/projectInstructions.js";
 
 const config: IOpenAIConfig = {
 	baseURL: "https://gateway.example.com/v1",
@@ -342,6 +343,9 @@ function recordCommand(session: SessionHistory, quote: string, expected: string)
 async function recoverAfterCompaction(context: TestContext): Promise<void> {
 	const session: SessionHistory = new SessionHistory();
 	const limited: IOpenAIConfig = { ...config, contextWindow: 8_000 };
+	const projectInstructions: IProjectInstructions = {
+		path: "AGENTS.md", text: "测试名称采用中文并保留 API 名称\n",
+	};
 	const quote: string = "校验规约：输出时保留原始徽标 🧪";
 	const prefix: string = "Expected:🔬";
 	const expected: string = `${prefix} actual:🧬`;
@@ -418,6 +422,8 @@ async function recoverAfterCompaction(context: TestContext): Promise<void> {
 		const body: IChatRequest = await request.json() as IChatRequest;
 		if (body.stream === true) {
 			assert.equal(rejectSummary, false);
+			assert.equal(body.messages[0]?.role, "system");
+			assert.ok(String(body.messages[0].content).endsWith(projectInstructions.text));
 			return recalling ? recallResponse(body) : streamCompletion({ role: "assistant", content: filler }, "stop");
 		}
 
@@ -436,25 +442,45 @@ async function recoverAfterCompaction(context: TestContext): Promise<void> {
 
 	context.mock.method(globalThis, "fetch", mockFetch);
 	// 先用宽松预算写入完整历史，再让小窗口通过同一个网关生成摘要
-	await runAgent(config, session, "继续分析", { onToken });
+	await runAgent(config, session, "继续分析", { onToken, projectInstructions });
 	const beforeFailure: HistoryTurn = session.begin([]);
 	rejectSummary = true;
-	await assert.rejects(runAgent(limited, session, "这轮摘要应失败", { onToken }), /摘要/);
+	await assert.rejects(runAgent(limited, session, "这轮摘要应失败", { onToken, projectInstructions }), /摘要/);
 	const afterFailure: HistoryTurn = session.begin([]);
 	assert.deepEqual(afterFailure.entries, beforeFailure.entries);
 	assert.deepEqual(afterFailure.checkpoint, beforeFailure.checkpoint);
 	rejectSummary = false;
 	for (let iteration: number = 0; iteration < 4; iteration++) {
 		currentInput = `记录第 ${String(iteration)} 轮分析`;
-		await runAgent(limited, session, currentInput, { onToken });
+		await runAgent(limited, session, currentInput, { onToken, projectInstructions });
 	}
 
 	recalling = true;
 	currentInput = "最早的约束原话和当时断言的期望值、实际值分别是什么？";
-	const answer: IRunResult = await runAgent(limited, session, currentInput, { onToken });
+	const answer: IRunResult = await runAgent(limited, session, currentInput, { onToken, projectInstructions });
 	assert.ok(summaryTurns.size >= 2);
 	assert.equal(answer.text, expected);
 	assert.equal(recallSteps, 4);
+}
+
+/**
+ * 验证 AGENTS.md 本身超出预算时，主模型和摘要均不发请求
+ * @param context 拦截网关调用的测试上下文
+ */
+async function rejectOversizedInstructions(context: TestContext): Promise<void> {
+	/** 记录意外发出的网关请求 */
+	function unexpectedRequest(): Response {
+		return new Response("意外的请求", { status: 400 });
+	}
+
+	const mock: ReturnType<typeof context.mock.method> = context.mock.method(globalThis, "fetch", unexpectedRequest);
+	const configWithWindow: IOpenAIConfig = { ...config, contextWindow: 8_000 };
+	const projectInstructions: IProjectInstructions = { path: "AGENTS.md", text: " project".repeat(8_000) };
+	const tokens: string[] = [];
+	await assert.rejects(runAgent(configWithWindow, messages, {
+		onToken: tokens.push.bind(tokens), projectInstructions,
+	}), /系统提示.*超过输入预算/u);
+	assert.equal(mock.mock.callCount(), 0);
 }
 
 interface IObservedSpan {
@@ -549,5 +575,6 @@ void test("runAgent 将 webSearch 的版本和 URL 交回模型生成流式答�
 void test("runAgent 保留 webSearch 调用顺序和第二条 URL 供下一轮直接追问", followUpOnSearch);
 void test("runAgent 在 webSearch 返回 HTTP 401 后转发鉴权错误并继续答复", explainUnauthorizedSearch);
 void test("runAgent 在 webSearch 期间取消时中止本轮请求", cancelDuringSearch);
-void test("runAgent 连续压缩后能回查用户原话并通过 readHistoryItem 分页核对旧命令日志", recoverAfterCompaction);
+void test("runAgent 压缩后保留 AGENTS.md 并可通过 readHistoryItem 找回旧日志", recoverAfterCompaction);
+void test("runAgent 将 AGENTS.md 计入预算并拦截超限的 Chat Completions 请求", rejectOversizedInstructions);
 void test("Laminar 保留模型步骤统计，工具结果只交回模型且失败原文不进追踪", traceWithoutPayloads);

@@ -1,3 +1,5 @@
+import type { IProjectInstructions } from "./projectInstructions.js";
+
 export const SYSTEM_PROMPT: string = [
 	"Answer in the user's language.",
 	"Explain technical concepts with specific examples when they help, and state when you are unsure.",
@@ -16,6 +18,18 @@ export const INTERACTIVE_SYSTEM_PROMPT: string = [
 	"When local file tools are available, use listFiles to inspect directory structure, "
 		+ "readFile to read files, and searchFiles for literal text searches.",
 ].join(" ");
+
+/**
+ * 将本轮项目规则附在交互提示之后，不把规则写进会话历史
+ * @param instructions 本轮固定的根级规则快照
+ */
+export function buildInteractiveSystemPrompt(instructions: IProjectInstructions | undefined): string {
+	if (instructions === undefined || instructions.text.trim() === "") {
+		return INTERACTIVE_SYSTEM_PROMPT;
+	}
+
+	return `${INTERACTIVE_SYSTEM_PROMPT}\n\nProject instructions (AGENTS.md):\n${instructions.text}`;
+}
 
 export const SUMMARY_SYSTEM_PROMPT: string = [
 	"Write a concise rolling conversation summary so the current task can continue.",

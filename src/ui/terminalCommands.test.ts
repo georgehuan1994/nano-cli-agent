@@ -1,0 +1,17 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { commandMatches, parseTerminalCommand } from "./terminalCommands.js";
+
+/** 命令名忽略大小写，参数中的大小写和空白仍可由命令处理器使用 */
+function parseNamesAndArguments(): void {
+	assert.deepEqual(commandMatches("/PERM"), ["/permissions"]);
+	assert.deepEqual(parseTerminalCommand(" /PerMISSIONS \"Some Path\"\nSecond "), {
+		action: "permissions", argumentsText: "\"Some Path\"\nSecond ",
+	});
+	assert.deepEqual(parseTerminalCommand("QuIt  "), { action: "exit", argumentsText: "" });
+	assert.equal(parseTerminalCommand("/STATUS unexpected"), undefined);
+	assert.equal(parseTerminalCommand("/constructor"), undefined);
+}
+
+void test("parseTerminalCommand 匹配本地命令和别名并保留 arguments 原文", parseNamesAndArguments);

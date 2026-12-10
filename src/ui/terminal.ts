@@ -9,11 +9,11 @@ import {
 import type { ITokenUsageInfo } from "../types.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
 import type { ITerminalState, TerminalController } from "./controller.js";
-import { TerminalPane } from "./terminalPane.js";
 import {
-	commandMatches, displayDirectory, sessionHeader, terminalCommands, TerminalGuide, type TGuidePage,
-	type TTerminalCommand,
-} from "./terminalPanels.js";
+	commandMatches, commandNames, parseTerminalCommand, terminalCommands, type TTerminalAction, type TTerminalCommand,
+} from "./terminalCommands.js";
+import { TerminalPane } from "./terminalPane.js";
+import { displayDirectory, sessionHeader, TerminalGuide, type TGuidePage } from "./terminalPanels.js";
 import { type ITerminalTheme, readTerminalTheme, terminalTheme } from "./terminalTheme.js";
 import { safeTerminalText, TerminalTranscript } from "./terminalTranscript.js";
 
@@ -183,7 +183,7 @@ class TerminalView {
 			backgroundColor: theme.background,
 			visible: false,
 		});
-		for (const name of Object.keys(terminalCommands)) {
+		for (const name of commandNames) {
 			const row: TextRenderable = new TextRenderable(context, {
 				id: `suggest-${name}`, height: 1, flexShrink: 0, truncate: true,
 			});
@@ -194,7 +194,7 @@ class TerminalView {
 		this.footer = new TextRenderable(context, {
 			id: "session-status", fg: theme.muted, wrapMode: "word", flexShrink: 0, maxHeight: 5, marginX: 2,
 		});
-		this.layout.add(this.transcript.view);
+		this.layout.add(this.transcript.root);
 		this.layout.add(this.terminal.view);
 		this.layout.add(this.guide.view);
 		this.layout.add(this.commandMenu);
@@ -395,12 +395,12 @@ class TerminalView {
 			row.visible = name !== undefined;
 			if (name !== undefined) {
 				const selected: boolean = index === this.commandIndex;
-				const command: string = name;
-				const padding: string = " ".repeat(Math.max(2, 14 - command.length));
+				const padding: string = " ".repeat(Math.max(2, 14 - name.length));
+				const description: string = terminalCommands[name].description;
 				if (selected) {
-					row.content = `› ${command}${padding}${terminalCommands[name]}`;
+					row.content = `› ${name}${padding}${description}`;
 				} else {
-					row.content = t`  ${bold(command)}${padding}${dim(terminalCommands[name])}`;
+					row.content = t`  ${bold(name)}${padding}${dim(description)}`;
 				}
 
 				row.attributes = selected ? this.theme.selectionAttributes : 0;
@@ -424,27 +424,28 @@ class TerminalView {
 	/** 保留忙碌期间的草稿，除非用户提交的是本地指令 */
 	private submitDraft(): void {
 		const draft: string = this.editor.plainText;
-		const prompt: string = draft.trim();
-		const name: string = prompt.toLowerCase();
-		const local: boolean = /^(?:(?:\/exit|exit|quit)$|\/permissions(?:\s|$))/iu.test(prompt);
 		const state: ITerminalState = this.controller.snapshot();
-		if (prompt.length === 0 || state.approval !== undefined) {
+		if (draft.trim() === "" || state.approval !== undefined) {
 			return;
 		}
 
-		if (name === "/home" || name === "/help" || name === "/status") {
+		const command: ReturnType<typeof parseTerminalCommand> = parseTerminalCommand(draft);
+		const action: TTerminalAction | undefined = command?.action;
+		if (action === "home" || action === "help" || action === "status") {
 			this.editor.setText("");
 			this.updateDraft();
-			this.guidePage = name === "/home" ? undefined : name === "/help" ? "help" : "status";
-			if (name === "/home") {
+			this.guidePage = action === "home" ? undefined : action;
+			if (action === "home") {
 				this.transcript.view.scrollTo(0);
+			} else if (action === "status") {
+				void this.controller.submit(draft);
 			}
 
 			this.refresh();
 			return;
 		}
 
-		if (state.streamingText !== undefined && !local) {
+		if (state.streamingText !== undefined && command === undefined) {
 			return;
 		}
 
@@ -536,6 +537,28 @@ class TerminalView {
 	}
 
 	/**
+	 * 先收起仍可见的面板或详情，再允许下一次 Esc 取消轮次
+	 * @param busy 当前是否有可取消的模型轮次
+	 */
+	private handleEscape(busy: boolean): boolean {
+		if (this.guidePage !== undefined) {
+			this.guidePage = undefined;
+			this.refresh();
+			return true;
+		}
+
+		if (this.transcript.closeDetails()) {
+			return true;
+		}
+
+		if (busy) {
+			this.controller.cancelTurn();
+		}
+
+		return busy;
+	}
+
+	/**
 	 * 先处理应用快捷键，再把普通按键交给当前焦点组件
 	 * @param key 终端解析的按键
 	 */
@@ -584,19 +607,18 @@ class TerminalView {
 			consume(key);
 			this.guidePage = this.guidePage === "help" ? undefined : "help";
 			this.refresh();
-		} else if (key.name === "escape" && this.guidePage !== undefined) {
-			consume(key);
-			this.guidePage = undefined;
-			this.refresh();
-		} else if (key.name === "escape" && state.streamingText !== undefined) {
-			consume(key);
-			this.controller.cancelTurn();
+		} else if (key.name === "escape") {
+			if (this.handleEscape(state.streamingText !== undefined)) {
+				consume(key);
+			}
 		} else if ((key.meta || key.option) && (key.name === "up" || key.name === "down")) {
 			consume(key);
 			this.transcript.selectTool(key.name === "up" ? -1 : 1);
 		} else if ((key.meta || key.option) && key.name === "return") {
 			consume(key);
 			this.transcript.toggleSelected();
+		} else if (key.ctrl && key.name === "end" && this.transcript.scrollToBottom()) {
+			consume(key);
 		} else if (key.name === "pageup" || key.name === "pagedown") {
 			consume(key);
 			const activeView: ScrollBoxRenderable = this.guide.view.visible ? this.guide.view : this.transcript.view;

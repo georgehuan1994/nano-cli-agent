@@ -200,6 +200,7 @@ export class ContextWindow {
 	private readonly tools: ToolSet;
 	private readonly model: LanguageModel;
 	private readonly turn: HistoryTurn;
+	private readonly systemPrompt: string;
 	private readonly signal: AbortSignal | undefined;
 	private readonly onSummaryUsage: ((usage: LanguageModelUsage) => void) | undefined;
 	private state: IHistoryCheckpoint;
@@ -216,15 +217,18 @@ export class ContextWindow {
 	 * @param turn 本轮事务中的完整会话档案
 	 * @param abortSignal 用户取消本轮请求时中止摘要
 	 * @param onSummaryUsage 获得摘要请求的实际用量后通知调用方
+	 * @param systemPrompt 主模型本轮固定的完整系统提示
 	 */
 	public constructor(
 		config: IOpenAIConfig, tools: ToolSet, model: LanguageModel, turn: HistoryTurn,
 		abortSignal?: AbortSignal, onSummaryUsage?: (usage: LanguageModelUsage) => void,
+		systemPrompt: string = INTERACTIVE_SYSTEM_PROMPT,
 	) {
 		this.config = config;
 		this.tools = tools;
 		this.model = model;
 		this.turn = turn;
+		this.systemPrompt = systemPrompt;
 		this.signal = abortSignal;
 		this.onSummaryUsage = onSummaryUsage;
 		this.state = turn.checkpoint;
@@ -366,7 +370,7 @@ export class ContextWindow {
 		// 主对话的系统提示和工具声明每一步都要发送，但它们的 token 开销只需计算一次
 		if (this.encoding === undefined) {
 			this.encoding = await loadEncoding(this.config.modelName);
-			this.fixedTokens = this.weight({ role: "system", content: INTERACTIVE_SYSTEM_PROMPT }, this.encoding)
+			this.fixedTokens = this.weight({ role: "system", content: this.systemPrompt }, this.encoding)
 				+ this.encoding.countTokens(describeTools(this.tools), TEXT_OPTIONS) + 4;
 		}
 

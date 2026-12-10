@@ -16,7 +16,8 @@ import { ContextWindow, ContextWindowError } from "./context/contextWindow.js";
 import { type HistoryTurn, SessionHistory } from "./context/sessionHistory.js";
 import type { ExecutionSession } from "./execution/session.js";
 import { filterCompatibleMessages } from "./system/filterMessages.js";
-import { INTERACTIVE_SYSTEM_PROMPT } from "./system/prompt.js";
+import type { IProjectInstructions } from "./system/projectInstructions.js";
+import { buildInteractiveSystemPrompt } from "./system/prompt.js";
 import { createTools } from "./tools/registry.js";
 
 /** 工具调用及其执行结果或错误 */
@@ -31,6 +32,8 @@ interface IRunOptions {
 	abortSignal?: AbortSignal;
 	/** 同一 CLI 会话中跨轮持有的本地作业及权限 */
 	executionSession?: ExecutionSession;
+	/** 在本轮开始时读取并固定的项目规则 */
+	projectInstructions?: IProjectInstructions;
 }
 
 export interface IRunResult {
@@ -119,7 +122,9 @@ export async function runAgent(
 
 		// 历史工具从 turn 回查原始记录；ContextWindow 只决定这一次请求要发哪些消息
 		const tools: ToolSet = createTools(config.apiKey, turn, pageLimit, options.executionSession);
-		const context: ContextWindow = new ContextWindow(config, tools, model, turn, abortSignal, recordUsage);
+		const systemPrompt: string = buildInteractiveSystemPrompt(options.projectInstructions);
+		const context: ContextWindow = new ContextWindow(config, tools, model, turn,
+			abortSignal, recordUsage, systemPrompt);
 
 		// 开始循环处理每一步模型请求
 		for (;;) {
@@ -137,7 +142,7 @@ export async function runAgent(
 			let stepUsage: LanguageModelUsage;
 			try {
 				result = streamText({
-					model, system: INTERACTIVE_SYSTEM_PROMPT, messages, tools, abortSignal, onError: handleStreamError,
+					model, system: systemPrompt, messages, tools, abortSignal, onError: handleStreamError,
 				});
 				// 流事件用于实时显示，等该步骤结束后才把完整的消息存入历史
 				for await (const part of result.fullStream) {

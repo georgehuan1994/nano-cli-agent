@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -273,8 +274,10 @@ async function interactiveConpty(bin?: string): Promise<void> {
 		if (bin !== undefined) {
 			const sentinel: string = join(scratch, "outside.txt");
 			await writeFile(sentinel, "workspace fixture", "utf8");
+			const workspaceStart: number = offset();
 			await press("check workspace\r");
-			await waitFor("workspace-job-exited-0");
+			// ConPTY 只输出变化的单元格，开头可能与上一帧的 Working 共用字母
+			await waitFor("-job-exited-0", workspaceStart);
 			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "written in workspace");
 			assert.equal(await readFile(sentinel, "utf8"), "workspace fixture");
 			const denyStart: number = offset();
@@ -341,6 +344,111 @@ async function interactiveInstalledConpty(): Promise<void> {
 	assert.ok(hasConpty, "安装包 E2E 需要 Windows x64 和测试启动器");
 	assert.ok(installedBin !== undefined && installedBin.endsWith(".cmd"), "需要安装生成的 nano-cli-agent.cmd");
 	await interactiveConpty(await realpath(installedBin));
+}
+
+/** 验证从 Git 子目录启动时状态面板和回环网关使用同一份根级规则 */
+async function projectRulesConpty(): Promise<void> {
+	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nca-rules-"));
+	const repository: string = join(scratch, "checkout");
+	const workspace: string = join(repository, "execution-child");
+	const rulesPath: string = join(repository, "AGENTS.md");
+	const rootMarker: string = "从工作树根加载的规则 NCA-M1A";
+	const updatedMarker: string = "下一轮自动加载的新规则 NCA-UPDATED";
+	const childMarker: string = "忽略子目录的规则 NCA-CHILD";
+	const requests: IChatBody[] = [];
+
+	/**
+	 * 仅捕获角色和内容，结束真实 CLI 发出的 Chat Completions 请求
+	 * @param request 本地网关请求
+	 * @param response 提供确定性答复的 SSE 响应
+	 */
+	async function respond(request: IncomingMessage, response: ServerResponse): Promise<void> {
+		requests.push(await readChat(request));
+		sendChat(response, { role: "assistant", content: `m1a-rules-replied-${String(requests.length)}` }, true);
+	}
+
+	/**
+	 * 在回环请求解析失败时结束连接
+	 * @param request 本地网关请求
+	 * @param response 对应的 SSE 响应
+	 */
+	function handle(request: IncomingMessage, response: ServerResponse): void {
+		/** 终止无法完成的响应 */
+		function fail(): void {
+			response.destroy();
+		}
+
+		void respond(request, response).catch(fail);
+	}
+
+	const server: Server = createServer(handle);
+	let active: IConpty | undefined;
+	try {
+		await mkdir(workspace, { recursive: true });
+		execFileSync("git", ["init", "--quiet"], { cwd: repository, stdio: "ignore", windowsHide: true });
+		await Promise.all([
+			writeFile(rulesPath, `${rootMarker}\n`, "utf8"),
+			writeFile(join(workspace, "AGENTS.md"), `${childMarker}\n`, "utf8"),
+		]);
+
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address: ReturnType<Server["address"]> = server.address();
+		const port: number | undefined = typeof address === "object" ? address?.port : undefined;
+		assert.ok(port !== undefined);
+		active = await startConpty(invocation(workspace, scratch, port));
+		await active.waitFor("Ask nca to do anything", 0, 20_000);
+
+		// 保证状态面板能在一行内输出完整的规则路径，避免把软换行当成路径不匹配
+		assert.ok(active.job.resizeTerminal !== undefined);
+		await active.job.resizeTerminal(Math.max(120, rulesPath.length + 30), 32, AbortSignal.timeout(2_000));
+		const statusStart: number = active.offset();
+		await active.press("/status\r");
+		await active.waitFor("Session status", statusStart);
+		await active.waitFor(workspace, statusStart);
+		await active.waitFor(rulesPath, statusStart);
+		assert.equal(requests.length, 0);
+
+		const closeStatus: number = active.offset();
+		await active.press("\u001b");
+		await active.waitFor("for shortcuts", closeStatus);
+		const requestStart: number = active.offset();
+		await active.press("m1a-rules-check\r");
+		await active.waitFor("m1a-rules-replied-1", requestStart);
+		await active.waitFor("for shortcuts", requestStart);
+		assert.equal(requests.length, 1);
+		const messages: IChatMessage[] = requests[0]?.messages ?? [];
+		assert.equal(messages.at(-1)?.content, "m1a-rules-check");
+		assert.equal(messages[0]?.role, "system");
+		assert.equal(messages[0].content?.includes(rootMarker), true);
+		assert.ok(!JSON.stringify(messages).includes(childMarker));
+
+		// 在同一进程内修改文件，确保下一轮重新读取规则而非沿用上一轮的内容
+		await writeFile(rulesPath, `${updatedMarker}\n`, "utf8");
+		const followupStart: number = active.offset();
+		await active.press("m1a-rules-refresh\r");
+		await active.waitFor("m1a-rules-replied-2", followupStart);
+		assert.equal(requests.length, 2);
+		const followup: IChatMessage[] = requests[1]?.messages ?? [];
+		assert.equal(followup.at(-1)?.content, "m1a-rules-refresh");
+		assert.equal(followup[0]?.role, "system");
+		assert.equal(followup[0].content?.includes(updatedMarker), true);
+		const payload: string = JSON.stringify(followup);
+		assert.ok(!payload.includes(rootMarker));
+		assert.ok(!payload.includes(childMarker));
+		await active.press("\u0003");
+		assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+	} finally {
+		try {
+			await active?.job.stop();
+		} finally {
+			server.closeAllConnections();
+			server.close();
+			if (await realpath(scratch) === scratch) {
+				await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+			}
+		}
+	}
 }
 
 type TSelfDevelopmentCase = "complete" | "before-result" | "after-result";
@@ -526,6 +634,8 @@ if (installedBin === undefined) {
 	void test("OpenTUI 在真实 ConPTY 上取消、批准、输入并撤销宿主作业",
 		{ skip: !hasConpty }, interactiveSourceConpty);
 	const fixtureOptions: { skip: boolean; timeout: number } = { skip: !hasConpty, timeout: 65_000 };
+	void test("M1a ConPTY 从 Git 子目录显示并逐轮加载根级 AGENTS.md",
+		fixtureOptions, projectRulesConpty);
 	void test("M0 ConPTY 正常完成权限改动和定向验证，重启后不重放",
 		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "complete"));
 	void test("M0 ConPTY 在写入后、工具结果前退出，保留磁盘改动且不重放",
