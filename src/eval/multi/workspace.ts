@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { applyTextPatch, parseTextPatch, type TTextPatch } from "../../agent/execution/windows/patchText.js";
+import { applyTextPatch, parseTextPatch, type TTextPatch } from "../../agent/execution/patchText.js";
 
 export interface IMockDirectory {
 	/** 文件名对应正文，目录名对应下一级目录 */

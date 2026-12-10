@@ -4,6 +4,7 @@ import "dotenv/config";
 import type { LanguageModel } from "ai";
 
 import { createOpenAIModel, readOpenAIConfig } from "./agent/config.js";
+import type * as linuxBackend from "./agent/execution/linux/backend.js";
 import type { IExecutionBackend, TWriteScope } from "./agent/execution/types.js";
 import type * as windowsBackend from "./agent/execution/windows/backend.js";
 import { EVAL_SUITES, type TEvalSuite } from "./eval/dataset.js";
@@ -71,18 +72,28 @@ function reportTraceShutdownFailure(): void {
 	process.stderr.write("未能在退出前发送 Laminar 追踪数据。\n");
 }
 
-/** Windows x64 交互入口才加载本机文件与进程后端 */
+/** 为受支持的交互入口加载此平台的本地后端 */
 async function loadExecutionBackend(): Promise<IExecutionBackend | undefined> {
-	if (process.platform !== "win32" || process.arch !== "x64") {
+	if (process.arch !== "x64") {
 		return undefined;
 	}
 
 	try {
-		const { createWindowsExecutionBackend }: typeof windowsBackend =
-			await import("./agent/execution/windows/backend.js");
-		return createWindowsExecutionBackend({ enablePty: true });
+		if (process.platform === "win32") {
+			const { createWindowsExecutionBackend }: typeof windowsBackend =
+				await import("./agent/execution/windows/backend.js");
+			return createWindowsExecutionBackend({ enablePty: true });
+		}
+
+		if (process.platform === "linux") {
+			const { createLinuxExecutionBackend }: typeof linuxBackend =
+				await import("./agent/execution/linux/backend.js");
+			return createLinuxExecutionBackend();
+		}
+
+		return undefined;
 	} catch (error) {
-		const description: string = error instanceof Error ? error.message : "无法加载 Windows 原生依赖。";
+		const description: string = error instanceof Error ? error.message : "无法加载本地执行依赖。";
 		process.stderr.write(`本地执行后端不可用：${description}\n`);
 		return undefined;
 	}

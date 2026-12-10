@@ -4,8 +4,8 @@ import { setImmediate } from "node:timers/promises";
 
 import { z } from "zod";
 
+import { applyTextPatch, parseTextPatch, type TTextPatch } from "../patchText.js";
 import type { TApplyPatchResult, TPreparedPatch, TWriteScope } from "../types.js";
-import { applyTextPatch, parseTextPatch, type TTextPatch } from "./patchText.js";
 import {
 	type IWindowsFileHandle, type IWindowsMutationHandle, normalizeWindowsPath, WindowsPathError,
 	withVerifiedWindowsPath, withWindowsDestination, withWindowsMutationFile,

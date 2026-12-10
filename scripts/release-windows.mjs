@@ -1,12 +1,10 @@
-import { spawnSync } from "node:child_process";
 import {
 	copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
-	statSync, unlinkSync, writeFileSync,
+	statSync,
 } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 
-const repo = realpathSync.native(fileURLToPath(new URL("../", import.meta.url)));
+import { pnpm, repo, run, stageDependencies } from "./release-common.mjs";
 const templates = join(repo, "scripts", "windows-release");
 const tar = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
 
@@ -15,61 +13,6 @@ function checkRuntime() {
 	const [major, minor] = process.versions.node.split(".").map(Number);
 	if (process.platform !== "win32" || process.arch !== "x64" || major !== 26 || minor < 4) {
 		throw new Error("请在 Windows x64 上使用项目的 Node 26.4 或更新的 26.x 运行 pnpm release");
-	}
-}
-
-/**
- * 运行发布子步骤，仅在失败时输出诊断并停止生成发布包
- * @param executable 子进程的可执行文件
- * @param args 子进程参数
- * @param cwd 子进程工作目录
- */
-function run(executable, args, cwd) {
-	const result = spawnSync(executable, args, {
-		cwd, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", maxBuffer: 8 * 1024 * 1024, windowsHide: true,
-	});
-	if (result.error !== undefined || result.status !== 0) {
-		process.stderr.write(result.stdout ?? "");
-		process.stderr.write(result.stderr ?? "");
-		throw new Error(`${executable} ${args.join(" ")} 执行失败，退出码 ${result.status}`, { cause: result.error });
-	}
-}
-
-/**
- * 复用启动当前脚本的 pnpm，保持同一个项目级 Node
- * @param cwd 子命令的工作目录
- * @param args pnpm 子命令和参数
- */
-function pnpm(cwd, args) {
-	const executable = process.env.npm_execpath;
-	if (executable === undefined) {
-		throw new Error("请从项目运行 pnpm release");
-	}
-
-	if (executable.toLowerCase().endsWith(".exe")) {
-		run(executable, args, cwd);
-	} else {
-		run(process.execPath, [executable, ...args], cwd);
-	}
-}
-
-/**
- * 按仓库锁文件准备普通目录布局的生产依赖
- * @param app 发布包内的运行目录
- */
-function stageDependencies(app) {
-	for (const file of ["package.json", "pnpm-lock.yaml"]) {
-		copyFileSync(join(repo, file), join(app, file));
-	}
-
-	const config = readFileSync(join(repo, "pnpm-workspace.yaml"), "utf8").trimEnd();
-	// ZIP 内的依赖目录对安装后的路径独立，保留仓库的原生依赖构建配置
-	writeFileSync(join(app, "pnpm-workspace.yaml"), [
-		config, "nodeLinker: hoisted", "packageImportMethod: copy", "enableGlobalVirtualStore: false", "",
-	].join("\n"), "utf8");
-	pnpm(app, ["install", "--prod", "--frozen-lockfile"]);
-	for (const file of ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]) {
-		unlinkSync(join(app, file));
 	}
 }
 

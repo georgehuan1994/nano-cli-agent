@@ -195,7 +195,7 @@ export interface IExecutionTerminal {
 	 */
 	write(data: string | Uint8Array, lifetime?: AbortSignal): Promise<void>;
 	/**
-	 * 将可用终端区域的尺寸送给正在运行的 ConPTY
+	 * 将可用终端区域的尺寸送给正在运行的 PTY
 	 * @param columns 字符列数
 	 * @param rows 字符行数
 	 */

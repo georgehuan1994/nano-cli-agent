@@ -1,0 +1,14 @@
+#!/bin/sh
+# Nano CLI Agent 安装程序管理此入口
+set -eu
+root=${HOME:?}/.local/share/nano-cli-agent
+IFS= read -r current < "$root/current"
+case "$current" in
+	install-*) ;;
+	*) printf '%s\n' 'Nano 安装版本无效，请重新运行 install.sh。' >&2; exit 1 ;;
+esac
+case "$current" in
+	*[!a-zA-Z0-9-]*) printf '%s\n' 'Nano 安装版本无效，请重新运行 install.sh。' >&2; exit 1 ;;
+esac
+app="$root/versions/$current"
+exec "$app/node" --experimental-ffi "$app/launch.mjs" "$@"

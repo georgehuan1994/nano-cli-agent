@@ -22,12 +22,14 @@
 		"eval:lmnr": "tsx src/cli.ts eval --lmnr",
 		"test": "node --experimental-ffi --import tsx --experimental-test-module-mocks --test \"**/*.test.ts\"",
 		"test:package:windows": "node scripts/test-windows-package.mjs",
-		"build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/build-windows-launcher.mjs",
+		"build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/build-windows-launcher.mjs && node scripts/build-linux-launcher.mjs",
 		"build:windows": "node scripts/build-windows-launcher.mjs",
-		"release": "node scripts/release-windows.mjs",
+		"release": "node scripts/release.mjs",
 		"lint": "eslint src --max-warnings 0",
 		"lint:fix": "eslint src --fix --max-warnings 0",
-		"check": "pnpm lint && tsc -p tsconfig.json"
+		"check": "pnpm lint && tsc -p tsconfig.json",
+		"build:linux": "node scripts/build-linux-launcher.mjs",
+		"test:package:linux": "node scripts/test-linux-package.mjs"
 	},
 	"dependencies": {
 		"@ai-sdk/openai": "^2.0.72",
