@@ -231,7 +231,7 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 	 * @param session 本次真实终端进程与退出状态
 	 */
 	async function closeTerminal(session) {
-		session.child.stdin.write("\x03");
+		session.child.stdin.write("/exit\r");
 		const closed = await Promise.race([session.exited, delay(8_000, undefined, { ref: false })]);
 		assert.deepEqual(closed, [0, null], stripVTControlCharacters(transcript).slice(-3000));
 		assert.ok(transcript.includes("\x1b[?1049l"), "CLI 退出后应恢复外层终端");

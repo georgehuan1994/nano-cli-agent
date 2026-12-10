@@ -125,14 +125,11 @@ export class TerminalTranscript {
 			width: "100%", marginBottom: 1,
 		}));
 		this.streamingRow = new BoxRenderable(context, {
-			width: "100%", flexShrink: 0, flexDirection: "row", marginBottom: 1, visible: false,
+			width: "100%", flexShrink: 0, flexDirection: "column", marginBottom: 1, visible: false,
 		});
-		this.streamingRow.add(new TextRenderable(context, {
-			content: "• ", fg: theme.muted, width: 2, flexShrink: 0, height: 1,
-		}));
 		this.streaming = new MarkdownRenderable(context, {
 			id: "streaming", syntaxStyle: this.markdownStyle, fg: theme.text, streaming: true,
-			flexGrow: 1, flexBasis: 0, minWidth: 0,
+			width: "100%", flexShrink: 0, minWidth: 0,
 		});
 		this.streamingRow.add(this.streaming);
 		this.working = new TextRenderable(context, {
@@ -246,6 +243,93 @@ export class TerminalTranscript {
 		if (this.selected !== undefined) {
 			this.toggle(this.selected);
 		}
+	}
+
+	/** 一次展开或收起最近一轮的工具详情，包括只读组内的每条记录 */
+	public toggleLatestTurnDetails(): void {
+		const tools: IMessageRow[] = [];
+		for (const row of this.orderedRows) {
+			if (row.message.role === "user") {
+				tools.length = 0;
+			} else if (row.message.role === "tool") {
+				tools.push(row);
+			}
+		}
+
+		if (tools.length === 0) {
+			return;
+		}
+
+		const groups: Set<IToolGroup> = new Set();
+		for (const tool of tools) {
+			const group: IToolGroup | undefined = this.groupByRow.get(tool);
+			if (group !== undefined) {
+				groups.add(group);
+			}
+		}
+
+		const expanded: boolean = !(tools.every(hasOpenDetails) && [...groups].every(hasOpenDetails));
+		const anchor: Renderable | undefined = this.latestToggleAnchor(tools, expanded);
+		const release: (() => void) | undefined = anchor === undefined ? undefined : this.view.anchor(anchor);
+		for (const tool of tools) {
+			tool.expanded = expanded;
+			this.updateTool(tool);
+		}
+
+		for (const group of groups) {
+			group.expanded = expanded;
+			this.updateTool(group);
+		}
+
+		if (groups.size > 0) {
+			this.updateGroups();
+		}
+
+		if (release !== undefined) {
+			this.view.afterLayout(release);
+		}
+	}
+
+	/**
+	 * 优先保留视口内的选中标题，否则使用布局变化后仍存在的可见节点
+	 * @param tools 本次切换详情的工具行
+	 * @param expanded 是否正在展开详情
+	 */
+	private latestToggleAnchor(tools: readonly IMessageRow[], expanded: boolean): Renderable | undefined {
+		const hidden: Set<Renderable> = new Set();
+		if (!expanded) {
+			for (const tool of tools) {
+				if (this.groupByRow.has(tool)) {
+					hidden.add(tool.root);
+				}
+			}
+		}
+
+		const selected: TToolEntry | undefined = this.selected;
+		const group: IToolGroup | undefined = selected !== undefined && "message" in selected && hidden.has(selected.root)
+			? this.groupByRow.get(selected) : undefined;
+		const title: TextRenderable | undefined = group?.title ?? selected?.title;
+		if (title !== undefined && this.intersectsViewport(title)) {
+			return title;
+		}
+
+		for (const child of this.view.getChildren()) {
+			if (!hidden.has(child) && this.intersectsViewport(child)) {
+				return child;
+			}
+		}
+
+		return group?.title;
+	}
+
+	/**
+	 * 检查渲染节点是否和当前滚动视口相交
+	 * @param node 仍属于对话区的行或标题
+	 */
+	private intersectsViewport(node: Renderable): boolean {
+		const top: number = this.view.viewport.screenY;
+		return node.visible && node.height > 0 && node.screenY < top + this.view.viewport.height
+			&& node.screenY + node.height > top;
 	}
 
 	/**
@@ -438,18 +522,19 @@ export class TerminalTranscript {
 
 		const tool: boolean = message.role === "tool";
 		const user: boolean = message.role === "user";
+		const assistant: boolean = message.role === "assistant";
 		const root: BoxRenderable = new BoxRenderable(this.context, {
-			id: `conversation-${String(message.id)}`, width: "100%", flexDirection: tool ? "column" : "row",
+			id: `conversation-${String(message.id)}`, width: "100%", flexDirection: tool || assistant ? "column" : "row",
 			flexShrink: 0, marginBottom: 1,
-			...(user ? { backgroundColor: this.theme.prompt, paddingY: 1, paddingRight: 1 } : {}),
+			...(user ? { backgroundColor: this.theme.prompt, paddingX: 1 } : {}),
 		});
 		const title: TextRenderable = new TextRenderable(this.context, {
-			attributes: TextAttributes.BOLD, wrapMode: "word", flexShrink: 0,
+			attributes: TextAttributes.BOLD, wrapMode: "word", flexShrink: 0, visible: !assistant,
 			...(tool ? { width: "100%", onMouseDown: click } : { width: 2, height: 1 }),
 		});
 		const body: TextRenderable | MarkdownRenderable = message.role === "assistant"
 			? new MarkdownRenderable(this.context, {
-					syntaxStyle: this.markdownStyle, fg: this.theme.text, flexGrow: 1, flexBasis: 0, minWidth: 0,
+					syntaxStyle: this.markdownStyle, fg: this.theme.text, width: "100%", flexShrink: 0, minWidth: 0,
 				})
 			: new TextRenderable(this.context, {
 					wrapMode: "word", fg: user ? this.theme.promptText : this.theme.text,

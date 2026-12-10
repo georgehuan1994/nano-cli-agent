@@ -73,18 +73,25 @@ async function readChat(request: IncomingMessage): Promise<IChatBody> {
 }
 
 /**
- * 发送一帧完整的兼容网关流
+ * 发送一帧兼容网关流
  * @param response 返回给 SDK 的 SSE 响应
  * @param delta 助手文本或工具调用
- * @param finished 是否已有最终答复
+ * @param finished 是否已有最终答复，省略时保留当前流等待取消
  */
-function sendChat(response: ServerResponse, delta: object, finished: boolean): void {
+function sendChat(response: ServerResponse, delta: object, finished?: boolean): void {
 	const chunk: object = {
 		id: "nca-smoke", model: fixtureModel, created: 1,
-		choices: [{ index: 0, delta, finish_reason: finished ? "stop" : "tool_calls" }],
+		choices: [{
+			index: 0, delta, finish_reason: finished === undefined ? undefined : finished ? "stop" : "tool_calls",
+		}],
 	};
 	response.writeHead(200, { "Content-Type": "text/event-stream" });
-	response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+	const frame: string = `data: ${JSON.stringify(chunk)}\n\n`;
+	if (finished === undefined) {
+		response.write(frame);
+	} else {
+		response.end(`${frame}data: [DONE]\n\n`);
+	}
 }
 
 /**
@@ -105,6 +112,10 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
 		"Write-Output ('stage' + '3-ready:' + $PID)",
 		"$line = [Console]::ReadLine()",
 		"Write-Output ('pty' + '-echo:' + $line)",
+		"[Console]::TreatControlCAsInput = $true",
+		"Write-Output ('pty' + '-awaiting-key')",
+		"$key = [Console]::ReadKey($true)",
+		"Write-Output ('pty' + '-key:' + [int][char]$key.KeyChar)",
 		"$null = [Console]::ReadLine()",
 	].join("; ");
 	const result: TExecutionResult | undefined = finished
@@ -271,6 +282,17 @@ async function startConpty(request: IWindowsInvocation): Promise<IConpty> {
 }
 
 /**
+ * 通过普通命令退出，独立于夹具当前是否已武装 Ctrl+C
+ * @param terminal 活动的会话界面
+ */
+async function exitConpty(terminal: IConpty): Promise<void> {
+	await terminal.press("/exit\r");
+	const result: TBackendExit | undefined =
+		await Promise.race([terminal.job.exited, delay(6_000, undefined, { ref: false })]);
+	assert.deepEqual(result, { status: "exited", exitCode: 0 });
+}
+
+/**
  * 从真实控制台操作 CLI 的宿主审批、键盘输入与撤销
  * @param bin 安装生成的命令，省略时从源码启动
  */
@@ -288,7 +310,7 @@ async function interactiveConpty(bin?: string): Promise<void> {
 		const port: number | undefined = typeof address === "object" ? address?.port : undefined;
 		assert.ok(port !== undefined);
 		active = await startConpty(invocation(workspace, scratch, port, bin));
-		const { press, waitFor, offset, output, job }: IConpty = active;
+		const { press, waitFor, offset, output }: IConpty = active;
 		await waitFor("Ask nca", 0, 20_000);
 		const helpStart: number = offset();
 		await press("/help\r");
@@ -296,7 +318,7 @@ async function interactiveConpty(bin?: string): Promise<void> {
 		const closeHelp: number = offset();
 		await press("\u001b");
 		// 等待独立 Esc 解码并完成收起，避免紧邻的普通输入被 ConPTY 合并为 Alt 按键
-		await waitFor(/for shortcuts|Ctrl\+C 退出/u, closeHelp);
+		await waitFor(/for shortcuts|Ctrl\+C\s*×2\s*退出/u, closeHelp);
 		if (bin !== undefined) {
 			const sentinel: string = join(scratch, "outside.txt");
 			await writeFile(sentinel, "workspace fixture", "utf8");
@@ -317,7 +339,12 @@ async function interactiveConpty(bin?: string): Promise<void> {
 		await press("cancel terminal\r");
 		await waitFor("› 3. No, and tell nca", cancelStart);
 		await press("\u001b");
-		await waitFor("可以继续输入");
+		await waitFor("可以继续输入", cancelStart);
+		const ctrlApproval: number = offset();
+		await press("cancel terminal with ctrl\r");
+		await waitFor("› 3. No, and tell nca", ctrlApproval);
+		await press("\u0003");
+		await waitFor("可以继续输入", ctrlApproval);
 		const approvalStart: number = offset();
 		await press("run terminal\r");
 		await waitFor("stage3-probe-approval", approvalStart);
@@ -332,6 +359,10 @@ async function interactiveConpty(bin?: string): Promise<void> {
 		assert.ok(Number.isSafeInteger(pid) && pid > 0);
 		await press("terminal-input\r");
 		await waitFor("pty-echo:terminal-input");
+		await waitFor("pty-awaiting-key");
+		const interruptStart: number = offset();
+		await press("\u0003");
+		await waitFor("pty-key:3", interruptStart);
 		await press("\u001b[17~");
 		await delay(80);
 		await press("/permissions workspace\r");
@@ -342,10 +373,7 @@ async function interactiveConpty(bin?: string): Promise<void> {
 		}
 
 		assert.throws(queryPtyProcess, { code: "ESRCH" });
-		await press("\u0003");
-		const exited: TBackendExit = await Promise.race([job.exited, delay(6_000, undefined, { ref: false })])
-			?? { status: "spawn_failed", message: "终端未按时退出" };
-		assert.deepEqual(exited, { status: "exited", exitCode: 0 });
+		await exitConpty(active);
 		assert.ok(output().includes("\u001b[?1049l"));
 		if (bin !== undefined) {
 			const stateRoot: string = join(scratch, "profile", ".nano-cli-agent", "state");
@@ -357,8 +385,7 @@ async function interactiveConpty(bin?: string): Promise<void> {
 			await active.waitFor("Ask nca", 0, 20_000);
 			await active.press("/status\r");
 			await active.waitFor(id);
-			await active.press("\u0003");
-			assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+			await exitConpty(active);
 			assert.deepEqual(await readdir(stateRoot), ids);
 		}
 	} finally {
@@ -386,6 +413,106 @@ async function interactiveInstalledConpty(): Promise<void> {
 	await interactiveConpty(await realpath(installedBin));
 }
 
+/** 通过真实 ConPTY 验证取消窗口、草稿保留及两次独立按键退出 */
+async function keyboardConpty(): Promise<void> {
+	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nano-keys-conpty-"));
+	const workspace: string = join(scratch, "workspace");
+	const requests: string[] = [];
+
+	/**
+	 * 保留前两轮流，第三轮仅在收到原样保留的草稿后答复
+	 * @param request 回环网关实际收到的请求
+	 * @param response 供 SDK 读取的响应流
+	 */
+	async function respond(request: IncomingMessage, response: ServerResponse): Promise<void> {
+		const last: IChatMessage | undefined = (await readChat(request)).messages.at(-1);
+		const prompt: string = last?.content ?? "";
+		requests.push(prompt);
+		if (prompt === "keyboard-escape-probe" || prompt === "keyboard-ctrl-probe") {
+			sendChat(response, { role: "assistant", content: `${prompt}-streaming` });
+		} else {
+			sendChat(response, { role: "assistant", content: "retained-draft-received" }, true);
+		}
+	}
+
+	/**
+	 * 网关无法读取请求时主动结束连接
+	 * @param request 回环网关实际收到的请求
+	 * @param response 请求对应的响应流
+	 */
+	function handle(request: IncomingMessage, response: ServerResponse): void {
+		/** 结束无效的夹具请求 */
+		function fail(): void {
+			response.destroy();
+		}
+
+		void respond(request, response).catch(fail);
+	}
+
+	const server: Server = createServer(handle);
+	let active: IConpty | undefined;
+	try {
+		await mkdir(workspace);
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address: ReturnType<Server["address"]> = server.address();
+		const port: number | undefined = typeof address === "object" ? address?.port : undefined;
+		assert.ok(port !== undefined);
+		active = await startConpty(invocation(workspace, scratch, port));
+		await active.waitFor("Ask nca", 0, 20_000);
+		await active.press("keyboard-escape-probe\r");
+		await active.waitFor("keyboard-escape-probe-streaming");
+
+		const firstEscape: number = active.offset();
+		await active.press("\u001b");
+		await active.waitFor(/再按 Esc\s*中断/u, firstEscape);
+		await delay(560);
+		assert.doesNotMatch(stripVTControlCharacters(active.output().slice(firstEscape)), /可以继续输入/u);
+
+		// 等待首次窗口失效后再按 Esc，只应重新显示提示
+		const rearmed: number = active.offset();
+		await active.press("\u001b");
+		await active.waitFor(/再按 Esc\s*中断/u, rearmed);
+		await active.press("\u001b");
+		await active.waitFor("可以继续输入", rearmed);
+
+		await active.press("keyboard-ctrl-probe\r");
+		await active.waitFor("keyboard-ctrl-probe-streaming");
+		const draftStart: number = active.offset();
+		await active.press("keyboard-retained-draft");
+		await active.waitFor("keyboard-retained-draft", draftStart);
+		const cancel: number = active.offset();
+		await active.press("\u0003");
+		await active.waitFor("可以继续输入", cancel);
+		const sendDraft: number = active.offset();
+		await active.press("\r");
+		await active.waitFor("retained-draft-received", sendDraft);
+		await active.waitFor("for shortcuts", sendDraft);
+		assert.deepEqual(requests, ["keyboard-escape-probe", "keyboard-ctrl-probe", "keyboard-retained-draft"]);
+
+		// Kitty CSI-u 显式区分 Ctrl+C 的按下、重复和释放，重复不能消费确认
+		const exitArmed: number = active.offset();
+		await active.press("\u001b[99;5:1u");
+		await active.waitFor(/再按 Ctrl\+C\s*退出/u, exitArmed);
+		await active.press("\u001b[99;5:2u");
+		assert.equal(await Promise.race([active.job.exited, delay(120)]), undefined);
+		await active.press("\u001b[99;5:3u\u001b[99;5:1u");
+		const exited: TBackendExit | undefined =
+			await Promise.race([active.job.exited, delay(6_000, undefined, { ref: false })]);
+		assert.deepEqual(exited, { status: "exited", exitCode: 0 });
+	} finally {
+		try {
+			await active?.job.stop();
+		} finally {
+			server.closeAllConnections();
+			server.close();
+			if (await realpath(scratch) === scratch) {
+				await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+			}
+		}
+	}
+}
+
 /** 验证从 Git 子目录启动时状态面板和回环网关使用同一份根级规则 */
 async function projectRulesConpty(): Promise<void> {
 	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nca-rules-"));
@@ -405,7 +532,7 @@ async function projectRulesConpty(): Promise<void> {
 	 */
 	async function respond(request: IncomingMessage, response: ServerResponse): Promise<void> {
 		requests.push(await readChat(request));
-		sendChat(response, { role: "assistant", content: `m1a-rules-replied-${String(requests.length)}` }, true);
+		sendChat(response, { role: "assistant", content: `NCA-RULES-RESPONSE-${String(requests.length)}` }, true);
 	}
 
 	/**
@@ -448,6 +575,7 @@ async function projectRulesConpty(): Promise<void> {
 		// 保证启动状态和规则路径均能完整输出，避免把软换行当成路径不匹配
 		assert.ok(active.job.resizeTerminal !== undefined);
 		await active.job.resizeTerminal(Math.max(140, workspace.length + 65), 32, AbortSignal.timeout(2_000));
+		await active.waitFor("Command-line Interface");
 		await active.waitFor(fixtureModel);
 		await active.waitFor(join("~", relative(scratch, workspace)));
 		await active.waitFor(branch);
@@ -460,10 +588,10 @@ async function projectRulesConpty(): Promise<void> {
 
 		const closeStatus: number = active.offset();
 		await active.press("\u001b");
-		await active.waitFor(/for shortcuts|Ctrl\+C 退出/u, closeStatus);
+		await active.waitFor(/for shortcuts|Ctrl\+C\s*×2\s*退出/u, closeStatus);
 		const requestStart: number = active.offset();
 		await active.press("m1a-rules-check\r");
-		await active.waitFor("m1a-rules-replied-1", requestStart);
+		await active.waitFor("NCA-RULES-RESPONSE-1", requestStart);
 		await active.waitFor("for shortcuts", requestStart);
 		assert.equal(requests.length, 1);
 		const messages: IChatMessage[] = requests[0]?.messages ?? [];
@@ -476,7 +604,7 @@ async function projectRulesConpty(): Promise<void> {
 		await writeFile(rulesPath, `${updatedMarker}\n`, "utf8");
 		const followupStart: number = active.offset();
 		await active.press("m1a-rules-refresh\r");
-		await active.waitFor("m1a-rules-replied-2", followupStart);
+		await active.waitFor("NCA-RULES-RESPONSE-2", followupStart);
 		assert.equal(requests.length, 2);
 		const followup: IChatMessage[] = requests[1]?.messages ?? [];
 		assert.equal(followup.at(-1)?.content, "m1a-rules-refresh");
@@ -485,8 +613,7 @@ async function projectRulesConpty(): Promise<void> {
 		const payload: string = JSON.stringify(followup);
 		assert.ok(!payload.includes(rootMarker));
 		assert.ok(!payload.includes(childMarker));
-		await active.press("\u0003");
-		assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+		await exitConpty(active);
 	} finally {
 		try {
 			await active?.job.stop();
@@ -600,7 +727,8 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		if (probe === "m0-check" || probe === "m1b-resume-check" || probe === "m1b-fresh-check") {
 			assert.equal(probes.has(probe), false);
 			probes.set(probe, messages);
-			sendChat(response, { role: "assistant", content: `${probe}-replied` }, true);
+			// 使用与 Working 无共用单元格的大写标记，便于从 ConPTY 增量输出中识别
+			sendChat(response, { role: "assistant", content: `${probe.toUpperCase()}-REPLIED` }, true);
 			return;
 		}
 
@@ -712,12 +840,11 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 			assert.equal(receivedResult.exitCode, 0, JSON.stringify(receivedResult.output.chunks));
 			if (scenario === "complete") {
 				await active.press("m0-check\r");
-				await active.waitFor("m0-check-replied");
+				await active.waitFor("M0-CHECK-REPLIED");
 				assertCompletedHistory(probes.get("m0-check") ?? []);
 			}
 
-			await active.press("\u0003");
-			assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+			await exitConpty(active);
 		}
 
 		const persisted: ISessionEvent[] = await readFixtureEvents(stateRoot, id);
@@ -753,21 +880,20 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		await active.waitFor(id, statusStart);
 		const closeStatus: number = active.offset();
 		await active.press("\u001b");
-		await active.waitFor("for shortcuts", closeStatus);
+		// 已恢复会话的命令结算或中断提示会占用快捷键提示所在位置
+		await active.waitFor(/Ask nca|命令结算|恢复未完成轮次|for shortcuts/u, closeStatus);
 		assert.equal(calls, 1);
 		assert.equal(probes.has("m1b-resume-check"), false);
 
-		const resumeRequestStart: number = active.offset();
 		await active.press("m1b-resume-check\r");
-		await active.waitFor("m1b-resume-check-replied");
+		await active.waitFor("M1B-RESUME-CHECK-REPLIED");
 		const resumed: readonly IChatMessage[] = probes.get("m1b-resume-check") ?? [];
 		if (scenario === "complete") {
 			assertCompletedHistory(resumed);
 			assert.equal(resumed.at(-1)?.content, "m1b-resume-check");
-			await active.waitFor("for shortcuts", resumeRequestStart);
 			const newStart: number = active.offset();
 			await active.press("/new\r");
-			await active.waitFor("Ctrl+C 退出", newStart);
+			await active.waitFor(/Ctrl\+C\s*×2\s*退出/u, newStart);
 			assert.deepEqual(await readdir(stateRoot), [id]);
 		} else {
 			assert.equal(resumed.length, 2);
@@ -778,8 +904,7 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 			assert.match(recovered, /当前用户输入：\nm1b-resume-check$/u);
 		}
 
-		await active.press("\u0003");
-		assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+		await exitConpty(active);
 		assert.deepEqual(await readdir(stateRoot), [id]);
 		if (scenario === "complete") {
 			active = await startConpty(invocation(workspace, scratch, port, undefined, "resume"));
@@ -790,12 +915,11 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 			await active.press("\u001b");
 			await active.waitFor("Ask nca", pickerStart);
 			await active.press("m1b-fresh-check\r");
-			await active.waitFor("m1b-fresh-check-replied");
+			await active.waitFor("M1B-FRESH-CHECK-REPLIED");
 			const fresh: readonly IChatMessage[] = probes.get("m1b-fresh-check") ?? [];
 			assert.deepEqual(fresh.slice(1), [{ role: "user", content: "m1b-fresh-check" }]);
 			assert.equal((await readdir(stateRoot)).length, 2);
-			await active.press("\u0003");
-			assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+			await exitConpty(active);
 		}
 
 		assert.equal(calls, 1);
@@ -829,6 +953,8 @@ if (installedBin === undefined) {
 	void test("OpenTUI 在真实 ConPTY 上取消、批准、输入并撤销宿主作业",
 		{ skip: !hasConpty }, interactiveSourceConpty);
 	const fixtureOptions: { skip: boolean; timeout: number } = { skip: !hasConpty, timeout: 65_000 };
+	void test("OpenTUI 在真实 ConPTY 上区分双 Esc、Ctrl+C 取消保留草稿与重复退出键",
+		fixtureOptions, keyboardConpty);
 	void test("M1a ConPTY 从 Git 子目录显示启动信息并逐轮加载根级 AGENTS.md",
 		fixtureOptions, projectRulesConpty);
 	void test("M1b ConPTY 恢复成功轮次的工具配对，重启列表跳过空会话",

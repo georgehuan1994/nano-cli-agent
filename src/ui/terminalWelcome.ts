@@ -1,5 +1,6 @@
 import {
-	bold, BoxRenderable, fg, type MouseEvent, type RenderContext, type StyledText, t, TextRenderable,
+	bold, BoxRenderable, fg, measureEditText, type MouseEvent, type RenderContext, StyledText, t, type TextChunk,
+	TextRenderable, type WidthMethod,
 } from "@opentui/core";
 
 import type { ITerminalState } from "./controller.js";
@@ -23,12 +24,19 @@ interface IWelcomeShortcut {
 interface IWelcomeRow {
 	/** 覆盖整条入口的点击区域 */
 	readonly root: BoxRenderable;
-	/** 键位及首行点击提示 */
-	readonly key: TextRenderable;
-	/** 宽度不足时收起的入口说明 */
-	readonly description: TextRenderable;
+	/** 键位及宽屏可容纳的简短说明 */
+	readonly label: TextRenderable;
 	/** 入口命令和说明的布局依据 */
 	readonly shortcut: IWelcomeShortcut;
+}
+
+interface IWelcomePair {
+	/** 宽屏并排显示两项，窄屏改为纵向排列 */
+	readonly root: BoxRenderable;
+	/** 左侧或优先显示的字段 */
+	readonly first: IWelcomeDetail;
+	/** 有足够空间时并列的字段 */
+	readonly second: IWelcomeDetail;
 }
 
 interface IWelcomeDetail {
@@ -40,16 +48,21 @@ interface IWelcomeDetail {
 	text: string;
 }
 
-const wordmark: string = [
-	"███    ██   ▄██████   ▄██████▄",
-	"████   ██  ▄██        ██    ██",
-	"██ ▜█  ██  ██         ██▄▄▄▄██",
-	"██  ▜█ ██  ██         ██▀▀▀▀██",
-	"██   ████  ▀██        ██    ██",
-	"██    ███   ▀██████   ██    ██",
-].join("\n");
-const identityWidth: number = 31;
+// 字面中的实心块是 NANO AGENT 的笔画，细线是向右下一格错开的轮廓
+const wordmark: readonly string[] = [
+	"██   ██  ████  ██   ██  ████      ████   █████ ██████ ██   ██ ██████",
+	"███  ██│██┌─██ ███  ██│██┌─██    ██┌─██ ██┌───┘██────┘███  ██│ └██──┘",
+	"██ █ ██│██████│██ █ ██│██│ ██│   ██████│██│███ █████  ██ █ ██│  ██│",
+	"██│ ███│██ ─██│██│ ███│██│ ██│   ██ ─██│██│ ██│██ ──┘ ██│ ███│  ██│",
+	"██│  ██│██│ ██│██│  ██│ ████│┘   ██│ ██│ █████│██████ ██│  ██│  ██│",
+	" └┘   └┘ └┘  └┘ └┘   └┘  └──┘     └┘  └┘  └───┘ └────┘ └┘   └┘   └┘",
+];
+const wordmarkColumns: number = 76;
+const wordmarkRows: number = wordmark.length + 4;
 const labelWidth: number = 8;
+const pairGap: number = 3;
+const actionGap: number = 3;
+const graphemes: Intl.Segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const shortcuts: readonly IWelcomeShortcut[] = [
 	{ action: "resume", key: "/resume", description: "Resume a session" },
 	{ action: "permissions", key: "/permissions", description: "View write scope" },
@@ -64,23 +77,101 @@ function singleLine(text: string): string {
 	return safeTerminalText(text).replace(/[\n\t]/gu, " ");
 }
 
+/**
+ * 用终端正文色绘制四角和轮廓，给实心笔画应用欢迎页配色
+ * @param theme 当前终端派生的欢迎页色板
+ */
+function frameWordmark(theme: ITerminalTheme): StyledText {
+	const letters: ReturnType<typeof fg> = fg(theme.welcomeFill);
+	const borderGap: string = " ".repeat(wordmarkColumns - 8);
+	const title: string = "Welcome to Nano Agent".padEnd(wordmarkColumns - 6);
+	const caption: string = "Command-line Interface";
+	const name: string = `Nano CLI Agent${terminalVersion}`.slice(0, wordmarkColumns - 7 - caption.length);
+	const captionGap: string = " ".repeat(wordmarkColumns - 6 - name.length - caption.length);
+	const chunks: TextChunk[] = t`┌───${borderGap}───┐\n│  ${bold(title)}  │\n`.chunks;
+	for (const row of wordmark) {
+		chunks.push({ __isChunk: true, text: "   " });
+		for (const [span] of row.matchAll(/█+|[^█]+/gu)) {
+			chunks.push(span.startsWith("█") ? letters(span) : { __isChunk: true, text: span });
+		}
+
+		chunks.push({ __isChunk: true, text: "\n" });
+	}
+
+	chunks.push(...t`│  ${fg(theme.muted)(name)}${captionGap}${caption}  │\n└───${borderGap}───┘`.chunks);
+	return new StyledText(chunks);
+}
+
+/**
+ * 按终端列宽省略路径中间，尽量保留盘符或根及可辨识的目录末尾
+ * @param path 工作目录或已经用家目录缩写的路径
+ * @param columns 可用显示列数
+ * @param widthMethod 当前终端的 Unicode 宽度计算方式
+ */
+export function shortenTerminalPath(path: string, columns: number, widthMethod: WidthMethod): string {
+	const text: string = singleLine(path);
+	const metrics: Parameters<typeof measureEditText>[1] = { widthMethod };
+	if (measureEditText(text, metrics) <= columns) {
+		return text;
+	}
+
+	const ellipsis: string = "…";
+	const remaining: number = columns - measureEditText(ellipsis, metrics);
+	if (remaining < 0) {
+		return "";
+	}
+
+	const segments: Intl.SegmentData[] = [...graphemes.segment(text)];
+	const prefixLimit: number = Math.floor(remaining / 3);
+	let prefixCount: number = 0;
+	let prefixWidth: number = 0;
+	for (const { segment } of segments) {
+		const width: number = measureEditText(segment, metrics);
+		if (prefixWidth + width > prefixLimit) {
+			break;
+		}
+
+		prefixWidth += width;
+		prefixCount++;
+	}
+
+	let suffixStart: number = text.length;
+	let suffixWidth: number = 0;
+	for (let index: number = segments.length - 1; index >= prefixCount; index--) {
+		const part: Intl.SegmentData | undefined = segments[index];
+		if (part === undefined) {
+			break;
+		}
+
+		const width: number = measureEditText(part.segment, metrics);
+		if (prefixWidth + suffixWidth + width > remaining) {
+			break;
+		}
+
+		suffixWidth += width;
+		suffixStart = part.index;
+	}
+
+	return `${text.slice(0, segments[prefixCount]?.index ?? text.length)}${ellipsis}${text.slice(suffixStart)}`;
+}
+
 /** 空会话显示 nca 字标、实际工作环境和可用的本地交互 */
 export class TerminalWelcome {
 	/** 可在外部切换显隐的原生布局 */
 	public readonly root: BoxRenderable;
-	private readonly panel: BoxRenderable;
-	private readonly main: BoxRenderable;
 	private readonly identity: BoxRenderable;
 	private readonly banner: TextRenderable;
 	private readonly brand: TextRenderable;
-	private readonly fullTitle: StyledText;
-	private readonly compactTitle: StyledText;
 	private readonly details: BoxRenderable;
 	private readonly fields: Readonly<Record<TWelcomeField, IWelcomeDetail>>;
+	private readonly pairs: readonly IWelcomePair[];
 	private readonly actions: BoxRenderable;
 	private readonly rows: IWelcomeRow[] = [];
+	private readonly commandColor: ReturnType<typeof fg>;
 	private detailRows: number = 4;
-	private valueWidth: number = 24;
+	private railWidth: number = 39;
+	private primaryWidth: number = 39;
+	private paired: boolean = false;
 	private state: ITerminalState | undefined;
 
 	/**
@@ -92,26 +183,18 @@ export class TerminalWelcome {
 	public constructor(context: RenderContext, theme: ITerminalTheme, onAction: (action: TWelcomeAction) => void) {
 		this.root = new BoxRenderable(context, {
 			id: "welcome", width: "100%", minHeight: 0, flexBasis: 0, flexGrow: 1, overflow: "hidden",
-			flexDirection: "column", alignItems: "center", justifyContent: "center",
+			flexDirection: "column", alignItems: "stretch", justifyContent: "flex-start",
 		});
-		this.panel = new BoxRenderable(context, {
-			id: "welcome-panel", width: 88, flexShrink: 0, flexDirection: "column",
-			backgroundColor: theme.shortcuts, borderStyle: "rounded", border: true, borderColor: theme.muted,
-			paddingX: 2, paddingY: 1,
-		});
-		this.main = new BoxRenderable(context, { width: "100%", flexShrink: 0, flexDirection: "column" });
 		this.identity = new BoxRenderable(context, { width: "100%", flexShrink: 0, flexDirection: "column" });
 		this.banner = new TextRenderable(context, {
-			id: "welcome-wordmark", content: wordmark, fg: theme.accent, width: "100%", height: 6, flexShrink: 0,
-			wrapMode: "none", visible: false,
+			id: "welcome-wordmark", content: frameWordmark(theme), fg: theme.text, width: wordmarkColumns,
+			height: wordmarkRows, flexShrink: 0, wrapMode: "none", visible: false,
 		});
 		const name: ReturnType<typeof bold> = bold("Nano CLI Agent");
 		const version: ReturnType<typeof fg> = fg(theme.muted);
-		this.fullTitle = t`${name}${version(terminalVersion)}`;
-		this.compactTitle = t`${fg(theme.accent)(bold(">_"))} ${name}${version(terminalVersion)}`;
 		this.brand = new TextRenderable(context, {
 			id: "welcome-brand", width: "100%", height: 1, flexShrink: 0, truncate: true, fg: theme.text,
-			content: this.compactTitle,
+			content: t`${fg(theme.accent)(bold(">_"))} ${name}${version(terminalVersion)}`,
 		});
 		this.identity.add(this.banner);
 		this.identity.add(this.brand);
@@ -126,41 +209,49 @@ export class TerminalWelcome {
 			tools: this.createField(context, theme, "Tools"),
 			gateway: this.createField(context, theme, "Gateway"),
 		};
-		for (const field of Object.values(this.fields)) {
-			this.details.add(field.root);
+		const pairKeys: readonly (readonly [TWelcomeField, TWelcomeField])[] = [
+			["directory", "git"], ["model", "scope"], ["tools", "gateway"],
+		];
+		const pairs: IWelcomePair[] = [];
+		for (const [left, right] of pairKeys) {
+			const first: IWelcomeDetail = this.fields[left];
+			const second: IWelcomeDetail = this.fields[right];
+			const root: BoxRenderable = new BoxRenderable(context, {
+				width: "100%", flexShrink: 0, flexDirection: "column", visible: false,
+			});
+			root.add(first.root);
+			root.add(second.root);
+			this.details.add(root);
+			pairs.push({ root, first, second });
 		}
 
-		this.main.add(this.identity);
-		this.main.add(this.details);
-		this.actions = new BoxRenderable(context, { width: "100%", flexShrink: 0, flexDirection: "row" });
+		this.pairs = pairs;
+		this.commandColor = fg(theme.accent);
+		this.actions = new BoxRenderable(context, {
+			width: "100%", flexShrink: 0, flexDirection: "row", columnGap: actionGap,
+		});
 		for (const shortcut of shortcuts) {
 			const root: BoxRenderable = new BoxRenderable(context, {
-				id: `welcome-${shortcut.action}`, height: 1, flexShrink: 0, flexDirection: "column",
-				backgroundColor: theme.composer, paddingX: 1,
+				id: `welcome-${shortcut.action}`, height: 1, flexShrink: 0,
 				onMouseDown: this.activate.bind(this, onAction, shortcut.action),
 			});
-			const key: TextRenderable = new TextRenderable(context, {
-				content: t`${bold(shortcut.key)}`, fg: theme.accent, width: "100%", height: 1,
-				flexShrink: 0, truncate: true,
+			const label: TextRenderable = new TextRenderable(context, {
+				fg: theme.muted, width: "100%", height: 1, flexShrink: 0, truncate: true,
 			});
-			const description: TextRenderable = new TextRenderable(context, {
-				content: shortcut.description, fg: theme.text, width: "100%", height: 1, flexShrink: 0, truncate: true,
-			});
-			root.add(key);
-			root.add(description);
+			root.add(label);
 			this.actions.add(root);
-			this.rows.push({ root, key, description, shortcut });
+			this.rows.push({ root, label, shortcut });
 		}
 
-		this.panel.add(this.main);
-		this.panel.add(this.actions);
-		this.root.add(this.panel);
+		this.root.add(this.identity);
+		this.root.add(this.details);
+		this.root.add(this.actions);
 		this.root.onSizeChange = this.fitAllocatedSpace.bind(this);
 	}
 
 	/**
-	 * 预先按终端尺寸选取布局，之后以会话区实得尺寸为准
-	 * @param width 终端列数
+	 * 预先按公共内容宽度选取布局，之后以会话区实得尺寸为准
+	 * @param width 外层视图分配的内容列数
 	 * @param height 终端行数
 	 */
 	public resize(width: number, height: number): void {
@@ -168,7 +259,7 @@ export class TerminalWelcome {
 	}
 
 	/**
-	 * 刷新执行根和已加载的 Git 状态，不触发文件、工具或网关请求
+	 * 用控制器的快照刷新实际执行环境
 	 * @param state 控制器最近提供的真实会话快照
 	 */
 	public update(state: ITerminalState): void {
@@ -183,16 +274,31 @@ export class TerminalWelcome {
 		const showTools: boolean = this.detailRows >= baseRows + 2;
 		const compactScope: string = `${state.scope} · Tools ${state.executionAvailable ? "on" : "off"}`;
 		const toolStatus: string = state.executionAvailable
-			? this.banner.visible ? "Files · patch · shell" : "available"
+			? this.paired ? "Files · patch · shell" : "available"
 			: "unavailable";
-		const showGateway: boolean = state.gatewayConfigured === true && this.banner.visible
+		const showGateway: boolean = state.gatewayConfigured === true && this.paired
 			&& this.detailRows >= baseRows + 3;
-		this.setField("model", this.detailRows < 1 ? undefined : withEffort.length <= this.valueWidth ? withEffort : model);
-		this.setField("directory", this.detailRows < 2 ? undefined : singleLine(displayDirectory(state.workspaceRoot)));
+		const modelColumns: number = (this.paired ? this.primaryWidth : this.railWidth) - labelWidth;
+		const directoryColumns: number = (this.paired && gitValue !== undefined ? this.primaryWidth : this.railWidth)
+			- labelWidth;
+		const widthMethod: WidthMethod = this.root.ctx.widthMethod;
+		const modelText: string = measureEditText(withEffort, { widthMethod }) <= modelColumns ? withEffort : model;
+		const directory: string = displayDirectory(state.workspaceRoot);
+		this.setField("model", this.detailRows < 1 ? undefined : modelText);
+		this.setField("directory", this.detailRows < 2
+			? undefined : shortenTerminalPath(directory, directoryColumns, widthMethod));
 		this.setField("git", gitValue);
 		this.setField("scope", this.detailRows < 3 ? undefined : showTools ? state.scope : compactScope);
 		this.setField("tools", showTools ? toolStatus : undefined);
 		this.setField("gateway", showGateway ? "API key configured" : undefined);
+		for (const { root, first, second } of this.pairs) {
+			const parallel: boolean = this.paired && first.root.visible && second.root.visible;
+			root.visible = first.root.visible || second.root.visible;
+			root.flexDirection = parallel ? "row" : "column";
+			root.columnGap = parallel ? pairGap : 0;
+			first.root.width = parallel ? this.primaryWidth : "100%";
+			second.root.width = parallel ? this.railWidth - this.primaryWidth - pairGap : "100%";
+		}
 	}
 
 	/**
@@ -243,58 +349,45 @@ export class TerminalWelcome {
 	 * @param height 会话区可用行数
 	 */
 	private fit(width: number, height: number): void {
-		const panelWidth: number = Math.min(88, Math.max(1, width - (width >= 43 ? 4 : 2)));
-		const framed: boolean = height >= 8 && panelWidth >= 29;
-		const horizontalPadding: number = panelWidth >= 48 ? 2 : 1;
-		const contentWidth: number = panelWidth - 2 * horizontalPadding - (framed ? 2 : 0);
-		const wide: boolean = contentWidth >= 65 && height >= 12;
-		const banner: boolean = wide || (contentWidth >= 40 && height >= 18);
-		const labeledActions: boolean = contentWidth >= 66 && height >= 12;
-		const stackedActions: boolean = contentWidth < 28;
-		const actionHeight: number = stackedActions ? 3 : labeledActions ? 2 : 1;
-		const paddingY: number = height >= (banner && !wide ? 22 : 15) ? 1 : 0;
-		const topGap: number = !wide && height >= 12 ? 1 : 0;
-		const bottomGap: number = height >= 11 ? 1 : 0;
-		const detailsWidth: number = wide ? contentWidth - identityWidth - 3 : contentWidth;
-		// 先为标题和入口保留行数，窄屏只在必要时减少元数据
-		const fixedRows: number = (framed ? 2 : 0) + 2 * paddingY + (banner ? 7 : 1) + topGap
-			+ bottomGap + actionHeight;
-		this.detailRows = wide ? 6 : height - fixedRows;
-		this.valueWidth = detailsWidth - labelWidth;
-		this.root.justifyContent = this.detailRows >= 0 ? "center" : "flex-start";
-		this.panel.width = panelWidth;
-		this.panel.border = framed;
-		this.panel.paddingX = horizontalPadding;
-		this.panel.paddingY = paddingY;
-		this.main.flexDirection = wide ? "row" : "column";
-		this.main.columnGap = wide ? 3 : 0;
-		this.main.rowGap = topGap;
-		this.main.marginBottom = bottomGap;
-		this.identity.width = wide ? identityWidth : "100%";
+		const banner: boolean = width >= wordmarkColumns && height >= wordmarkRows + 7;
+		const stackedActions: boolean = width < 26;
+		const topMargin: number = height >= 9 ? 1 : 0;
+		const sectionGap: number = height >= 9 ? 1 : 0;
+		const actionRows: number = stackedActions ? this.rows.length : 1;
+		const identityRows: number = banner ? wordmarkRows : 1;
+		// 输入区和停靠面板占用的行由外层分配，欢迎区先为名称和真实操作预留空间
+		const available: number = height - topMargin - identityRows - 2 * sectionGap - actionRows;
+		this.railWidth = width;
+		this.paired = width >= 64 && available >= this.pairs.length;
+		this.primaryWidth = this.paired ? Math.floor(0.6 * width) : width;
+		this.detailRows = this.paired ? 2 * this.pairs.length : available;
+		this.root.paddingTop = topMargin;
+		this.identity.marginBottom = sectionGap;
+		this.details.marginBottom = sectionGap;
 		this.banner.visible = banner;
-		this.brand.content = banner ? this.fullTitle : this.compactTitle;
-		this.details.width = Math.max(1, detailsWidth);
+		this.brand.visible = !banner;
 		this.actions.flexDirection = stackedActions ? "column" : "row";
-		this.actions.columnGap = labeledActions ? 2 : 1;
-		this.fitActions(contentWidth, labeledActions);
+		this.fitActions(width);
 		if (this.state !== undefined) {
 			this.update(this.state);
 		}
 	}
 
 	/**
-	 * 宽屏用双行按钮承载说明，窄屏保留可点击的命令键位
-	 * @param width 面板内部可用列数
-	 * @param labeled 是否能完整显示三个按钮的说明
+	 * 在同一行展示可点击的实际命令
+	 * @param width 内容列当前可用列数
 	 */
-	private fitActions(width: number, labeled: boolean): void {
-		const buttonWidth: number = Math.floor((width - 4) / this.rows.length);
-		for (const { root, key, description, shortcut } of this.rows) {
-			const label: string = !labeled && shortcut.action === "help" && width >= 33 ? "? Help" : shortcut.key;
-			root.width = Math.max(1, Math.min(width, labeled ? buttonWidth : label.length + 2));
-			root.height = labeled ? 2 : 1;
-			key.content = t`${bold(label)}${labeled ? "  ›" : ""}`;
-			description.visible = labeled;
+	private fitActions(width: number): void {
+		let fullWidth: number = actionGap * (this.rows.length - 1);
+		for (const { shortcut } of this.rows) {
+			fullWidth += shortcut.key.length + shortcut.description.length + 2;
+		}
+
+		for (const { root, label, shortcut } of this.rows) {
+			const description: string = width >= fullWidth ? `  ${shortcut.description}`
+				: shortcut.action === "help" && width >= 31 ? " Help" : "";
+			root.width = Math.max(1, Math.min(width, shortcut.key.length + description.length));
+			label.content = t`${this.commandColor(bold(shortcut.key))}${description}`;
 		}
 	}
 

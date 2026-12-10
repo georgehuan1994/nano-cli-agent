@@ -15,6 +15,8 @@ export interface ITerminalTheme {
 	readonly muted: RGBA;
 	/** 由终端主题计算的强调色 */
 	readonly accent: RGBA;
+	/** 宽屏欢迎字标的填充色，无颜色时使用终端正文色 */
+	readonly welcomeFill: RGBA;
 	/** 编辑输入的底色 */
 	readonly composer: RGBA;
 	/** 无可探测底色时的输入框分隔线 */
@@ -39,6 +41,7 @@ const black: TRgb = [0, 0, 0];
 const white: TRgb = [255, 255, 255];
 const blue100: TRgb = [164, 205, 251];
 const blue200: TRgb = [99, 168, 248];
+const welcomeBlue: TRgb = [100, 163, 197];
 
 /**
  * 使用上游的亮度阈值判断宿主主题
@@ -147,6 +150,7 @@ export function terminalTheme(palette?: TPalette, level: TColorLevel = "rgb"): I
 		muted: bg !== undefined && fg !== undefined && rich ? readable(blend(fg, bg, 0.6), bg) : text,
 		accent: !rich ? text : bg === undefined ? RGBA.fromInts(...blue200)
 			: readable(light ? [28, 100, 200] : blue200, bg),
+		welcomeFill: rich ? RGBA.fromInts(...welcomeBlue) : text,
 		composer: bg === undefined || !rich ? background : RGBA.fromInts(...blend(shade, bg, light ? 0.04 : 0.12)),
 		composerRule: bg === undefined && rich ? RGBA.fromInts(128, 128, 128) : undefined,
 		prompt: !rich ? background : bg !== undefined ? RGBA.fromInts(...blend(shade, bg, light ? 0.02 : 0.16))
