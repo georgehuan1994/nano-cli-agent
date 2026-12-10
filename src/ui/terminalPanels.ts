@@ -8,6 +8,7 @@ import {
 	bold, BoxRenderable, dim, type RenderContext, ScrollBoxRenderable, type StyledText, t, TextRenderable,
 } from "@opentui/core";
 
+import type { ISessionSummary } from "../agent/sessions/store.js";
 import type { ITerminalState } from "./controller.js";
 import { commandNames, terminalCommands } from "./terminalCommands.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
@@ -116,7 +117,7 @@ export class TerminalGuide {
 	public resize(width: number, height: number): void {
 		this.columns.flexDirection = width >= 90 ? "row" : "column";
 		this.columns.gap = width >= 90 ? 3 : 1;
-		this.rows = width >= 90 ? 17 : 28;
+		this.rows = width >= 90 ? 19 : 30;
 		this.height = height;
 		this.resizePanel();
 	}
@@ -146,8 +147,12 @@ export class TerminalGuide {
 				`AGENTS.md:   ${state.projectInstructions}`,
 				`Permissions: ${state.scope}${state.executionAvailable ? "" : " (local execution unavailable)"}`,
 				`Context:     ${state.contextWindow === undefined ? "not configured" : String(state.contextWindow)}`,
+				...(state.sessionId === undefined ? [] : [
+					`Session:     ${state.sessionId}${state.sessionReadOnly === true ? " (read-only)" : ""}`,
+				]),
 				...(usage === "" ? [] : [usage]),
 				...(state.permissionStatus === undefined ? [] : [state.permissionStatus]),
+				...(state.sessionNotice === undefined ? [] : [state.sessionNotice]),
 			].join("\n"));
 			if (this.statusText !== details) {
 				this.statusText = details;
@@ -159,5 +164,155 @@ export class TerminalGuide {
 	/** 将面板限制在终端的一部分以便保留对话与输入 */
 	private resizePanel(): void {
 		this.view.height = Math.max(1, Math.min(this.page === "help" ? this.rows : 10, this.height - 7));
+	}
+}
+
+const sessionTimeFormat: Intl.DateTimeFormat = new Intl.DateTimeFormat("zh-CN", {
+	dateStyle: "short", timeStyle: "short", hourCycle: "h23",
+});
+
+/**
+ * 整理现有会话的标题和分支，保证每项只占预留行
+ * @param text 存储中保存的用户输入或分支名
+ */
+function sessionLabel(text: string): string {
+	return safeTerminalText(text).replace(/\s+/gu, " ").trim();
+}
+
+/**
+ * 将日志时间换算成本地终端时间
+ * @param updatedAt 会话最后一个事件的 ISO 时间
+ */
+function sessionTime(updatedAt: string): string {
+	const value: number = Date.parse(updatedAt);
+	return Number.isFinite(value) ? sessionTimeFormat.format(value) : "时间未知";
+}
+
+/** 在当前终端中按最近活动逐页浏览执行根的会话 */
+export class TerminalSessionPicker {
+	/** 占用输入区的键盘选择面板 */
+	public readonly view: BoxRenderable;
+	private readonly theme: ITerminalTheme;
+	private readonly rows: TextRenderable[] = [];
+	private readonly empty: TextRenderable;
+	private readonly details: TextRenderable;
+	private readonly notice: TextRenderable;
+	private readonly hint: TextRenderable;
+	private items: readonly ISessionSummary[] = [];
+	private index: number = 0;
+	private pageSize: number = 1;
+
+	/**
+	 * 建立按可见行复用的选择面板
+	 * @param context 当前终端渲染上下文
+	 * @param theme 当前终端的语义色板
+	 */
+	public constructor(context: RenderContext, theme: ITerminalTheme) {
+		this.theme = theme;
+		this.view = new BoxRenderable(context, {
+			id: "session-picker", width: "100%", flexDirection: "column", flexShrink: 0, visible: false,
+			paddingX: 2, paddingY: 1, backgroundColor: theme.shortcuts,
+		});
+		this.view.add(new TextRenderable(context, {
+			content: t`${bold("恢复当前目录的会话")}`, fg: theme.text, height: 1, flexShrink: 0,
+		}));
+		for (let slot: number = 0; slot < 8; slot++) {
+			const row: TextRenderable = new TextRenderable(context, {
+				height: 2, width: "100%", flexShrink: 0, wrapMode: "none", truncate: true, visible: false,
+			});
+			this.rows.push(row);
+			this.view.add(row);
+		}
+
+		this.empty = new TextRenderable(context, {
+			content: "当前目录暂无可恢复的会话", fg: theme.muted, width: "100%", height: 1, flexShrink: 0,
+		});
+		this.details = new TextRenderable(context, {
+			fg: theme.muted, width: "100%", height: 1, flexShrink: 0, truncate: true,
+		});
+		this.notice = new TextRenderable(context, {
+			fg: theme.text, width: "100%", maxHeight: 2, flexShrink: 0, wrapMode: "word", visible: false,
+		});
+		this.hint = new TextRenderable(context, {
+			fg: theme.muted, width: "100%", height: 1, flexShrink: 0, truncate: true,
+		});
+		this.view.add(this.empty);
+		this.view.add(this.details);
+		this.view.add(this.notice);
+		this.view.add(this.hint);
+	}
+
+	/** 取得用户当前选中的确切会话 */
+	public get selected(): ISessionSummary | undefined {
+		return this.items[this.index];
+	}
+
+	/**
+	 * 在短终端保留对话空间，选择项个数随行高调整
+	 * @param height 当前终端行数
+	 */
+	public resize(height: number): void {
+		const pageSize: number = Math.max(1, Math.min(this.rows.length, Math.floor((height - 4) / 4)));
+		if (this.pageSize !== pageSize) {
+			this.pageSize = pageSize;
+			this.draw();
+		}
+	}
+
+	/**
+	 * 显示控制器按最近活动排序的会话列表
+	 * @param items 未提供列表时隐藏选择面板
+	 * @param notice 当前选择器需要展示的恢复提醒
+	 */
+	public show(items: readonly ISessionSummary[] | undefined, notice: string | undefined): void {
+		this.view.visible = items !== undefined;
+		this.notice.visible = notice !== undefined;
+		this.notice.content = notice === undefined ? "" : safeTerminalText(notice);
+		if (items !== undefined && items !== this.items) {
+			this.items = items;
+			this.index = 0;
+			this.draw();
+		}
+	}
+
+	/**
+	 * 在边界内移动已选会话
+	 * @param direction 向更近或更早的会话移动
+	 * @param page 为真时移动一屏，否则移动一项
+	 */
+	public move(direction: -1 | 1, page: boolean): void {
+		const index: number = Math.max(0, Math.min(this.items.length - 1,
+			this.index + direction * (page ? this.pageSize : 1)));
+		if (index !== this.index) {
+			this.index = index;
+			this.draw();
+		}
+	}
+
+	/** 绘制可见窗口、时间和当前项的完整标识 */
+	private draw(): void {
+		const first: number = Math.max(0, Math.min(this.index - Math.floor(this.pageSize / 2),
+			this.items.length - this.pageSize));
+		for (const [slot, row] of this.rows.entries()) {
+			const index: number = first + slot;
+			const entry: ISessionSummary | undefined = slot < this.pageSize ? this.items[index] : undefined;
+			row.visible = entry !== undefined;
+			if (entry !== undefined) {
+				const selected: boolean = index === this.index;
+				const flag: string = entry.incomplete ? "[未完成] " : "";
+				const branch: string = entry.branch === undefined ? "无分支" : sessionLabel(entry.branch);
+				const title: string = `${selected ? "› " : "  "}${flag}${sessionLabel(entry.title)}`;
+				row.content = `${title}\n  ${sessionTime(entry.updatedAt)} · ${branch}`;
+				row.attributes = selected ? this.theme.selectionAttributes : 0;
+				row.fg = selected ? this.theme.selectionText : this.theme.text;
+				row.bg = selected ? this.theme.selection : this.theme.shortcuts;
+			}
+		}
+
+		const selected: ISessionSummary | undefined = this.selected;
+		this.empty.visible = selected === undefined;
+		this.details.visible = selected !== undefined;
+		this.details.content = selected === undefined ? "" : `ID ${safeTerminalText(selected.id)}`;
+		this.hint.content = selected === undefined ? "Esc 返回" : "↑/↓ 选择 · Enter 恢复 · Esc 返回";
 	}
 }

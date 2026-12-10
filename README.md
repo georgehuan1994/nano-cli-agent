@@ -55,6 +55,7 @@ Linux 发布包只携带示例配置。运行时优先读取当前进程的环�
 | 跳到对话的开头或末尾 | `/home` 回到开头，Ctrl+End 回到底部。 |
 | 打开快捷键帮助或会话状态 | 空白输入区按 `?`，或输入 `/help`、`/status`。 |
 | 查找命令 | 在空白输入区键入 `/`，用 ↑ / ↓ 选择、Enter 执行、Tab 补全。 |
+| 新开或恢复会话 | `/new` 新开会话，`/resume` 用方向键选择会话并按 Enter 恢复，`/resume <id>` 直接恢复。 |
 | 发送消息或插入换行 | Enter 或 Shift+Enter。支持直接粘贴多行文本。 |
 | 浏览输入历史 | ↑ / ↓。返回最新位置可恢复未提交的草稿。 |
 | 查看已执行的工具 | 用 Alt+↑ / ↓ 选中工具记录，再用 Alt+Enter 展开或折叠。连续成功的只读操作默认合为一组，展开后可以逐条查看。 |
@@ -65,6 +66,14 @@ Linux 发布包只携带示例配置。运行时优先读取当前进程的环�
 已发送的输入保存在启动目录的 `.nano-cli-agent-history.jsonl`，以便下次启动时使用方向键回翻。文件为明文，已由 Git 忽略。删除它即可清除跨会话的输入历史。当前会话的回复和工具结果可通过 `searchHistory` 和 `readHistoryItem` 回查。启用上下文窗口估算后，输入超过窗口的 80% 时会调用当前模型摘要较早的轮次。原记录仍可回查，摘要请求按网关的用量规则计费。
 
 网页搜索使用独立的 DeepSeek Search API，并展示查询结果和来源。搜索返回 HTTP 401 时，可核对同一个 `OPENAI_API_KEY` 是否也支持 DeepSeek 官方搜索。 [DeepSeek 搜索文档](https://api-docs.deepseek.com/zh-cn/guides/search/)
+
+### 恢复会话
+
+`nca` 在当前执行目录新开会话，`nca resume` 显示该目录最近活动的会话，`nca resume <id>` 直接打开指定会话。源码入口使用 `pnpm start resume [id]`。可以从 `/status` 查看当前会话 ID。不同执行目录和 Git worktree 分开记录。
+
+恢复后可查看原请求、已确认的操作和待核实事项。发送新消息后才会请求模型，旧工具调用会作为历史供核对。后台作业和宿主授权的有效期随原运行进程结束。另一个终端持有会话时，当前终端可以只读查看已保存的记录。
+
+会话日志是本机明文，包含对话和执行结果。Windows 保存在 `%USERPROFILE%\.nano-cli-agent\state`，Linux 保存在 `$XDG_STATE_HOME/nano-cli-agent`，未设置时使用 `~/.local/state/nano-cli-agent`。每个会话目录中的 `events.jsonl` 保存已记录的事件。日志尾行因意外退出被截断时，下一次获得写入权的进程会先备份尾行再修复。
 
 ## 工作区与宿主授权
 

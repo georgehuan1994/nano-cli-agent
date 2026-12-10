@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import { ExecutionOutput } from "./output.js";
 import { isTerminalDimension, type ITerminalSubscription, TerminalOutput } from "./terminalOutput.js";
 import type {
-	ICommandBackend, IExecutionFailure, IExecutionReport, IExecutionSummary, IExecutionTerminal, IJobRunOptions,
-	ILaunchRequest, IRunningProcess, IWriteStdinInput, TBackendExit, TBackendStart, TExecutionResult, TJobStatus,
-	TOutputChannel, TTerminalEvent, TWriteScope,
+	ICommandBackend, IExecutionCallContext, IExecutionFailure, IExecutionReport, IExecutionSummary, IExecutionTerminal,
+	IJobRunOptions, ILaunchRequest, IRecordedExecution, IRunningProcess, IWriteStdinInput, TBackendExit, TBackendStart,
+	TExecutionRecorder, TExecutionResult, TJobStatus, TOutputChannel, TTerminalEvent, TWriteScope,
 } from "./types.js";
 
 /** 工具单次等待的最大毫秒数 */
@@ -133,6 +133,8 @@ class ExecutionJob {
 	private readonly terminal: TerminalOutput | undefined;
 	private readonly exited: Promise<TBackendExit | undefined>;
 	private readonly afterSettle: (job: ExecutionJob) => void;
+	private readonly recordExecution: TExecutionRecorder | undefined;
+	private readonly launched: IRecordedExecution | undefined;
 	private readonly waiters: Set<() => void> = new Set();
 	private readonly inputLifetime: AbortController = new AbortController();
 	private handoff: THandoffState = "foreground";
@@ -155,11 +157,13 @@ class ExecutionJob {
 	 * @param terminal 仅宿主 PTY 持有的原始终端输出
 	 * @param timeoutMs 从成功启动起计算的硬超时
 	 * @param afterSettle 结算后更新会话留存的回调
+	 * @param recordExecution 用于后续显式作业操作的记录器
+	 * @param launched 绑定发起轮次的启动记录
 	 */
 	public constructor(
 		request: ILaunchRequest, started: Extract<TBackendStart, { status: "started" }>,
 		output: ExecutionOutput, terminal: TerminalOutput | undefined, timeoutMs: number | undefined,
-		afterSettle: (job: ExecutionJob) => void,
+		afterSettle: (job: ExecutionJob) => void, recordExecution?: TExecutionRecorder, launched?: IRecordedExecution,
 	) {
 		this.request = request;
 		this.scope = request.scope;
@@ -168,6 +172,8 @@ class ExecutionJob {
 		this.output = output;
 		this.terminal = terminal;
 		this.afterSettle = afterSettle;
+		this.recordExecution = recordExecution;
+		this.launched = launched;
 		this.exited = this.observeExit();
 		if (timeoutMs !== undefined) {
 			this.scheduleTimeout(this.startTime + timeoutMs);
@@ -226,6 +232,16 @@ class ExecutionJob {
 		};
 	}
 
+	/** 保留 PTY 生命周期和退出结果，终端回显只留在内存的滚动记录 */
+	public recordedReport(): IExecutionReport {
+		const report: IExecutionReport = this.report();
+		if (report.inputMode !== "pty") {
+			return report;
+		}
+
+		return { ...report, output: { ...report.output, chunks: [] } };
+	}
+
 	/** 通知等待新增日志或状态的调用者 */
 	public notify(): void {
 		for (const waiter of this.waiters) {
@@ -270,11 +286,14 @@ class ExecutionJob {
 	 * 将写入和 EOF 操作串行提交，每一步实际开始前检查权限生命周期
 	 * @param input 已通过工具输入校验的操作
 	 * @param signal 当前调用的取消信号
+	 * @param context 发起本次写入的工具上下文
 	 */
-	public writeInput(input: IWriteStdinInput, signal?: AbortSignal): Promise<IExecutionFailure | undefined> {
+	public writeInput(
+		input: IWriteStdinInput, signal?: AbortSignal, context?: IExecutionCallContext,
+	): Promise<IExecutionFailure | undefined> {
 		/** 等上一次输入结算后再次校验当前作业 */
 		const send: () => Promise<IExecutionFailure | undefined> = (): Promise<IExecutionFailure | undefined> =>
-			this.sendInput(input, signal);
+			this.sendInput(input, signal, context);
 		return this.enqueueInput(send);
 	}
 
@@ -352,10 +371,26 @@ class ExecutionJob {
 	}
 
 	/**
+	 * 只记录实际会发起回收的显式停止请求
+	 * @param context 发起本次停止的工具上下文
+	 */
+	public stop(context?: IExecutionCallContext): IExecutionReport {
+		if (this.active && this.stopTask === undefined) {
+			const recorded: IRecordedExecution | undefined = this.recordExecution?.({
+				tool: "stopExecution", jobId: this.id, cwd: this.request.cwd, scope: this.scope,
+			}, context);
+			void this.requestStop("stopped", recorded).catch(ignoreStopFailure);
+		}
+
+		return this.report();
+	}
+
+	/**
 	 * 标记正在回收并复用现有的终止任务
 	 * @param cause 首次触发终止的原因
+	 * @param recorded 发起回收的显式工具操作记录
 	 */
-	public requestStop(cause: TStopCause): Promise<void> {
+	public requestStop(cause: TStopCause, recorded?: IRecordedExecution): Promise<void> {
 		if (!this.active) {
 			return Promise.resolve();
 		}
@@ -366,7 +401,7 @@ class ExecutionJob {
 
 		this.stopCause ??= cause;
 		/** 在开始回收前先公开可复用的任务，避免同步重入 */
-		const stop: () => Promise<void> = (): Promise<void> => this.terminate();
+		const stop: () => Promise<void> = (): Promise<void> => this.terminate(recorded);
 		this.stopTask = Promise.resolve().then(stop);
 		this.status = "stopping";
 		this.message = undefined;
@@ -389,8 +424,11 @@ class ExecutionJob {
 	 * 调用后端写入或关闭 stdin，拒绝失去权限或作业已结算后的操作
 	 * @param input 要执行的 stdin 操作
 	 * @param signal 当前工具调用的取消信号
+	 * @param context 发起本次写入的工具上下文
 	 */
-	private async sendInput(input: IWriteStdinInput, signal?: AbortSignal): Promise<IExecutionFailure | undefined> {
+	private async sendInput(
+		input: IWriteStdinInput, signal?: AbortSignal, context?: IExecutionCallContext,
+	): Promise<IExecutionFailure | undefined> {
 		if (signal?.aborted === true) {
 			return this.failure("cancelled", "输入操作已取消");
 		}
@@ -410,23 +448,37 @@ class ExecutionJob {
 		const operation: AbortSignal = signal === undefined
 			? this.inputLifetime.signal
 			: AbortSignal.any([signal, this.inputLifetime.signal]);
+		const recorded: IRecordedExecution | undefined = this.recordExecution?.({
+			tool: "writeStdin", jobId: this.id, cwd: this.request.cwd, scope: this.scope,
+			inputBytes: Buffer.byteLength(input.chars ?? ""), closeStdin: input.closeStdin === true,
+		}, context);
+		let wrote: boolean = false;
+		let closed: boolean = false;
+		let failure: IExecutionFailure | undefined;
 		try {
 			if (input.chars !== undefined && input.chars.length > 0) {
 				await this.process.writeStdin(input.chars, operation);
+				wrote = true;
 			}
 
 			if (input.closeStdin === true) {
 				operation.throwIfAborted();
 				await this.process.closeStdin(operation);
 				this.stdinClosed = true;
+				closed = true;
 			}
-
-			return undefined;
 		} catch (error) {
-			return operation.aborted
+			failure = operation.aborted
 				? this.failure("cancelled", "输入操作已取消")
 				: this.failure("spawn_failed", `无法使用标准输入：${errorMessage(error)}`);
 		}
+
+		// 即使调用取消也要交回已被后端确认的部分写入或关闭结果
+		recorded?.finish({
+			status: failure?.status ?? "ok", wrote, closed,
+			...(failure === undefined ? {} : { message: failure.message }),
+		});
+		return failure;
 	}
 
 	/** 等待后端确认进程退出并完成输出，保持手动回收的独立确认 */
@@ -449,8 +501,11 @@ class ExecutionJob {
 		return result;
 	}
 
-	/** 调用后端回收并等待末尾输出，失败后允许再次停止 */
-	private async terminate(): Promise<void> {
+	/**
+	 * 调用后端回收并等待末尾输出，失败后允许再次停止
+	 * @param recorded 发起回收的显式工具操作记录
+	 */
+	private async terminate(recorded?: IRecordedExecution): Promise<void> {
 		try {
 			await this.process.stop();
 			await this.exited;
@@ -459,14 +514,18 @@ class ExecutionJob {
 			this.stopTask = undefined;
 			if (this.outcome !== undefined) {
 				this.complete(this.outcome.status, this.outcome.status === "exited" ? undefined : this.outcome.message);
+				recorded?.finish(this.recordedReport());
 				return;
 			}
 
 			this.status = "running";
 			this.message = `未能确认进程树已停止：${errorMessage(error)}`;
 			this.notify();
+			recorded?.finish(this.failure("spawn_failed", this.message));
 			throw error;
 		}
+
+		recorded?.finish(this.recordedReport());
 	}
 
 	/**
@@ -502,12 +561,15 @@ class ExecutionJob {
 		this.terminal?.close();
 		this.notify();
 		this.afterSettle(this);
+		// 仅在进程树实际结算时履行启动记录，避免交回或丢弃作业时重复报告
+		this.launched?.settle(this.recordedReport());
 	}
 }
 
 /** 把受控后端进程关联到单次会话中的作业和输出页 */
 export class ExecutionJobs {
 	private readonly backend: ICommandBackend;
+	private readonly recordExecution: TExecutionRecorder | undefined;
 	private readonly jobs: Map<string, ExecutionJob> = new Map();
 	private readonly pending: Set<IPendingStart> = new Set();
 	private readonly settled: string[] = [];
@@ -516,9 +578,11 @@ export class ExecutionJobs {
 	/**
 	 * 建立只调用注入后端的作业管理器
 	 * @param backend 负责启动和回收进程树的后端
+	 * @param recordExecution 已获得授权的副作用记录器
 	 */
-	public constructor(backend: ICommandBackend) {
+	public constructor(backend: ICommandBackend, recordExecution?: TExecutionRecorder) {
 		this.backend = backend;
+		this.recordExecution = recordExecution;
 	}
 
 	/**
@@ -553,7 +617,7 @@ export class ExecutionJobs {
 		options.signal?.addEventListener("abort", cancelRun, { once: true });
 		/** 后端启动前先把请求注册为可回收的待启动任务 */
 		const begin: () => Promise<ExecutionJob | IExecutionFailure> = ():
-			Promise<ExecutionJob | IExecutionFailure> => this.start(request, controller.signal, timeoutMs);
+			Promise<ExecutionJob | IExecutionFailure> => this.start(request, controller.signal, timeoutMs, options.context);
 		const launch: IPendingStart = {
 			scope: request.scope, controller, result: Promise.resolve().then(begin),
 		};
@@ -632,8 +696,11 @@ export class ExecutionJobs {
 	 * 执行输入操作，必要时等待增量输出或状态变化
 	 * @param input 作业编号、输入内容和分页位置
 	 * @param signal 当前轮次的取消信号
+	 * @param context 发起本次写入的工具上下文
 	 */
-	public async writeStdin(input: IWriteStdinInput, signal?: AbortSignal): Promise<TExecutionResult> {
+	public async writeStdin(
+		input: IWriteStdinInput, signal?: AbortSignal, context?: IExecutionCallContext,
+	): Promise<TExecutionResult> {
 		const job: ExecutionJob | undefined = this.jobs.get(input.sessionId);
 		if (job?.visible !== true) {
 			return { status: "not_found", message: "找不到该执行作业" };
@@ -646,7 +713,7 @@ export class ExecutionJobs {
 		}
 
 		if (input.closeStdin === true || (input.chars !== undefined && input.chars.length > 0)) {
-			const error: IExecutionFailure | undefined = await job.writeInput(input, signal);
+			const error: IExecutionFailure | undefined = await job.writeInput(input, signal, context);
 			if (error !== undefined) {
 				return error;
 			}
@@ -662,15 +729,19 @@ export class ExecutionJobs {
 	/**
 	 * 发起一次回收并立即交回当前状态和日志
 	 * @param sessionId 要回收的作业编号
+	 * @param context 发起本次停止的工具上下文
 	 */
-	public stop(sessionId: string): TExecutionResult {
+	public stop(sessionId: string, context?: IExecutionCallContext): TExecutionResult {
 		const job: ExecutionJob | undefined = this.jobs.get(sessionId);
 		if (job?.visible !== true) {
 			return { status: "not_found", message: "找不到该执行作业" };
 		}
 
-		void job.requestStop("stopped").catch(ignoreStopFailure);
-		return job.report();
+		try {
+			return job.stop(context);
+		} catch (error) {
+			return job.failure("spawn_failed", errorMessage(error));
+		}
 	}
 
 	/**
@@ -692,10 +763,11 @@ export class ExecutionJobs {
 	 * @param request 实际启动请求
 	 * @param signal 启动及前台阶段的取消状态
 	 * @param timeoutMs 成功启动后的硬超时
+	 * @param context 发起启动的工具上下文
 	 */
-	private async start(request: ILaunchRequest, signal: AbortSignal, timeoutMs?: number): Promise<
-		ExecutionJob | IExecutionFailure
-	> {
+	private async start(
+		request: ILaunchRequest, signal: AbortSignal, timeoutMs?: number, context?: IExecutionCallContext,
+	): Promise<ExecutionJob | IExecutionFailure> {
 		if (isAborted(signal)) {
 			return cancelledStart(request);
 		}
@@ -726,15 +798,23 @@ export class ExecutionJobs {
 			}
 		}
 
+		const recorded: IRecordedExecution | undefined = this.recordExecution?.({
+			tool: request.action.kind === "command" ? "execCommand" : "runCode", request,
+		}, context);
 		let result: TBackendStart;
 		try {
 			result = await this.backend.start(request, capture, signal);
 		} catch (error) {
-			result = { status: "spawn_failed", message: errorMessage(error) };
+			// 没有后端确认时保留未结算的启动意图，由恢复流程核对可能已发生的操作
+			return signal.aborted ? cancelledStart(request) : {
+				status: "spawn_failed", message: errorMessage(error), scope: request.scope, cwd: request.cwd,
+			};
 		}
 
 		if (result.status !== "started") {
-			return signal.aborted ? cancelledStart(request) : { scope: request.scope, cwd: request.cwd, ...result };
+			const failure: IExecutionFailure = { scope: request.scope, cwd: request.cwd, ...result };
+			recorded?.finish(failure);
+			return signal.aborted ? cancelledStart(request) : failure;
 		}
 
 		/**
@@ -745,9 +825,12 @@ export class ExecutionJobs {
 			this.retainSettled(settled);
 		};
 
-		const job: ExecutionJob = new ExecutionJob(request, result, output, terminal, timeoutMs, onSettle);
+		const job: ExecutionJob = new ExecutionJob(
+			request, result, output, terminal, timeoutMs, onSettle, this.recordExecution, recorded,
+		);
 		target.job = job;
 		this.jobs.set(job.id, job);
+		recorded?.finish(job.recordedReport());
 		return job;
 	}
 

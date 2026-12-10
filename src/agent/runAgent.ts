@@ -13,7 +13,7 @@ import {
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { createOpenAIModel } from "./config.js";
 import { ContextWindow, ContextWindowError } from "./context/contextWindow.js";
-import { type HistoryTurn, SessionHistory } from "./context/sessionHistory.js";
+import { type HistoryTurn, type IHistoryCommit, SessionHistory } from "./context/sessionHistory.js";
 import type { ExecutionSession } from "./execution/session.js";
 import { filterCompatibleMessages } from "./system/filterMessages.js";
 import type { IProjectInstructions } from "./system/projectInstructions.js";
@@ -34,6 +34,8 @@ interface IRunOptions {
 	executionSession?: ExecutionSession;
 	/** 在本轮开始时读取并固定的项目规则 */
 	projectInstructions?: IProjectInstructions;
+	/** 成功答复发布前持久化消息组和摘要，失败时不提交内存历史 */
+	beforeCommit?: (record: IHistoryCommit, result: IRunResult) => void;
 }
 
 export interface IRunResult {
@@ -189,8 +191,17 @@ export async function runAgent(
 			abortSignal.throwIfAborted();
 
 			// 最终答复有效才一起写回本轮消息和摘要，失败或取消不会提交暂存内容
-			turn.commit(context.checkpoint);
-			return { text, usage: { ...usage, contextTokens: stepUsage.totalTokens } };
+			const completed: IRunResult = { text, usage: { ...usage, contextTokens: stepUsage.totalTokens } };
+			/**
+			 * 在会话档案提交前交付本轮完整结果
+			 * @param record 本轮新增消息及其摘要边界
+			 */
+			function persist(record: IHistoryCommit): void {
+				options.beforeCommit?.(record, completed);
+			}
+
+			turn.commit(context.checkpoint, options.beforeCommit === undefined ? undefined : persist);
+			return completed;
 		}
 	} catch (error) {
 		if (callerSignal?.aborted === true) {

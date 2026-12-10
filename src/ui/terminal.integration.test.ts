@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { existsSync, mkdirSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,7 @@ import type {
 } from "../agent/execution/types.js";
 import { startWindowsHost } from "../agent/execution/windows/host.js";
 import { type IWindowsInvocation, windowsChildEnvironment } from "../agent/execution/windows/invocation.js";
+import { type ISessionEvent, parseSessionEvent } from "../agent/sessions/events.js";
 
 const cliEntry: string = fileURLToPath(new URL("../cli.ts", import.meta.url));
 const launcher: string = fileURLToPath(new URL("../../dist/native/nano-windows-launcher.exe", import.meta.url));
@@ -27,6 +28,20 @@ interface IChatMessage {
 	role: string;
 	/** 工具结果 JSON 或会话消息 */
 	content?: string;
+	/** 助手发起的工具调用编号及名称 */
+	tool_calls?: readonly IChatToolCall[];
+	/** 工具答复对应的助手调用编号 */
+	tool_call_id?: string;
+}
+
+interface IChatToolCall {
+	/** 网关交回并由 SDK 沿用的调用编号 */
+	id: string;
+	/** 由 Chat Completions 编码的调用名称 */
+	function: {
+		/** 实际执行的工具名 */
+		name: string;
+	};
 }
 
 interface IChatBody {
@@ -134,26 +149,36 @@ function handleRequest(request: IncomingMessage, response: ServerResponse): void
  * @param scratch 工作区外的临时文件目录
  * @param port 回环模拟服务端口
  * @param bin 安装生成的 Windows 命令路径
+ * @param args 源码启动参数或安装版的 resume 参数
  */
-function invocation(workspace: string, scratch: string, port: number, bin?: string): IWindowsInvocation {
+function invocation(
+	workspace: string, scratch: string, port: number, bin?: string, ...args: readonly string[]
+): IWindowsInvocation {
+	const profile: string = join(scratch, "profile");
+	mkdirSync(profile, { recursive: true });
 	const env: Record<string, string> = {
 		...windowsChildEnvironment(workspace, scratch),
+		USERPROFILE: profile,
 		OPENAI_BASE_URL: `http://127.0.0.1:${String(port)}/v1`,
 		OPENAI_API_KEY: "local-fixture", OPENAI_MODEL: "fixture",
 	};
 	if (bin === undefined) {
 		return {
 			workspaceRoot: workspace, cwd: workspace, inputMode: "pty", env,
-			program: process.execPath, args: ["--no-experimental-ffi", "--import", import.meta.resolve("tsx"), cliEntry],
+			program: process.execPath,
+			args: ["--no-experimental-ffi", "--import", import.meta.resolve("tsx"), cliEntry, ...args],
 		};
 	}
 
-	// 使用固定的 PowerShell 命令调用 pnpm 安装生成的 shim，安装路径通过环境传递
+	// 使用固定的 PowerShell 命令调用 pnpm 安装生成的 shim，安装路径和会话编号通过环境传递
+	const id: string | undefined = args[0] === "resume" ? args[1] : undefined;
+	const command: string = id === undefined ? "& $env:NANO_E2E_SHIM; exit $LASTEXITCODE"
+		: "& $env:NANO_E2E_SHIM resume $env:NANO_E2E_SESSION_ID; exit $LASTEXITCODE";
 	return {
 		workspaceRoot: workspace, cwd: workspace, inputMode: "pty",
 		program: join(env["SystemRoot"] ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-		args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "& $env:NANO_E2E_SHIM; exit $LASTEXITCODE"],
-		env: { ...env, NANO_E2E_SHIM: bin },
+		args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+		env: { ...env, NANO_E2E_SHIM: bin, ...(id === undefined ? {} : { NANO_E2E_SESSION_ID: id }) },
 	};
 }
 
@@ -284,7 +309,7 @@ async function interactiveConpty(bin?: string): Promise<void> {
 			await press("deny terminal\r");
 			await waitFor("› 3. No, and tell nca", denyStart);
 			await press("\r");
-			await waitFor("pty-job-denied", denyStart);
+			await waitFor("用户未授权此次宿主操作", denyStart);
 		}
 
 		const cancelStart: number = offset();
@@ -321,6 +346,20 @@ async function interactiveConpty(bin?: string): Promise<void> {
 			?? { status: "spawn_failed", message: "终端未按时退出" };
 		assert.deepEqual(exited, { status: "exited", exitCode: 0 });
 		assert.ok(output().includes("\u001b[?1049l"));
+		if (bin !== undefined) {
+			const stateRoot: string = join(scratch, "profile", ".nano-cli-agent", "state");
+			const ids: string[] = await readdir(stateRoot);
+			assert.equal(ids.length, 1);
+			const id: string | undefined = ids[0];
+			assert.ok(id !== undefined);
+			active = await startConpty(invocation(workspace, scratch, port, bin, "resume", id));
+			await active.waitFor("Ask nca to do anything", 0, 20_000);
+			await active.press("/status\r");
+			await active.waitFor(id);
+			await active.press("\u0003");
+			assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+			assert.deepEqual(await readdir(stateRoot), ids);
+		}
 	} finally {
 		try {
 			await active?.job.stop();
@@ -451,7 +490,7 @@ async function projectRulesConpty(): Promise<void> {
 	}
 }
 
-type TSelfDevelopmentCase = "complete" | "before-result" | "after-result";
+type TSelfDevelopmentCase = "complete" | "before-write" | "before-result" | "after-result";
 
 const initialPermissions: string = [
 	"module.exports = (arg, scope) => arg === 'workspace' ? 'workspace' : 'usage';",
@@ -471,17 +510,49 @@ const verificationSource: string = [
 ].join("\n");
 
 /**
- * 在真实 ConPTY 上重现写入和模型请求终态之间的三个时间窗口
- * @param scenario 决定保留最终答复、在结果前终止或在结果后断开连接
+ * 读取一次完整进程结束后留下的 JSONL 事实
+ * @param directory 夹具独占的状态目录
+ * @param sessionId 首次启动创建的会话编号
+ */
+async function readFixtureEvents(directory: string, sessionId: string): Promise<ISessionEvent[]> {
+	const text: string = await readFile(join(directory, sessionId, "events.jsonl"), "utf8");
+	return text.trimEnd().split("\n").map(parseSessionEvent);
+}
+
+/**
+ * 核对 SDK 恢复后的用户内容、助手调用、匹配结果和最终答复
+ * @param messages 网关实际收到的继续对话请求
+ */
+function assertCompletedHistory(messages: readonly IChatMessage[]): void {
+	const [, user, assistant, tool, final]: readonly IChatMessage[] = messages;
+	assert.equal(user?.role, "user");
+	assert.equal(user.content, "m0-edit");
+	assert.equal(assistant?.role, "assistant");
+	assert.equal(assistant.tool_calls?.[0]?.function.name, "execCommand");
+	assert.equal(assistant.tool_calls[0].id, "m0-apply");
+	assert.equal(tool?.role, "tool");
+	assert.equal(tool.tool_call_id, "m0-apply");
+	const result: TExecutionResult = JSON.parse(tool.content ?? "null") as TExecutionResult;
+	assert.equal(result.status, "exited");
+	assert.equal(result.exitCode, 0);
+	assert.equal(final?.role, "assistant");
+	assert.equal(final.content, "m0-edit-and-test-completed");
+}
+
+/**
+ * 在真实 ConPTY 上重现写入和模型请求终态之间的时间窗口
+ * @param scenario 决定保留最终答复、在实际写入或结果前终止，或在结果后断开连接
  */
 async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<void> {
 	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nano-m0-conpty-"));
 	const workspace: string = join(scratch, "workspace");
 	const sourcePath: string = join(workspace, "permissions.cjs");
 	const receipt: string = join(workspace, "runs.txt");
+	const stateRoot: string = join(scratch, "profile", ".nano-cli-agent", "state");
+	const killed: boolean = scenario === "before-write" || scenario === "before-result";
+	const probes: Map<string, readonly IChatMessage[]> = new Map<string, readonly IChatMessage[]>();
 	let calls: number = 0;
 	let receivedResult: TExecutionResult | undefined;
-	let resumedWithToolHistory: boolean | undefined;
 	let failure: unknown;
 
 	/**
@@ -492,16 +563,11 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 	async function respond(request: IncomingMessage, response: ServerResponse): Promise<void> {
 		const { messages }: IChatBody = await readChat(request);
 		const last: IChatMessage | undefined = messages.at(-1);
-		if (last?.content === "m0-check") {
-			/** 判断后续请求是否带着上一轮工具历史
-			 * @param message 请求包含的一条消息
-			 */
-			function isTool(message: IChatMessage): boolean {
-				return message.role === "tool";
-			}
-
-			resumedWithToolHistory = messages.some(isTool);
-			sendChat(response, { role: "assistant", content: "m0-check-replied" }, true);
+		const probe: string | undefined = last?.role === "user" ? last.content?.split("\n").at(-1) : undefined;
+		if (probe === "m0-check" || probe === "m1b-resume-check" || probe === "m1b-fresh-check") {
+			assert.equal(probes.has(probe), false);
+			probes.set(probe, messages);
+			sendChat(response, { role: "assistant", content: `${probe}-replied` }, true);
 			return;
 		}
 
@@ -526,6 +592,7 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		assert.equal(last?.content, "m0-edit");
 		calls++;
 		const command: string = [
+			...(scenario === "before-write" ? ["Start-Sleep -Seconds 30"] : []),
 			`[IO.File]::WriteAllText((Join-Path $PWD 'permissions.cjs'), '${
 				editedPermissions.replaceAll("'", "''")
 			}')`,
@@ -578,39 +645,125 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		const launch: IWindowsInvocation = invocation(workspace, scratch, port);
 		active = await startConpty(launch);
 		await active.waitFor("Ask nca to do anything", 0, 20_000);
+		const ids: string[] = await readdir(stateRoot);
+		assert.equal(ids.length, 1);
+		const id: string | undefined = ids[0];
+		assert.ok(id !== undefined);
 		await active.press("m0-edit\r");
 
-		if (scenario === "before-result") {
+		if (killed) {
 			const signal: AbortSignal = AbortSignal.timeout(8_000);
-			while (!existsSync(receipt) || await readFile(receipt, "utf8") !== "write\n") {
-				await delay(30, undefined, { signal });
+			if (scenario === "before-write") {
+				const path: string = join(stateRoot, id, "events.jsonl");
+				// 确认完整的进程启动记录已落盘，但命令仍在首次写入前等待
+				while (!/"type":"operation\.finished"[^\n]+\n/u.test(await readFile(path, "utf8"))) {
+					await delay(30, undefined, { signal });
+				}
+
+				assert.equal(existsSync(receipt), false);
+				assert.equal(await readFile(sourcePath, "utf8"), initialPermissions);
+			} else {
+				while (!existsSync(receipt) || await readFile(receipt, "utf8") !== "write\n") {
+					await delay(30, undefined, { signal });
+				}
+
+				// 从磁盘确认写入已发生，确保终止点在工具首份结果之前
+				assert.equal(await readFile(sourcePath, "utf8"), editedPermissions);
 			}
 
-			// 从磁盘确认写入已发生，确保终止点在工具首份结果之前
-			assert.equal(await readFile(sourcePath, "utf8"), editedPermissions);
 			assert.equal(receivedResult, undefined);
+			// Native launcher 使用 TerminateJobObject 强制终止整棵进程树并返回非零退出码
 			await active.job.stop();
+			assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 1 });
 		} else {
 			await active.waitFor(scenario === "complete" ? "m0-edit-and-test-completed" : /模型请求失败|网关请求失败/u);
 			assert.equal(receivedResult?.status, "exited");
 			assert.equal(receivedResult.exitCode, 0, JSON.stringify(receivedResult.output.chunks));
-			await active.press("m0-check\r");
-			await active.waitFor("m0-check-replied");
-			assert.equal(resumedWithToolHistory, scenario === "complete");
+			if (scenario === "complete") {
+				await active.press("m0-check\r");
+				await active.waitFor("m0-check-replied");
+				assertCompletedHistory(probes.get("m0-check") ?? []);
+			}
+
 			await active.press("\u0003");
 			assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
 		}
 
-		active = await startConpty(launch);
+		const persisted: ISessionEvent[] = await readFixtureEvents(stateRoot, id);
+		const [created, turn, intent, started, settlement, finish]: readonly ISessionEvent[] = persisted;
+		assert.equal(created?.data.type, "session.created");
+		assert.equal(created.sessionId, id);
+		assert.equal(turn?.data.type, "turn.started");
+		assert.equal(turn.data.prompt, "m0-edit");
+		assert.equal(intent?.data.type, "operation.started");
+		assert.equal(intent.data.tool, "execCommand");
+		assert.equal(intent.data.turnId, turn.data.turnId);
+		if (killed) {
+			assert.ok(started === undefined || started.data.type === "operation.finished");
+			assert.equal(settlement, undefined);
+			assert.equal(finish, undefined);
+		} else {
+			assert.equal(started?.data.type, "operation.finished");
+			assert.equal(started.data.operationId, intent.data.operationId);
+			assert.equal(settlement?.data.type, "job.finished");
+			assert.equal(settlement.data.operationId, intent.data.operationId);
+			assert.equal(settlement.data.result.exitCode, 0);
+			assert.equal(finish?.data.type, "turn.finished");
+			assert.equal(finish.data.status, scenario === "complete" ? "completed" : "failed");
+		}
+
+		active = await startConpty(invocation(workspace, scratch, port, undefined, "resume", id));
 		await active.waitFor("Ask nca to do anything", 0, 20_000);
-		await active.press("m0-check\r");
-		await active.waitFor("m0-check-replied");
+		await active.waitFor("m0-edit");
+		await active.waitFor(killed ? "execCommand · 待核实" : "execCommand · 通过 (退出码 0)");
+		const statusStart: number = active.offset();
+		await active.press("/status\r");
+		await active.waitFor("Session status", statusStart);
+		await active.waitFor(id, statusStart);
+		const closeStatus: number = active.offset();
+		await active.press("\u001b");
+		await active.waitFor("for shortcuts", closeStatus);
+		assert.equal(calls, 1);
+		assert.equal(probes.has("m1b-resume-check"), false);
+
+		await active.press("m1b-resume-check\r");
+		await active.waitFor("m1b-resume-check-replied");
+		const resumed: readonly IChatMessage[] = probes.get("m1b-resume-check") ?? [];
+		if (scenario === "complete") {
+			assertCompletedHistory(resumed);
+			assert.equal(resumed.at(-1)?.content, "m1b-resume-check");
+		} else {
+			assert.equal(resumed.length, 2);
+			const recovered: string = resumed.at(-1)?.content ?? "";
+			assert.match(recovered, /上次未完成的用户请求：m0-edit/u);
+			assert.match(recovered, /execCommand/u);
+			assert.match(recovered, killed ? /待核实，缺少最终结果/u : /"exitCode":0/u);
+			assert.match(recovered, /当前用户输入：\nm1b-resume-check$/u);
+		}
+
 		await active.press("\u0003");
 		assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
-		assert.equal(resumedWithToolHistory, false);
+		assert.deepEqual(await readdir(stateRoot), [id]);
+		if (scenario === "complete") {
+			active = await startConpty(launch);
+			await active.waitFor("Ask nca to do anything", 0, 20_000);
+			await active.press("m1b-fresh-check\r");
+			await active.waitFor("m1b-fresh-check-replied");
+			const fresh: readonly IChatMessage[] = probes.get("m1b-fresh-check") ?? [];
+			assert.deepEqual(fresh.slice(1), [{ role: "user", content: "m1b-fresh-check" }]);
+			assert.equal((await readdir(stateRoot)).length, 2);
+			await active.press("\u0003");
+			assert.deepEqual(await active.job.exited, { status: "exited", exitCode: 0 });
+		}
+
 		assert.equal(calls, 1);
-		assert.equal(await readFile(receipt, "utf8"), "write\n");
-		assert.equal(await readFile(sourcePath, "utf8"), editedPermissions);
+		if (scenario === "before-write") {
+			assert.equal(existsSync(receipt), false);
+			assert.equal(await readFile(sourcePath, "utf8"), initialPermissions);
+		} else {
+			assert.equal(await readFile(receipt, "utf8"), "write\n");
+			assert.equal(await readFile(sourcePath, "utf8"), editedPermissions);
+		}
 	} catch (error) {
 		if (failure !== undefined) {
 			throw new AggregateError([error, failure], "回环网关执行 M0 脚本失败", { cause: error });
@@ -636,11 +789,13 @@ if (installedBin === undefined) {
 	const fixtureOptions: { skip: boolean; timeout: number } = { skip: !hasConpty, timeout: 65_000 };
 	void test("M1a ConPTY 从 Git 子目录显示并逐轮加载根级 AGENTS.md",
 		fixtureOptions, projectRulesConpty);
-	void test("M0 ConPTY 正常完成权限改动和定向验证，重启后不重放",
+	void test("M1b ConPTY 恢复成功轮次的工具配对，普通启动仍新开会话",
 		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "complete"));
-	void test("M0 ConPTY 在写入后、工具结果前退出，保留磁盘改动且不重放",
+	void test("M1b ConPTY 在首次写入前强制终止，resume 不执行旧命令",
+		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "before-write"));
+	void test("M1b ConPTY 写入后强制终止，续接时只核对未结算操作",
 		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "before-result"));
-	void test("M0 ConPTY 在工具结果后断开网关，保留磁盘改动并记录会话基线",
+	void test("M1b ConPTY 在工具结果后断开网关，续接保留已确认的退出码",
 		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "after-result"));
 } else {
 	void test("Windows 安装命令验证 workspace 边界、宿主审批与 ConPTY 回收",

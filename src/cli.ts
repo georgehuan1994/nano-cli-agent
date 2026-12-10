@@ -5,13 +5,16 @@ import type { LanguageModel } from "ai";
 
 import { createOpenAIModel, readOpenAIConfig } from "./agent/config.js";
 import type * as linuxBackend from "./agent/execution/linux/backend.js";
-import type { IExecutionBackend, TWriteScope } from "./agent/execution/types.js";
+import type { IExecutionBackend } from "./agent/execution/types.js";
 import type * as windowsBackend from "./agent/execution/windows/backend.js";
+import type * as sessions from "./agent/sessions/store.js";
 import { EVAL_SUITES, type TEvalSuite } from "./eval/dataset.js";
 import { openReportInViewer, shouldOpenReport } from "./eval/openReport.js";
 import type * as laminarRunner from "./eval/runLaminarSuite.js";
 import { ReportedEvaluationError, runLocalEvaluation } from "./eval/runLocalSuite.js";
-import { parseWriteScope, resolveWorkspaceRoot, WRITE_SCOPE_USAGE } from "./interactiveOptions.js";
+import {
+	type IInteractiveOptions, INTERACTIVE_USAGE, parseInteractiveOptions, resolveWorkspaceRoot,
+} from "./interactiveOptions.js";
 import { restartInteractiveRuntime } from "./interactiveRuntime.js";
 import { initializeLaminar, readLaminarConfig, shutdownLaminar, type TLaminarConfig } from "./laminar.js";
 import type { IOpenAIConfig } from "./types.js";
@@ -101,10 +104,10 @@ async function loadExecutionBackend(): Promise<IExecutionBackend | undefined> {
 
 /**
  * 运行交互式界面，生命周期内只使用启动时解析的工作区
- * @param initialScope 用户选择的初始写入范围
+ * @param options 新会话权限和可选恢复目标
  * @param args 用于 FFI 重启的原始 CLI 参数
  */
-async function runInteractive(initialScope: TWriteScope, args: readonly string[]): Promise<void> {
+async function runInteractive(options: IInteractiveOptions, args: readonly string[]): Promise<void> {
 	if (!process.stdin.isTTY) {
 		throw new Error("请在交互式终端中运行 nano-cli-agent。");
 	}
@@ -122,12 +125,15 @@ async function runInteractive(initialScope: TWriteScope, args: readonly string[]
 		// 读取 OpenAI 配置
 		const config: IOpenAIConfig = readOpenAIConfig(process.env);
 
-		const [{ TerminalController }, { runTerminal }]: [typeof controller, typeof terminal] = await Promise.all([
+		const [{ TerminalController }, { runTerminal }, { SessionStore }]: [
+			typeof controller, typeof terminal, typeof sessions,
+		] = await Promise.all([
 			import("./ui/controller.js"),
 			import("./ui/terminal.js"),
+			import("./agent/sessions/store.js"),
 		]);
 		const session: InstanceType<typeof TerminalController> =
-			new TerminalController(config, workspaceRoot, initialScope, backend);
+			new TerminalController(config, workspaceRoot, options.writeScope, backend, new SessionStore());
 		const lifecycle: AbortController = new AbortController();
 		/** 终端断开或系统要求退出时关闭渲染与作业 */
 		function closeTerminal(): void {
@@ -139,6 +145,7 @@ async function runInteractive(initialScope: TWriteScope, args: readonly string[]
 		process.on("SIGINT", closeTerminal);
 		process.on("SIGTERM", closeTerminal);
 		try {
+			await session.initialize(options.resume);
 			if (!process.stdin.readableEnded && !process.stdin.destroyed) {
 				await runTerminal(session, lifecycle.signal);
 			}
@@ -165,8 +172,9 @@ async function main(): Promise<void> {
 			[
 				"Nano CLI Agent",
 				"",
-				`在交互式终端运行 pnpm start ${WRITE_SCOPE_USAGE}。`,
+				`在交互式终端运行 nca ${INTERACTIVE_USAGE}（源码入口为 pnpm start）。`,
 				"在空白输入区按 / 打开命令菜单，按 ? 或输入 /help 查看快捷键。",
+				"使用 nca resume 或 /resume 浏览当前目录的会话，附加会话 ID 可直接恢复，/new 新开会话。",
 				"写入范围默认为 workspace，输入 /permissions workspace 可收回宿主权限。",
 				"输入 exit、quit 或按 Ctrl+C 退出。",
 				"",
@@ -189,7 +197,7 @@ async function main(): Promise<void> {
 			return;
 		}
 
-		await runInteractive(parseWriteScope(args), args);
+		await runInteractive(parseInteractiveOptions(args), args);
 	} catch (error) {
 		const fallback: string = isEvaluation ? "评估失败。" : "启动失败。";
 		const message: string = error instanceof Error ? error.message : fallback;

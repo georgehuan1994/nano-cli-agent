@@ -5,8 +5,9 @@ import test from "node:test";
 
 import { ExecutionSession, type IHostApproval, type THostApprover } from "./session.js";
 import type {
-	IExecutionBackend, IFileBackend, IResolvePathRequest, TApplyPatchResult, TListFilesResult, TPreparedPatch,
-	TReadFileResult, TResolvedPath, TSearchFilesResult, TWriteScope,
+	IExecutionBackend, IExecutionCallContext, IFileBackend, IRecordedExecution, IResolvePathRequest, TApplyPatchResult,
+	TExecutionIntent, TListFilesResult, TPreparedPatch, TReadFileResult, TRecordedExecutionResult, TResolvedPath,
+	TSearchFilesResult, TWriteScope,
 } from "./types.js";
 
 const WORKSPACE: string = join(tmpdir(), "nano-fake-file-session", "workspace");
@@ -201,8 +202,33 @@ async function approveOutsideAndKeepConflict(): Promise<void> {
 	const outside: string = join(OUTSIDE, "two.txt");
 	const patchText: string = "更新 one.txt 与 two.txt\r\n";
 	const files: Map<string, string> = new Map([[inside, "旧文本"], [outside, "初始内容"]]);
+	const abort: AbortController = new AbortController();
+	const observed: TRecordedExecutionResult[] = [];
 	let preparations: number = 0;
 	let applications: number = 0;
+	/**
+	 * 确认意图记录对齐授权目标，并在任何应用步骤前获得
+	 * @param intent 实际写入范围与目标
+	 * @param context 发起补丁的工具调用
+	 */
+	function recordExecution(intent: TExecutionIntent, context: IExecutionCallContext | undefined): IRecordedExecution {
+		assert.deepEqual(intent, { tool: "applyPatch", scope: "host", paths: [inside, outside] });
+		assert.equal(context?.toolCallId, "patch-42");
+		assert.equal(applications, 0);
+		assert.equal(files.get(outside), "已被编辑");
+
+		/**
+		 * 接收取消后仍有确切证据的部分写入
+		 * @param result 后端确认的修改与冲突
+		 */
+		function finish(result: TRecordedExecutionResult): void {
+			assert.ok(abort.signal.aborted);
+			observed.push(result);
+		}
+
+		return { finish, settle: unexpectedCall };
+	}
+
 	/**
 	 * 模拟后端记录预检快照并在每次写入前重新检查
 	 * @param root 用户启动时固定的工作区根
@@ -224,6 +250,7 @@ async function approveOutsideAndKeepConflict(): Promise<void> {
 			assert.equal(scope, "host");
 			files.set(inside, "已更新");
 			assert.notEqual(files.get(outside), snapshot);
+			abort.abort();
 			return Promise.resolve({
 				status: "conflict", applied: [inside], conflicts: [{ path: outside, message: "目标内容已变化" }],
 			});
@@ -233,7 +260,7 @@ async function approveOutsideAndKeepConflict(): Promise<void> {
 	}
 
 	const backend: IExecutionBackend = createBackend({ preparePatch });
-	const denied: ExecutionSession = new ExecutionSession({ workspaceRoot: WORKSPACE, backend });
+	const denied: ExecutionSession = new ExecutionSession({ workspaceRoot: WORKSPACE, backend, recordExecution });
 	assert.equal((await denied.applyPatch({ patch: patchText })).status, "denied");
 	assert.equal(applications, 0);
 	assert.equal(files.get(inside), "旧文本");
@@ -257,15 +284,18 @@ async function approveOutsideAndKeepConflict(): Promise<void> {
 		return Promise.resolve("once");
 	}
 
-	const session: ExecutionSession = new ExecutionSession({ workspaceRoot: WORKSPACE, backend, approveHost });
+	const session: ExecutionSession = new ExecutionSession({
+		workspaceRoot: WORKSPACE, backend, approveHost, recordExecution,
+	});
 	const result: TApplyPatchResult = await session.applyPatch({ patch: patchText, hostReason: "更新相邻工作区文档" },
-		{ toolCallId: "patch-42" });
+		{ toolCallId: "patch-42", abortSignal: abort.signal });
 	assert.deepEqual(result, {
 		status: "conflict", applied: [inside], conflicts: [{ path: outside, message: "目标内容已变化" }],
 	});
 	assert.equal(applications, 1);
 	assert.equal(files.get(inside), "已更新");
 	assert.equal(files.get(outside), "已被编辑");
+	assert.deepEqual(observed, [result]);
 	assert.equal(session.scope, "workspace");
 	await session.close();
 }
@@ -274,4 +304,4 @@ void test("readFile 解析工作区外的只读目标并保留二进制文件类
 void test("listFiles 与 readFile 拒绝设备路径、重解析点及未解析路径", rejectInvalidPaths);
 void test("listFiles 和 searchFiles 传递默认页长、字面量和续读游标", pageDirectoryAndSearch);
 void test("applyPatch 把工作区内补丁交给同一范围的后端", applyInsideWorkspace);
-void test("applyPatch 的宿主审批绑定真实路径和补丁并保留部分写入与冲突", approveOutsideAndKeepConflict);
+void test("applyPatch 绑定宿主审批目标并在取消后记录部分写入和冲突", approveOutsideAndKeepConflict);

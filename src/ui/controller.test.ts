@@ -10,6 +10,7 @@ import type {
 	IExecutionBackend, IExecutionFailure, IExecutionTerminal, ILaunchRequest, IResolvePathRequest, IRunningProcess,
 	TBackendExit, TBackendStart, TOutputChannel, TResolvedPath,
 } from "../agent/execution/types.js";
+import { SessionStore } from "../agent/sessions/store.js";
 import type { IOpenAIConfig } from "../types.js";
 import { ApprovalBroker, type IApprovalView, type TApprovalDecision } from "./approvals.js";
 import { type ITerminalState, TerminalController } from "./controller.js";
@@ -403,8 +404,69 @@ async function reportWriteScope(): Promise<void> {
 	}
 }
 
+/**
+ * 用两个终端控制器验证同一工作区的会话列表、只读和切换后的实际请求
+ * @param context 隔离模型网关和测试断言
+ */
+async function switchPersistentSessions(context: TestContext): Promise<void> {
+	const original: string = process.cwd();
+	const directory: string = mkdtempSync(join(tmpdir(), "nca-session-controller-"));
+	const store: SessionStore = new SessionStore(join(directory, "state"));
+	const requests: string[] = [];
+	/**
+	 * 保存实际发送到网关的消息并返回确定性结果
+	 * @param input 网关目标地址
+	 * @param init OpenAI SDK 组装的 HTTP 请求
+	 */
+	function mockFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+		const body: BodyInit | undefined = init?.body ?? undefined;
+		const url: string = input instanceof Request ? input.url : String(input);
+		assert.ok(typeof body === "string", `缺少网关请求 ${url} 的正文`);
+		requests.push(body);
+		return Promise.resolve(streamCompletion({ content: "会话试验答复" }, "stop"));
+	}
+
+	context.mock.method(globalThis, "fetch", mockFetch);
+	process.chdir(directory);
+	const first: TerminalController = new TerminalController(config, directory, "host", undefined, store);
+	const second: TerminalController = new TerminalController(config, directory, "workspace", undefined, store);
+	try {
+		await first.initialize();
+		const id: string | undefined = first.snapshot().sessionId;
+		assert.ok(id !== undefined);
+		await first.submit("第一段独立会话");
+		assert.equal(requests.length, 1);
+
+		await second.initialize("list");
+		assert.equal(second.snapshot().sessionPicker?.[0]?.id, id);
+		assert.equal(second.snapshot().sessionPicker?.[0]?.title, "第一段独立会话");
+		await second.submit(`/resume ${id}`);
+		assert.equal(second.snapshot().sessionReadOnly, true);
+		await second.submit("只读会话里的请求");
+		assert.equal(requests.length, 1);
+		assert.equal(second.snapshot().messages.at(-1)?.role, "assistant");
+
+		await first.submit("/new");
+		assert.notEqual(first.snapshot().sessionId, id);
+		assert.equal(first.snapshot().scope, "workspace");
+		assert.deepEqual(first.snapshot().messages, []);
+		await second.submit(`/resume ${id}`);
+		assert.equal(second.snapshot().sessionReadOnly, false);
+		assert.equal(second.snapshot().scope, "workspace");
+		assert.equal(requests.length, 1);
+		await second.submit("恢复后继续");
+		assert.equal(requests.length, 2);
+		assert.match(requests[1] ?? "", /第一段独立会话.*会话试验答复.*恢复后继续/u);
+	} finally {
+		await Promise.all([first.close(), second.close()]);
+		process.chdir(original);
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
 void test("ApprovalBroker 展示完整补丁并拒绝已取消或用过的审批 ID", approvalsAreBoundToCurrentRequest);
 void test("TerminalController 只执行获准的 host 工具，取消审批后恢复且不补发 PTY 输入", approveRealToolTurn);
 void test("TerminalController 按 execCommand 的退出码显示通过或失败", commandOutcomes);
 void test("TerminalController 在本地处理 /permissions workspace 和 quit", handleLocalActions);
 void test("TerminalController 的无参 /permissions 报告当前写入范围且不影响撤权命令", reportWriteScope);
+void test("TerminalController 用 /new 与 /resume 切换持久化会话并保护双开时的只读状态", switchPersistentSessions);

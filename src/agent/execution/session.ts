@@ -13,11 +13,13 @@ import type {
 	ILaunchRequest,
 	IListFilesInput,
 	IReadFileInput,
+	IRecordedExecution,
 	IRunCodeInput,
 	ISearchFilesInput,
 	ISessionIdInput,
 	IWriteStdinInput,
 	TApplyPatchResult,
+	TExecutionRecorder,
 	TExecutionResult,
 	TLaunchAction,
 	TListFilesResult,
@@ -79,6 +81,8 @@ export interface IExecutionSessionOptions {
 	backend?: IExecutionBackend;
 	/** 独立的宿主审批入口 */
 	approveHost?: THostApprover;
+	/** 在已确认的副作用边界同步写入会话意图 */
+	recordExecution?: TExecutionRecorder;
 }
 
 interface IExecutionState {
@@ -151,6 +155,7 @@ export class ExecutionSession {
 	readonly #root: string;
 	readonly #state: IExecutionState | undefined;
 	readonly #approveHost: THostApprover | undefined;
+	readonly #recordExecution: TExecutionRecorder | undefined;
 	readonly #lifetime: AbortController = new AbortController();
 	readonly #operations: Set<Promise<unknown>> = new Set();
 	#host: AbortController = new AbortController();
@@ -169,8 +174,11 @@ export class ExecutionSession {
 		this.#root = options.workspaceRoot;
 		this.#scope = options.initialScope ?? "workspace";
 		this.#approveHost = options.approveHost;
+		this.#recordExecution = options.recordExecution;
 		const backend: IExecutionBackend | undefined = options.backend;
-		this.#state = backend === undefined ? undefined : { backend, jobs: new ExecutionJobs(backend.commands) };
+		this.#state = backend === undefined ? undefined : {
+			backend, jobs: new ExecutionJobs(backend.commands, this.#recordExecution),
+		};
 	}
 
 	/** 返回启动时固定的工作区根 */
@@ -370,7 +378,7 @@ export class ExecutionSession {
 			}
 
 			signal.throwIfAborted();
-			return state.jobs.run(request, { yieldTimeMs, timeoutMs, signal });
+			return state.jobs.run(request, { yieldTimeMs, timeoutMs, signal, context });
 		};
 
 		return this.#withBackend(context, start, scope === "host" ? this.#host.signal : undefined);
@@ -413,7 +421,7 @@ export class ExecutionSession {
 			const { sessionId, chars = "", closeStdin = false }: IWriteStdinInput = request;
 			const job: IExecutionSummary | undefined = state.jobs.getActiveJob(sessionId);
 			if (job?.scope !== "host" || (chars === "" && !closeStdin)) {
-				return state.jobs.writeStdin(request, signal);
+				return state.jobs.writeStdin(request, signal, context);
 			}
 
 			if (job.status !== "running" || job.inputMode === "none" || (closeStdin && job.inputMode !== "pipe")) {
@@ -425,7 +433,7 @@ export class ExecutionSession {
 				Object.freeze({ kind: "input", job: Object.freeze(job), chars, closeStdin }),
 				"向宿主作业写入输入或关闭管道。", context, writeSignal,
 			);
-			return failure ?? state.jobs.writeStdin(request, writeSignal);
+			return failure ?? state.jobs.writeStdin(request, writeSignal, context);
 		};
 
 		return this.#withBackend(context, write);
@@ -455,7 +463,7 @@ export class ExecutionSession {
 			return cancelled();
 		}
 
-		return this.#state?.jobs.stop(input.sessionId) ?? unavailable();
+		return this.#state?.jobs.stop(input.sessionId, context) ?? unavailable();
 	}
 
 	/**
@@ -596,7 +604,13 @@ export class ExecutionSession {
 
 			writeSignal.throwIfAborted();
 			// 由后端重新确认快照并保留已发生的变更，避免取消后丢失部分写入结果
-			return prepared.apply(scope, writeSignal);
+			const recorded: IRecordedExecution | undefined = this.#recordExecution?.({
+				tool: "applyPatch", scope, paths,
+			}, context);
+			const result: TApplyPatchResult = await prepared.apply(scope, writeSignal);
+			// 后端未交回结果时保留未结算意图，续接时再核对磁盘
+			recorded?.finish(result);
+			return result;
 		};
 
 		return this.#withBackend(context, apply);
@@ -614,6 +628,13 @@ export class ExecutionSession {
 	/** 取消未完成的请求并关闭本次会话拥有的进程树 */
 	public async close(): Promise<void> {
 		this.#lifetime.abort();
-		await Promise.all([this.#state?.jobs.close(), ...this.#operations]);
+		// 即使某个进程未能回收，也要等待其余操作记录已发生的变更
+		const settled: PromiseSettledResult<unknown>[] =
+			await Promise.allSettled([this.#state?.jobs.close(), ...this.#operations]);
+		for (const result of settled) {
+			if (result.status === "rejected") {
+				throw result.reason;
+			}
+		}
 	}
 }

@@ -5,6 +5,7 @@ import { type CapturedSpan, RGBA } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
+import type { ISessionSummary } from "../agent/sessions/store.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
 import type { ITerminalState, IToolMessage, TTerminalMessage } from "./controller.js";
 import { mountTerminal, type TTerminalController } from "./terminal.js";
@@ -119,6 +120,11 @@ class LocalController implements TTerminalController {
 	public cancelTurn(): void {
 		this.cancellations++;
 		this.update({ approval: undefined, streamingText: undefined });
+	}
+
+	/** 关闭恢复列表并把输入权交回编辑器 */
+	public dismissSessionPicker(): void {
+		this.update({ sessionPicker: undefined });
 	}
 
 	/** 记录真实退出快捷键 */
@@ -536,6 +542,100 @@ async function followNewMessages(): Promise<void> {
 	}
 }
 
+/** 恢复列表可按方向键选择完整 ID，空列表可以按 Esc 返回 */
+async function pickSession(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 43, height: 14, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const latest: ISessionSummary = {
+		id: "40000000-0000-4000-8000-000000000002",
+		title: "最新需求", branch: "main", updatedAt: "2026-11-03T09:30:00.000Z", incomplete: true,
+	};
+	const earlier: ISessionSummary = {
+		id: "40000000-0000-4000-8000-000000000001",
+		title: "上一次需求", branch: "preview", updatedAt: "2026-11-02T09:30:00.000Z", incomplete: false,
+	};
+	app.update({ sessionPicker: [latest, earlier] });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		await fixture.renderOnce();
+		const opened: string = fixture.captureCharFrame();
+		assert.match(opened, /恢复当前目录的会话/u);
+		assert.match(opened, /› \[未完成\] 最新需求/u);
+		assert.match(opened, /· main/u);
+		assert.match(opened, /· preview/u);
+		assert.match(opened, /40000000-0000-4000-8000-000000000002/u);
+		assert.doesNotMatch(opened, /Ask nca/u);
+		await fixture.mockInput.pasteBracketedText("不应粘贴到输入区");
+		fixture.mockInput.pressArrow("down");
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /› 上一次需求/u);
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.submissions, [`/resume ${earlier.id}`]);
+		app.update({ sessionNotice: "此会话现已不可用" });
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /此会话现已不可用/u);
+
+		app.update({ sessionPicker: [], sessionNotice: undefined });
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /暂无可恢复的会话/u);
+		fixture.mockInput.pressEnter();
+		assert.equal(app.submissions.length, 1);
+		fixture.mockInput.pressEscape();
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /Ask nca/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /不应粘贴/u);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 会话切换后替换相同编号的旧记录，显示只读提醒并支持本地命令 */
+async function switchSession(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 24, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		await fixture.mockInput.pasteBracketedText("/resume");
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.submissions, ["/resume"]);
+		app.update({ sessionSwitching: true });
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /正在切换会话/u);
+		await fixture.mockInput.pasteBracketedText("切换期间输入");
+		fixture.mockInput.pressEnter();
+		assert.equal(app.submissions.length, 1);
+
+		app.update({
+			sessionId: "current-session", sessionReadOnly: true, sessionSwitching: false,
+			sessionNotice: "该会话正由另一进程使用",
+			messages: [{ id: 1, role: "user", content: "此前任务的请求" }],
+		});
+		await fixture.renderOnce();
+		const restored: string = fixture.captureCharFrame();
+		assert.match(restored, /此前任务的请求/u);
+		assert.match(restored, /会话只读/u);
+		assert.match(restored, /该会话正由另一进程使用/u);
+		assert.doesNotMatch(restored, /execCommand|切换期间输入/u);
+		await fixture.mockInput.pasteBracketedText("待发送草稿");
+		fixture.mockInput.pressEnter();
+		assert.equal(app.submissions.length, 1);
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /待发送草稿/u);
+
+		for (let index: number = 0; index < "待发送草稿".length; index++) {
+			fixture.mockInput.pressBackspace();
+		}
+
+		await fixture.mockInput.pasteBracketedText("/new");
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.submissions, ["/resume", "/new"]);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
 void test("OpenTUI 首页提供命令与快捷键帮助，窄屏审批返回后保留草稿", startAndHelp);
 void test("OpenTUI 审批独占输入并绑定已渲染的请求编号", approvalKeys);
 void test("OpenTUI 保留 Unicode 草稿，Esc 依次收起菜单和工具详情再取消轮次", composeAndInspect);
@@ -543,3 +643,5 @@ void test("OpenTUI PTY 切换、resize、审批和回收彼此隔离", switchTer
 void test("OpenTUI 渲染流式 Markdown 段落与列表，并保留定稿代码块", renderMarkdown);
 void test("OpenTUI 折叠连续只读工具并保留 applyPatch、失败和待核实行", inspectToolGroups);
 void test("OpenTUI 浏览早期记录时维持位置，Ctrl+End 返回最新模型输出", followNewMessages);
+void test("OpenTUI 的 resume 列表显示分支与未完成状态，按 Enter 提交确切 ID", pickSession);
+void test("OpenTUI 在 resume 后替换旧记录，允许从只读会话使用 /new", switchSession);

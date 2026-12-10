@@ -36,6 +36,8 @@ pnpm exec node --experimental-ffi --import tsx --test --test-name-pattern "M0 Co
 
 历史断言记录的是基线行为。M1b 改变续接语义时更新这些断言，保留时间窗口、退出码与写入次数校验。
 
+当前版本已将三条夹具更新为包含精确续接的 `M1b ConPTY` 测试。[M1b 复跑命令](nca-coding-agent-implementation-plan.md#m1b-实施记录)
+
 ## 真实模型结果
 
 | 指标 | 观测 |

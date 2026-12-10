@@ -142,12 +142,14 @@ function processPresent(marker) {
 async function verifyTerminal(bin, workspace, env, unavailable) {
 	let transcript = "";
 	let serverError;
+	let requestCount = 0;
 	/**
 	 * 记录夹具故障并结束当前请求
 	 * @param request 回环请求
 	 * @param response 本次响应流
 	 */
 	function handleRequest(request, response) {
+		requestCount++;
 		/**
 		 * 向终端等待器交付诊断
 		 * @param error 网关夹具异常
@@ -163,16 +165,6 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 	const server = createServer(handleRequest);
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
-	const child = spawn("script", ["-qefc", 'stty cols 112 rows 32; exec "$NANO_E2E_BIN"', "/dev/null"], {
-		cwd: workspace,
-		env: {
-			...env, TERM: "xterm-256color", SHELL: "/bin/sh", NANO_E2E_BIN: bin,
-			OPENAI_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, OPENAI_API_KEY: gatewayKey,
-		},
-		stdio: ["pipe", "pipe", "pipe"],
-	});
-	const childExit = once(child, "close");
-	child.stdout.setEncoding("utf8");
 	/**
 	 * 在同一记录中保留控制序列和诊断
 	 * @param data 外层终端数据
@@ -181,8 +173,34 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 		transcript += data.toString();
 	}
 
-	child.stdout.on("data", capture);
-	child.stderr.on("data", capture);
+	const entries = {
+		new: 'stty cols 112 rows 32; exec "$NANO_E2E_BIN"',
+		list: 'stty cols 112 rows 32; exec "$NANO_E2E_BIN" resume',
+		exact: 'stty cols 112 rows 32; exec "$NANO_E2E_BIN" resume "$NANO_E2E_SESSION"',
+	};
+	/**
+	 * 让外层 Linux PTY 启动安装入口，按既定参数进入会话
+	 * @param entry 新会话、会话列表或精确恢复的启动方式
+	 * @param sessionId 精确恢复时使用的完整会话标识
+	 */
+	function startTerminal(entry, sessionId = "") {
+		transcript = "";
+		const child = spawn("script", ["-qefc", entries[entry], "/dev/null"], {
+			cwd: workspace,
+			env: {
+				...env, TERM: "xterm-256color", SHELL: "/bin/sh", NANO_E2E_BIN: bin, NANO_E2E_SESSION: sessionId,
+				// script 提供 PTY，但不会像终端模拟器一样应答色板查询
+				NO_COLOR: "1",
+				OPENAI_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, OPENAI_API_KEY: gatewayKey,
+			},
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		const exited = once(child, "close");
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", capture);
+		child.stderr.on("data", capture);
+		return { child, exited };
+	}
 
 	/**
 	 * 等候实际渲染器输出的文本标记
@@ -208,7 +226,21 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 		return waitFor(match, describe);
 	}
 
+	/**
+	 * 等到 CLI 进程安全关闭并恢复外层终端
+	 * @param session 本次真实终端进程与退出状态
+	 */
+	async function closeTerminal(session) {
+		session.child.stdin.write("\x03");
+		const closed = await Promise.race([session.exited, delay(8_000, undefined, { ref: false })]);
+		assert.deepEqual(closed, [0, null], stripVTControlCharacters(transcript).slice(-3000));
+		assert.ok(transcript.includes("\x1b[?1049l"), "CLI 退出后应恢复外层终端");
+	}
+
+	let session;
 	try {
+		session = startTerminal("new");
+		const child = session.child;
 		await waitForText("Nano");
 		child.stdin.write("read fixture\r");
 		await waitForText("read-fixture-ok");
@@ -233,15 +265,16 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 			assert.equal(processPresent("nano-linux-timeout-child"), false);
 			const denied = transcript.length;
 			child.stdin.write("deny terminal\r");
-			await waitForText("【拒绝】", denied);
+			await waitForText("No, and tell nca", denied);
 			child.stdin.write("\r");
 			await waitForText("deny-terminal-denied", denied);
 
 			const approved = transcript.length;
 			child.stdin.write("run terminal\r");
-			await waitForText("【拒绝】", approved);
+			await waitForText("No, and tell nca", approved);
+			const selection = transcript.length;
 			child.stdin.write("\x1b[C");
-			await waitForText("【仅本次】", approved);
+			await waitForText(/›\s*1\.\s*Yes, proceed/u, selection);
 			child.stdin.write("\r");
 			await waitForText("F6 去交互终端", approved);
 			child.stdin.write("\x1b[17~");
@@ -276,12 +309,28 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 			await waitFor(hostChildGone, hostChildStayed);
 		}
 
-		child.stdin.write("\x03");
-		const closed = await Promise.race([childExit, delay(8_000, undefined, { ref: false })]);
-		assert.deepEqual(closed, [0, null], stripVTControlCharacters(transcript).slice(-3000));
-		assert.ok(transcript.includes("\x1b[?1049l"), "CLI 退出后应恢复外层终端");
+		await closeTerminal(session);
+
+		const state = join(env.XDG_STATE_HOME, "nano-cli-agent");
+		const [id, ...otherSessions] = await readdir(state);
+		assert.match(id, /^[0-9a-f-]{36}$/u);
+		assert.deepEqual(otherSessions, []);
+		const checkpoint = requestCount;
+		const lastReply = unavailable ? `${sandboxMarker}-unavailable` : "run-terminal-running";
+
+		session = startTerminal("list");
+		await waitForText("恢复当前目录的会话");
+		await waitForText(id);
+		session.child.stdin.write("\r");
+		await waitForText(lastReply);
+		await closeTerminal(session);
+
+		session = startTerminal("exact", id);
+		await waitForText(lastReply);
+		await closeTerminal(session);
+		assert.equal(requestCount, checkpoint, "恢复会话不应再次向网关请求或重放工具");
 	} finally {
-		child.kill();
+		session?.child.kill();
 		server.closeAllConnections();
 		server.close();
 	}
@@ -350,6 +399,7 @@ async function verifyPackage() {
 		const home = join(fixture, "用户 home");
 		const workspace = join(fixture, "工作 space");
 		const config = join(fixture, "config");
+		const state = join(fixture, "state");
 		for (const path of [bundle, home, workspace, join(config, "nano-cli-agent")]) {
 			await mkdir(path, { recursive: true });
 		}
@@ -366,7 +416,9 @@ async function verifyPackage() {
 		assert.deepEqual(packageContents.stdout.split("\n").filter(isDotenv), [".env.example"]);
 		run("tar", ["-xzf", artifact, "-C", bundle], fixture, env);
 
-		const userEnv = { ...env, HOME: home, XDG_CONFIG_HOME: config, PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
+		const userEnv = {
+			...env, HOME: home, XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, PATH: "/usr/bin:/bin", LANG: "C.UTF-8",
+		};
 		const bin = join(home, ".local", "bin", "nca");
 		const versions = join(home, ".local", "share", "nano-cli-agent", "versions");
 		await mkdir(join(home, ".local", "bin"), { recursive: true });

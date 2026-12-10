@@ -13,14 +13,16 @@ import {
 	commandMatches, commandNames, parseTerminalCommand, terminalCommands, type TTerminalAction, type TTerminalCommand,
 } from "./terminalCommands.js";
 import { TerminalPane } from "./terminalPane.js";
-import { displayDirectory, sessionHeader, TerminalGuide, type TGuidePage } from "./terminalPanels.js";
+import {
+	displayDirectory, sessionHeader, TerminalGuide, TerminalSessionPicker, type TGuidePage,
+} from "./terminalPanels.js";
 import { type ITerminalTheme, readTerminalTheme, terminalTheme } from "./terminalTheme.js";
 import { safeTerminalText, TerminalTranscript } from "./terminalTranscript.js";
 
 /** 渲染器只持有交互所需的控制器接口 */
 export type TTerminalController = Pick<TerminalController,
 	"snapshot" | "subscribe" | "inputHistory" | "submit" | "cancelTurn" | "requestExit" |
-	"decideApproval" | "attachTerminal"
+	"decideApproval" | "attachTerminal" | "dismissSessionPicker"
 >;
 
 interface IApprovalChoice {
@@ -103,6 +105,7 @@ class TerminalView {
 	private readonly theme: ITerminalTheme;
 	private readonly layout: BoxRenderable;
 	private readonly guide: TerminalGuide;
+	private readonly picker: TerminalSessionPicker;
 	private readonly transcript: TerminalTranscript;
 	private readonly terminal: TerminalPane;
 	private readonly composer: BoxRenderable;
@@ -119,6 +122,8 @@ class TerminalView {
 	private readonly unsubscribe: () => void;
 	private readonly ticker: NodeJS.Timeout;
 	private readonly onExit: () => void;
+	private sessionId: string | undefined;
+	private inputBlocked: boolean = false;
 	private approvalId: string | undefined;
 	private paintedApprovalId: string | undefined;
 	private guidePage: TGuidePage | undefined;
@@ -153,6 +158,7 @@ class TerminalView {
 			backgroundColor: theme.background,
 		});
 		this.guide = new TerminalGuide(context, theme);
+		this.picker = new TerminalSessionPicker(context, theme);
 		this.transcript = new TerminalTranscript(context, theme, sessionHeader(controller.snapshot().workspaceRoot));
 		this.terminal = new TerminalPane(
 			context, controller.attachTerminal.bind(controller), this.focusEditor.bind(this), theme,
@@ -198,6 +204,7 @@ class TerminalView {
 		this.layout.add(this.terminal.view);
 		this.layout.add(this.guide.view);
 		this.layout.add(this.commandMenu);
+		this.layout.add(this.picker.view);
 		this.layout.add(this.composer);
 		this.layout.add(this.footer);
 
@@ -286,19 +293,19 @@ class TerminalView {
 			return;
 		}
 
+		if (state.sessionId !== this.sessionId) {
+			this.sessionId = state.sessionId;
+			this.resetConversation(state);
+		}
+
 		const approval: IApprovalView | undefined = state.approval;
+		this.updateInputMode(state);
 		if (approval?.id !== this.approvalId) {
 			this.approvalId = approval?.id;
 			this.paintedApprovalId = undefined;
 			this.approvalChoice = defaultApprovalChoice;
-			this.terminal.setBlocked(approval !== undefined);
-			this.composer.visible = approval === undefined;
-			this.footer.visible = approval === undefined;
 			this.approval.visible = approval !== undefined;
-			if (approval === undefined) {
-				this.focusEditor();
-			} else {
-				this.editor.blur();
+			if (approval !== undefined) {
 				this.approvalTitle.content = approvalHeadings[approval.request.action.kind];
 				this.approvalBody.content = approval.text;
 				this.resizeApproval();
@@ -308,12 +315,50 @@ class TerminalView {
 			}
 		}
 
-		this.commandMenu.visible = approval === undefined && this.matches.length > 0;
+		this.commandMenu.visible = !this.inputBlocked && this.matches.length > 0;
 		this.terminal.update(state.jobs, this.renderer.height);
-		this.guide.show(approval === undefined && !this.commandMenu.visible ? this.guidePage : undefined,
+		this.guide.show(!this.inputBlocked && !this.commandMenu.visible ? this.guidePage : undefined,
 			state, tokenLine(state.usage, state.contextWindow));
 		this.transcript.update(state);
 		this.updateStatus(state);
+	}
+
+	/**
+	 * 清理上一会话的视图，避免旧行和草稿影响恢复首屏
+	 * @param state 新会话的控制器快照
+	 */
+	private resetConversation(state: ITerminalState): void {
+		this.guidePage = undefined;
+		this.editor.setText("");
+		this.historyIndex = undefined;
+		this.unsent = undefined;
+		// 消息编号在各会话内独立分配，清空旧行后再绘制新会话
+		this.transcript.update({ ...state, messages: [], liveTools: [], streamingText: undefined });
+		this.transcript.view.scrollTo(Infinity);
+	}
+
+	/**
+	 * 审批优先于会话选择，切换完成后恢复输入焦点
+	 * @param state 通知中携带的审批和会话切换状态
+	 */
+	private updateInputMode(state: ITerminalState): void {
+		const approving: boolean = state.approval !== undefined;
+		const switching: boolean = state.sessionSwitching === true;
+		this.picker.show(!approving && !switching ? state.sessionPicker : undefined, state.sessionNotice);
+		const composing: boolean = !approving && !this.picker.view.visible;
+		this.composer.visible = composing;
+		this.footer.visible = composing;
+
+		const blocked: boolean = !composing || switching;
+		if (this.inputBlocked !== blocked) {
+			this.inputBlocked = blocked;
+			this.terminal.setBlocked(blocked);
+			if (blocked) {
+				this.editor.blur();
+			} else {
+				this.focusEditor();
+			}
+		}
 	}
 
 	/**
@@ -327,6 +372,16 @@ class TerminalView {
 		const effort: string = state.reasoningEffort === undefined ? "" : ` ${state.reasoningEffort}`;
 		const model: string = safeTerminalText(state.model) + effort;
 		const lines: string[] = [`${model} · ${displayDirectory(state.workspaceRoot)}${context}`];
+
+		if (state.sessionSwitching === true) {
+			lines.push("正在切换会话…");
+		} else if (state.sessionReadOnly === true) {
+			lines.push("会话只读 · /new 新建 · /resume 切换");
+		}
+
+		if (state.sessionNotice !== undefined) {
+			lines.push(safeTerminalText(state.sessionNotice));
+		}
 
 		if (state.permissionStatus !== undefined) {
 			lines.push(safeTerminalText(state.permissionStatus));
@@ -389,7 +444,7 @@ class TerminalView {
 	/** 绘制命令建议和当前高亮选项 */
 	private renderCommandMenu(): void {
 		const state: ITerminalState = this.controller.snapshot();
-		this.commandMenu.visible = state.approval === undefined && this.matches.length > 0;
+		this.commandMenu.visible = !this.inputBlocked && this.matches.length > 0;
 		for (const [index, row] of this.commandRows.entries()) {
 			const name: TTerminalCommand | undefined = this.matches[index];
 			row.visible = name !== undefined;
@@ -409,14 +464,14 @@ class TerminalView {
 			}
 		}
 
-		this.guide.show(this.commandMenu.visible || state.approval !== undefined ? undefined : this.guidePage,
+		this.guide.show(this.commandMenu.visible || this.inputBlocked ? undefined : this.guidePage,
 			state, tokenLine(state.usage, state.contextWindow));
 		this.updateStatus(state);
 	}
 
-	/** 只有审批结束且界面存活时才恢复编辑器焦点 */
+	/** 只有全局输入恢复且界面存活时才恢复编辑器焦点 */
 	private focusEditor(): void {
-		if (!this.disposed && !this.renderer.isDestroyed && this.approvalId === undefined) {
+		if (!this.disposed && !this.renderer.isDestroyed && !this.inputBlocked) {
 			this.editor.focus();
 		}
 	}
@@ -425,7 +480,7 @@ class TerminalView {
 	private submitDraft(): void {
 		const draft: string = this.editor.plainText;
 		const state: ITerminalState = this.controller.snapshot();
-		if (draft.trim() === "" || state.approval !== undefined) {
+		if (draft.trim() === "" || this.inputBlocked) {
 			return;
 		}
 
@@ -445,7 +500,7 @@ class TerminalView {
 			return;
 		}
 
-		if (state.streamingText !== undefined && command === undefined) {
+		if ((state.streamingText !== undefined || state.sessionReadOnly === true) && command === undefined) {
 			return;
 		}
 
@@ -455,6 +510,29 @@ class TerminalView {
 		this.historyIndex = undefined;
 		this.unsent = undefined;
 		void this.controller.submit(draft);
+	}
+
+	/**
+	 * 会话列表独占键盘，选择项使用完整 ID 请求控制器恢复
+	 * @param key 当前真实按键
+	 */
+	private pickerKey(key: KeyEvent): void {
+		consume(key);
+		if (key.ctrl || key.meta || key.option || key.shift) {
+			return;
+		}
+
+		if (key.name === "escape") {
+			this.controller.dismissSessionPicker();
+		} else if (key.name === "up" || key.name === "down" || key.name === "pageup" || key.name === "pagedown") {
+			this.picker.move(key.name === "up" || key.name === "pageup" ? -1 : 1,
+				key.name === "pageup" || key.name === "pagedown");
+		} else if (key.name === "return" && key.eventType === "press" && key.repeated !== true) {
+			const id: string | undefined = this.picker.selected?.id;
+			if (id !== undefined) {
+				void this.controller.submit(`/resume ${id}`);
+			}
+		}
 	}
 
 	/**
@@ -575,6 +653,16 @@ class TerminalView {
 			return;
 		}
 
+		if (state.sessionSwitching === true) {
+			consume(key);
+			return;
+		}
+
+		if (this.picker.view.visible) {
+			this.pickerKey(key);
+			return;
+		}
+
 		if (key.name === "f6" || key.name === "f7") {
 			consume(key);
 			const focused: boolean = key.name === "f6" ? this.terminal.toggleFocus() : this.terminal.focusNext();
@@ -660,21 +748,21 @@ class TerminalView {
 	}
 
 	/**
-	 * 阻止释放按键被转发给审批之后的终端组件
+	 * 阻止释放按键被转发给独占输入之后的终端组件
 	 * @param key 终端解析的释放事件
 	 */
 	private readonly onKeyRelease: (key: KeyEvent) => void = (key: KeyEvent): void => {
-		if (this.controller.snapshot().approval !== undefined || key.name === "f6" || key.name === "f7") {
+		if (this.inputBlocked || key.name === "f6" || key.name === "f7") {
 			consume(key);
 		}
 	};
 
 	/**
-	 * 审批期间粘贴不能进入编辑器或 PTY
+	 * 独占输入期间粘贴不能进入编辑器或 PTY
 	 * @param paste 粘贴事件
 	 */
 	private readonly onPaste: (paste: PasteEvent) => void = (paste: PasteEvent): void => {
-		if (this.controller.snapshot().approval !== undefined) {
+		if (this.inputBlocked) {
 			consume(paste);
 		}
 	};
@@ -682,7 +770,7 @@ class TerminalView {
 	/** 审批内容至少出现在一帧后才能接受确认 */
 	private readonly onFrame: () => void = (): void => {
 		this.paintedApprovalId = this.approvalId;
-		if (this.approvalId === undefined && !this.terminal.focused) {
+		if (!this.inputBlocked && !this.terminal.focused) {
 			this.updateCommandMatches();
 			this.resizeComposer();
 		} else if (this.approvalId !== undefined) {
@@ -698,6 +786,7 @@ class TerminalView {
 	private readonly onResize: () => void = (): void => {
 		this.resizeComposer();
 		this.guide.resize(this.renderer.width, this.renderer.height);
+		this.picker.resize(this.renderer.height);
 		this.resizeApproval();
 		this.refresh();
 	};

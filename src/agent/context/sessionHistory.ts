@@ -65,6 +65,18 @@ export interface IHistoryEntry {
 	readonly items: readonly IHistoryItem[];
 }
 
+/** 一次成功提交的消息增量和累计摘要位置 */
+export interface IHistoryCommit {
+	/** 为该组消息分配档案 ID 时使用的事务编号 */
+	readonly serial: number;
+	/** 这组消息结束后的用户轮次编号 */
+	readonly turn: number;
+	/** 本次新增的完整消息组和各部分的稳定 ID */
+	readonly entries: readonly IHistoryEntry[];
+	/** 从整个历史起点计算的摘要位置 */
+	readonly checkpoint: IHistoryCheckpoint;
+}
+
 /**
  * 将一条 SDK 消息整理成会话档案，保留消息结构并为可读部分分配 ID
  * @param id 本条消息的稳定 ID
@@ -228,12 +240,16 @@ export class HistoryTurn {
 	/**
 	 * 把本轮消息和对应的摘要位置一起写回，避免下一轮读到不同步的数据
 	 * @param checkpoint 成功使用的摘要及原始记录覆盖位置
+	 * @param beforePublish 发布内存快照前持久化本轮消息的可选回调
 	 */
-	public commit(checkpoint: IHistoryCheckpoint): void {
+	public commit(checkpoint: IHistoryCheckpoint, beforePublish?: (record: IHistoryCommit) => void): void {
 		if (this.closed) {
 			throw new Error("会话轮次已经提交。");
 		}
 
+		beforePublish?.({
+			serial: this.serial, turn: this.turnNumber, entries: this.records.slice(this.start), checkpoint,
+		});
 		this.publish({ entries: this.records, turn: this.turnNumber, checkpoint });
 		this.closed = true;
 	}
@@ -243,6 +259,24 @@ export class HistoryTurn {
 export class SessionHistory {
 	private snapshot: ISessionSnapshot = { entries: [], turn: 0, checkpoint: { summary: "", through: 0 } };
 	private serial: number = 0;
+
+	/**
+	 * 恢复一条已经持久化的完整消息组，旧记录 ID 与摘要边界保持有效
+	 * @param record 顺序读取的成功轮次增量
+	 */
+	public restore(record: IHistoryCommit): void {
+		const count: number = this.snapshot.entries.length + record.entries.length;
+		if (record.serial <= this.serial || record.turn <= this.snapshot.turn || record.entries.length === 0 ||
+			record.entries[0]?.message.role !== "user" || record.checkpoint.through < 0 ||
+			record.checkpoint.through > count) {
+			throw new Error("会话模型历史或摘要边界无效。");
+		}
+
+		this.serial = record.serial;
+		this.snapshot = {
+			entries: [...this.snapshot.entries, ...record.entries], turn: record.turn, checkpoint: record.checkpoint,
+		};
+	}
 
 	/**
 	 * 从已提交的会话开始新一轮，并先存入用户输入

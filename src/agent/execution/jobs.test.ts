@@ -5,8 +5,8 @@ import { setImmediate, setTimeout } from "node:timers/promises";
 import { ExecutionJobs } from "./jobs.js";
 import { ExecutionOutput } from "./output.js";
 import type {
-	ICommandBackend, IExecutionReport, ILaunchRequest, IRunningProcess, TBackendExit, TBackendStart, TExecutionResult,
-	TOutputChannel,
+	ICommandBackend, IExecutionCallContext, IExecutionReport, ILaunchRequest, IRecordedExecution, IRunningProcess,
+	TBackendExit, TBackendStart, TExecutionIntent, TExecutionResult, TOutputChannel, TRecordedExecutionResult,
 } from "./types.js";
 
 /** 测试命令使用注入的进程句柄，路径仅作契约数据 */
@@ -214,12 +214,46 @@ async function lateStart(): Promise<void> {
 	const backend: FakeBackend = new FakeBackend();
 	backend.startup = new Deferred<void>();
 	backend.child.autoStop = false;
-	const jobs: ExecutionJobs = new ExecutionJobs(backend);
-	const startup: Promise<TExecutionResult> = jobs.run({ ...REQUEST, scope: "host" });
+	const events: string[] = [];
+	/**
+	 * 核对启动意图先于实际进程并保留晚到结果
+	 * @param intent 实际授权后的启动
+	 * @param context 发起启动的工具调用
+	 */
+	function record(intent: TExecutionIntent, context: IExecutionCallContext | undefined): IRecordedExecution {
+		assert.equal(backend.signal, undefined);
+		assert.equal(intent.tool, "execCommand");
+		assert.equal(context?.toolCallId, "calling-turn");
+		events.push("begin");
+
+		/**
+		 * 把后台启动的真实结果附加到原记录
+		 * @param result 后端晚到的启动结果
+		 */
+		function finish(result: TRecordedExecutionResult): void {
+			events.push(`finished:${result.status}`);
+		}
+
+		/**
+		 * 只在后端确认退出时追加最终状态
+		 * @param result 已终止的真实作业
+		 */
+		function settle(result: IExecutionReport): void {
+			events.push(`settled:${result.status}`);
+		}
+
+		return { finish, settle };
+	}
+
+	const jobs: ExecutionJobs = new ExecutionJobs(backend, record);
+	const startup: Promise<TExecutionResult> = jobs.run({ ...REQUEST, scope: "host" }, {
+		context: { toolCallId: "calling-turn" },
+	});
 	await backend.accepted.promise;
 	const revocation: Promise<void> = jobs.stopScope("host");
 	assert.equal(backend.signal?.aborted, true);
 	assert.equal((await startup).status, "cancelled");
+	assert.deepEqual(events, ["begin"]);
 	backend.startup.resolve();
 	assert.deepEqual(jobs.list(), []);
 	await setImmediate();
@@ -227,6 +261,78 @@ async function lateStart(): Promise<void> {
 	backend.child.exit.resolve({ status: "exited", exitCode: 0 });
 	backend.child.stopped.resolve();
 	await revocation;
+	assert.deepEqual(events, ["begin", "finished:running", "settled:stopped"]);
+}
+
+/** 核对持久化故障阻止副作用，同时保留已发生的输入和作业结算 */
+async function recordJobMutations(): Promise<void> {
+	const backend: FakeBackend = new FakeBackend();
+	const events: [TExecutionIntent["tool"], TRecordedExecutionResult | undefined][] = [];
+	let failNext: boolean = true;
+	/**
+	 * 模拟同步意图记录与可检查的结算事件
+	 * @param intent 本次实际启动、输入或停止
+	 */
+	function record(intent: TExecutionIntent): IRecordedExecution {
+		if (failNext) {
+			failNext = false;
+			throw new Error("日志写入失败");
+		}
+
+		if (intent.tool === "writeStdin") {
+			assert.equal(intent.inputBytes, Buffer.byteLength("原样"));
+			assert.equal(intent.closeStdin, true);
+			assert.ok(!("chars" in intent));
+			assert.deepEqual(backend.child.writes, []);
+			assert.equal(backend.child.closes, 0);
+		} else if (intent.tool === "stopExecution") {
+			assert.equal(backend.child.stops, 0);
+		}
+
+		const { tool }: TExecutionIntent = intent;
+		events.push([tool, undefined]);
+
+		/**
+		 * 保存每次操作的后端结果
+		 * @param result 已确认的启动、输入或停止结果
+		 */
+		function finish(result: TRecordedExecutionResult): void {
+			events.push([tool, result]);
+		}
+
+		/**
+		 * 保存真实进程退出后最终可用的结果
+		 * @param result 结算的作业报告
+		 */
+		function settle(result: IExecutionReport): void {
+			events.push([tool, result]);
+		}
+
+		return { finish, settle };
+	}
+
+	const jobs: ExecutionJobs = new ExecutionJobs(backend, record);
+	await assert.rejects(jobs.run(REQUEST), /日志写入失败/u);
+	assert.equal(backend.signal, undefined);
+	const started: IExecutionReport = report(await jobs.run(REQUEST, { yieldTimeMs: 0 }));
+	assert.equal((await jobs.writeStdin({ sessionId: started.sessionId })).status, "running");
+	assert.equal(events.length, 2);
+	assert.deepEqual(events[0], ["execCommand", undefined]);
+	assert.equal(events[1]?.[1]?.status, "running");
+
+	await jobs.writeStdin({ sessionId: started.sessionId, chars: "原样", closeStdin: true });
+	assert.deepEqual(backend.child.writes, ["原样"]);
+	assert.equal(backend.child.closes, 1);
+	assert.deepEqual(events[3], ["writeStdin", { status: "ok", wrote: true, closed: true }]);
+	assert.equal(jobs.stop(started.sessionId).status, "stopping");
+	assert.equal(jobs.stop(started.sessionId).status, "stopping");
+	await jobs.close();
+	assert.equal(backend.child.stops, 1);
+	assert.deepEqual(events.slice(4), [
+		["stopExecution", undefined],
+		["execCommand", jobs.stop(started.sessionId)],
+		["stopExecution", jobs.stop(started.sessionId)],
+	]);
 }
 
 /** 检查权限撤销同步阻止处于等待状态的 stdin 写入 */
@@ -330,6 +436,7 @@ void test("ExecutionJobs 从后端启动成功起计算 timeoutMs 并独立软�
 void test("ExecutionJobs 撤销时回收晚到的 host 进程且不交回 sessionId", lateStart);
 void test("ExecutionJobs 撤销 host 权限时取消在途 stdin 写入", revokeInput);
 void test("ExecutionJobs 轮次取消回收尚未交回的前台进程", cancelForeground);
+void test("ExecutionJobs 先持久化 execCommand、stdin 与 stopExecution 意图并记录实际结果", recordJobMutations);
 void test("ExecutionJobs close 终止失败时保留可再次回收的作业", retryClose);
 void test("ExecutionOutput 保留 UTF-8 字符和通道顺序并剥离分块 VT 序列", safeOutput);
 void test("ExecutionOutput 溢出标记 expired 并沿 UTF-8 边界继续分页", outputWindow);

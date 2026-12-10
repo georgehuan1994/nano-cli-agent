@@ -1,0 +1,309 @@
+import { modelMessageSchema } from "ai";
+import { z } from "zod";
+
+import type { ITokenUsageInfo } from "../../types.js";
+import type { IHistoryCommit, IHistoryItem } from "../context/sessionHistory.js";
+import type { IExecutionReport } from "../execution/types.js";
+import type { ISessionWorkspace } from "./workspace.js";
+
+export type TSessionEventData = {
+	/** 首条事件，用于确认日志归属 */
+	readonly type: "session.created";
+	/** 创建时的执行根及 Git 状态 */
+	readonly workspace: ISessionWorkspace;
+} | {
+	/** 在第一个模型请求之前写入用户的原始输入 */
+	readonly type: "turn.started";
+	/** 本轮的稳定编号 */
+	readonly turnId: string;
+	/** 用户提交的原始文本 */
+	readonly prompt: string;
+} | {
+	/** 在允许有副作用的工具执行前写入的意图 */
+	readonly type: "operation.started";
+	/** 调用工具的轮次编号 */
+	readonly turnId: string;
+	/** 本次操作的稳定编号 */
+	readonly operationId: string;
+	/** 注册给模型的工具名 */
+	readonly tool: string;
+	/** 工具确认的有效目标和意图，使用 JSON 值表示 */
+	readonly target: unknown;
+} | {
+	/** 工具已确认的结果，允许晚于轮次终态到达 */
+	readonly type: "operation.finished";
+	/** 最初发起操作的轮次编号 */
+	readonly turnId: string;
+	/** 对应意图事件的操作编号 */
+	readonly operationId: string;
+	/** 工具返回的 JSON 值 */
+	readonly result: unknown;
+} | {
+	/** 已交回的后台作业完成结算 */
+	readonly type: "job.finished";
+	/** 最初发起作业的轮次编号 */
+	readonly turnId: string;
+	/** 启动作业的操作编号 */
+	readonly operationId: string;
+	/** 进程最终状态、实际退出码和有界日志 */
+	readonly result: IExecutionReport;
+} | {
+	/** 与成功轮次的可回放消息一并提交的终态 */
+	readonly type: "turn.finished";
+	/** 已结束的轮次编号 */
+	readonly turnId: string;
+	/** 用户可见的实际轮次结局 */
+	readonly status: "completed" | "failed" | "cancelled";
+	/** 面向用户的答复或终止说明 */
+	readonly text: string;
+	/** 成功轮次原始消息组及其摘要边界 */
+	readonly history?: IHistoryCommit | undefined;
+	/** 模型网关报告的本轮 token 用量 */
+	readonly usage?: ITokenUsageInfo | undefined;
+};
+
+export interface ISessionEvent {
+	/** JSONL 事件格式版本 */
+	readonly version: 1;
+	/** 事件所属的稳定会话编号 */
+	readonly sessionId: string;
+	/** 从 1 开始连续递增的单会话序号 */
+	readonly seq: number;
+	/** UTC ISO 8601 事件时间 */
+	readonly at: string;
+	/** 按事件种类解析的业务数据 */
+	readonly data: TSessionEventData;
+}
+
+export interface IFutureSessionIdentity {
+	/** 与状态目录中的会话 ID 一致时才可查看 */
+	readonly sessionId: string;
+	/** 会话身份事件携带的原始活动时间 */
+	readonly at: string;
+	/** 仅用于核对归属的可识别工作区字段 */
+	readonly workspace: ISessionWorkspace;
+}
+
+type TFutureSessionEnvelope = Pick<IFutureSessionIdentity, "sessionId" | "at"> & {
+	/** 包含可辨识的工作区身份 */
+	readonly data: {
+		/** 创建时的工作区真实路径 */
+		readonly workspace: ISessionWorkspace;
+	};
+};
+
+type TCompletion = "operation.finished" | "job.finished";
+
+interface ITurnOrder {
+	/** 当前轮次是否已经提交终态 */
+	finished: boolean;
+	/** 各操作已经写入的结果和结算类型 */
+	readonly operations: Map<string, Set<TCompletion>>;
+}
+
+/** 检查同一会话有效前缀中的轮次和操作引用 */
+export class SessionEventOrder {
+	readonly #turns: Map<string, ITurnOrder> = new Map();
+
+	/**
+	 * 验证新事件是否可追加，并登记它的轮次或操作状态
+	 * @param data 已验证结构的业务事件
+	 */
+	public record(data: TSessionEventData): void {
+		if (data.type === "session.created") {
+			return;
+		}
+
+		const turn: ITurnOrder | undefined = this.#turns.get(data.turnId);
+		if (data.type === "turn.started") {
+			if (turn !== undefined) {
+				throw new Error("会话日志的轮次编号重复。");
+			}
+
+			this.#turns.set(data.turnId, { finished: false, operations: new Map() });
+			return;
+		}
+
+		if (turn === undefined) {
+			throw new Error("会话日志引用了尚未开始的轮次。");
+		}
+
+		if (data.type === "turn.finished") {
+			if (turn.finished || (data.status === "completed" && (data.history?.entries.length ?? 0) === 0)) {
+				throw new Error("会话日志包含重复终态或缺少成功轮次的消息。");
+			}
+
+			turn.finished = true;
+			return;
+		}
+
+		const completions: Set<TCompletion> | undefined = turn.operations.get(data.operationId);
+		if (data.type === "operation.started") {
+			if (completions !== undefined || turn.finished) {
+				throw new Error("会话日志中的操作重复或在轮次结束后启动。");
+			}
+
+			turn.operations.set(data.operationId, new Set());
+			return;
+		}
+
+		// 工具结果和作业结算可能以任一顺序出现，也可能晚于轮次终态
+		if (completions === undefined || completions.has(data.type)) {
+			throw new Error("会话日志的操作结果缺少意图或与已有结果重复。");
+		}
+
+		completions.add(data.type);
+	}
+}
+
+const idSchema: z.ZodString = z.string().min(1);
+const countSchema: z.ZodNumber = z.int().nonnegative();
+const roleSchema: z.ZodType<IHistoryItem["role"]> = z.enum(["system", "user", "assistant", "tool"]);
+
+/**
+ * 恢复 JSON 序列化时省略的 token 统计字段
+ * @param usage 网关上报并写入事件的用量字段
+ */
+function restoreUsage(usage: Partial<ITokenUsageInfo>): ITokenUsageInfo {
+	return {
+		inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+		totalTokens: usage.totalTokens, contextTokens: usage.contextTokens,
+	};
+}
+
+const usageSchema: z.ZodType<ITokenUsageInfo> = z.strictObject({
+	inputTokens: countSchema.optional(),
+	outputTokens: countSchema.optional(),
+	totalTokens: countSchema.optional(),
+	contextTokens: countSchema.optional(),
+}).transform(restoreUsage);
+
+type TStoredHistoryItem = Omit<IHistoryItem, "toolName" | "toolCallId" | "status"> & {
+	/** 历史正文为空时可省略的工具名 */
+	toolName?: string | undefined;
+	/** 关联调用和结果的可选 ID */
+	toolCallId?: string | undefined;
+	/** 工具结果的可选结局 */
+	status?: IHistoryItem["status"];
+};
+
+/**
+ * 还原不使用显式 undefined 的原始会话分段格式
+ * @param item 验证后的 JSON 分段
+ */
+function restoreHistoryItem({ toolName, toolCallId, status, ...item }: TStoredHistoryItem): IHistoryItem {
+	return {
+		...item, ...(toolName === undefined ? {} : { toolName }), ...(toolCallId === undefined ? {} : { toolCallId }),
+		...(status === undefined ? {} : { status }),
+	};
+}
+
+const historySchema: z.ZodType<IHistoryCommit> = z.strictObject({
+	serial: countSchema,
+	turn: countSchema,
+	entries: z.array(z.strictObject({
+		id: idSchema,
+		turn: countSchema,
+		message: modelMessageSchema,
+		items: z.array(z.strictObject({
+			id: idSchema,
+			turn: countSchema,
+			role: roleSchema,
+			text: z.string(),
+			toolName: z.string().optional(),
+			toolCallId: z.string().optional(),
+			status: z.enum(["success", "error"]).optional(),
+			truncated: z.boolean(),
+		}).transform(restoreHistoryItem)),
+	})),
+	checkpoint: z.strictObject({ summary: z.string(), through: countSchema }),
+});
+
+const executionReportSchema: z.ZodType<IExecutionReport> = z.strictObject({
+	sessionId: idSchema,
+	description: z.string(),
+	scope: z.enum(["workspace", "host"]),
+	cwd: z.string(),
+	shell: z.string().optional(),
+	inputMode: z.enum(["none", "pipe", "pty"]),
+	startedAt: countSchema,
+	status: z.enum(["running", "stopping", "exited", "timed_out", "stopped", "denied", "unavailable", "spawn_failed"]),
+	startCursor: countSchema,
+	endCursor: countSchema,
+	durationMs: z.number().nonnegative(),
+	exitCode: z.int().optional(),
+	message: z.string().optional(),
+	output: z.strictObject({
+		startCursor: countSchema,
+		nextCursor: countSchema,
+		endCursor: countSchema,
+		expired: z.boolean(),
+		truncated: z.boolean(),
+		chunks: z.array(z.strictObject({ channel: z.enum(["stdout", "stderr", "terminal"]), text: z.string() })),
+	}),
+});
+
+const operationIds = { turnId: idSchema, operationId: idSchema } satisfies Record<string, z.ZodString>;
+const workspaceSchema: z.ZodType<ISessionWorkspace> = z.strictObject({
+	executionRoot: idSchema, gitRoot: idSchema.optional(), branch: idSchema.optional(), head: idSchema.optional(),
+});
+
+const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("type", [
+	z.strictObject({ type: z.literal("session.created"), workspace: workspaceSchema }),
+	z.strictObject({ type: z.literal("turn.started"), turnId: idSchema, prompt: z.string() }),
+	z.strictObject({ type: z.literal("operation.started"), ...operationIds, tool: idSchema, target: z.json() }),
+	z.strictObject({ type: z.literal("operation.finished"), ...operationIds, result: z.json() }),
+	z.strictObject({ type: z.literal("job.finished"), ...operationIds, result: executionReportSchema }),
+	z.strictObject({
+		type: z.literal("turn.finished"), turnId: idSchema, status: z.enum(["completed", "failed", "cancelled"]),
+		text: z.string(), history: historySchema.optional(), usage: usageSchema.optional(),
+	}),
+]);
+
+export const sessionEventSchema: z.ZodType<ISessionEvent> = z.strictObject({
+	version: z.literal(1), sessionId: idSchema, seq: z.int().positive(), at: z.iso.datetime(), data: sessionDataSchema,
+});
+
+/**
+ * 提取较新日志的只读身份，不推定其余字段兼容
+ * @param value 已识别版本较新的 JSON 记录
+ */
+function futureIdentity(value: unknown): IFutureSessionIdentity | undefined {
+	const identity: z.ZodSafeParseResult<TFutureSessionEnvelope> = z.object({
+		sessionId: idSchema, seq: z.literal(1), at: z.iso.datetime(),
+		data: z.object({ type: z.literal("session.created"), workspace: workspaceSchema }),
+	}).safeParse(value);
+	return identity.success
+		? { sessionId: identity.data.sessionId, at: identity.data.at, workspace: identity.data.data.workspace }
+		: undefined;
+}
+
+/** 日志记录超过当前支持的版本，必须保留原文件 */
+export class SessionFormatVersionError extends Error {
+	/** 首条事件身份完全兼容时提供归属，无法识别时省略 */
+	public readonly identity: IFutureSessionIdentity | undefined;
+
+	/**
+	 * 记录无法回放的版本和仍可核对的工作区身份
+	 * @param version 日志使用的较新版本
+	 * @param raw 已解析的原始 JSON 事件
+	 */
+	public constructor(version: number, raw: unknown) {
+		super(`会话日志使用较新的版本 ${String(version)}，当前只能查看已有记录。`);
+		this.identity = futureIdentity(raw);
+	}
+}
+
+/**
+ * 解码一条完整的 JSONL 事件，在通用字段可读时区分更新版本
+ * @param line 不含换行符的 UTF-8 事件原文
+ */
+export function parseSessionEvent(line: string): ISessionEvent {
+	const raw: unknown = JSON.parse(line);
+	if (raw instanceof Object && "version" in raw && typeof raw.version === "number"
+		&& Number.isSafeInteger(raw.version) && raw.version > 1) {
+		throw new SessionFormatVersionError(raw.version, raw);
+	}
+
+	return sessionEventSchema.parse(raw);
+}

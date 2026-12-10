@@ -12,15 +12,19 @@ import type {
 	ICommandBackend,
 	IExecutionBackend,
 	IExecutionFailure,
+	IExecutionReport,
 	IExecutionTerminal,
 	IFileBackend,
 	ILaunchRequest,
+	IRecordedExecution,
 	IResolvePathRequest,
 	IRunningProcess,
 	TBackendExit,
 	TBackendStart,
+	TExecutionIntent,
 	TExecutionResult,
 	TOutputChannel,
+	TRecordedExecutionResult,
 	TResolvedPath,
 	TTerminalEvent,
 } from "./types.js";
@@ -190,7 +194,17 @@ function sessionIdOf(result: TExecutionResult): string {
 /** 验证命令及代码共享工作区、输入参数和真实 cwd 语义 */
 async function resolveCommands(): Promise<void> {
 	const backend: FakeBackend = new FakeBackend();
-	const session: ExecutionSession = new ExecutionSession({ backend, workspaceRoot });
+	const intents: TExecutionIntent[] = [];
+	/**
+	 * 捕获两种不同工具解析出的具体意图
+	 * @param intent 已确认目录和执行范围的启动请求
+	 */
+	function recordExecution(intent: TExecutionIntent): undefined {
+		intents.push(intent);
+		return undefined;
+	}
+
+	const session: ExecutionSession = new ExecutionSession({ backend, workspaceRoot, recordExecution });
 	try {
 		const result: TExecutionResult = await session.execCommand({
 			command: "  git status  ", description: "查看变更", cwd: "../other", yieldTimeMs: 0,
@@ -206,6 +220,9 @@ async function resolveCommands(): Promise<void> {
 		assert.equal(python.status, "running");
 		assert.deepEqual(backend.launches[1]?.action, { kind: "code", language: "python", source: "print('原样')\n" });
 		assert.equal(backend.launches[1].cwd, workspaceRoot);
+		assert.deepEqual(intents, [
+			{ tool: "execCommand", request: backend.launches[0] }, { tool: "runCode", request: backend.launches[1] },
+		]);
 		assert.equal(session.workspaceRoot, workspaceRoot);
 	} finally {
 		await session.close();
@@ -293,6 +310,8 @@ async function authorizeInputSeparately(): Promise<void> {
 /** 验证 UI 原始通道与模型可见日志、输入审批和撤销相互独立 */
 async function bindTrustedTerminal(): Promise<void> {
 	const backend: FakeBackend = new FakeBackend();
+	const intents: TExecutionIntent[] = [];
+	const reports: IExecutionReport[] = [];
 	/**
 	 * 只批准一次启动，随后拒绝模型发起的输入操作
 	 * @param request 会话提交的实际审批内容
@@ -301,7 +320,26 @@ async function bindTrustedTerminal(): Promise<void> {
 		return Promise.resolve(request.action.kind === "launch" ? "once" : "deny");
 	}
 
-	const session: ExecutionSession = new ExecutionSession({ backend, workspaceRoot, approveHost });
+	/**
+	 * 捕获会进入持久记录的 PTY 状态
+	 * @param result 已确认的作业状态
+	 */
+	function recordReport(result: TRecordedExecutionResult): void {
+		if ("inputMode" in result && result.inputMode === "pty") {
+			reports.push(result);
+		}
+	}
+
+	/**
+	 * 观察会话记录收到的意图和后端结果
+	 * @param intent 实际发起的作业操作
+	 */
+	function recordExecution(intent: TExecutionIntent): IRecordedExecution {
+		intents.push(intent);
+		return { finish: recordReport, settle: recordReport };
+	}
+
+	const session: ExecutionSession = new ExecutionSession({ backend, workspaceRoot, approveHost, recordExecution });
 	const events: TTerminalEvent[] = [];
 	/**
 	 * 记录从可信界面收到的事件
@@ -352,6 +390,14 @@ async function bindTrustedTerminal(): Promise<void> {
 		assert.equal(session.attachTerminal(sessionId, record), undefined);
 		assert.equal((await session.writeStdin({ sessionId: pipe })).status, "running");
 		assert.deepEqual(process.terminalInputs, [Uint8Array.of(0xff, 0x1b)]);
+		assert.equal(intents.length, 2);
+		assert.equal(intents[0]?.tool, "execCommand");
+		assert.equal(intents[1]?.tool, "execCommand");
+		assert.equal(reports.length, 2);
+		assert.equal(reports[0]?.status, "running");
+		assert.equal(reports[1]?.status, "stopped");
+		assert.deepEqual(reports[0].output.chunks, []);
+		assert.deepEqual(reports[1].output.chunks, []);
 	} finally {
 		await session.close();
 	}

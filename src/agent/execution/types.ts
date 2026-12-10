@@ -155,6 +155,76 @@ export interface ILaunchRequest {
 	readonly action: Readonly<TLaunchAction>;
 }
 
+export type TExecutionIntent = {
+	/** 实际启动 shell 命令或解释器的工具 */
+	readonly tool: "execCommand" | "runCode";
+	/** 经工作目录解析及权限确认的启动请求 */
+	readonly request: ILaunchRequest;
+} | {
+	/** 对预检快照应用补丁的工具 */
+	readonly tool: "applyPatch";
+	/** 经批准的实际写入范围 */
+	readonly scope: TWriteScope;
+	/** 预检确认的绝对修改目标 */
+	readonly paths: readonly string[];
+} | {
+	/** 修改已有作业输入流的工具 */
+	readonly tool: "writeStdin";
+	/** 本会话持有的作业编号 */
+	readonly jobId: string;
+	/** 作业启动时解析的绝对工作目录 */
+	readonly cwd: string;
+	/** 启动作业使用的权限 */
+	readonly scope: TWriteScope;
+	/** 指定输入的 UTF-8 字节数，原文不进入持久记录 */
+	readonly inputBytes: number;
+	/** 输入后是否尝试关闭管道 */
+	readonly closeStdin: boolean;
+} | {
+	/** 由工具发起的显式作业回收 */
+	readonly tool: "stopExecution";
+	/** 本会话持有的作业编号 */
+	readonly jobId: string;
+	/** 作业启动时解析的绝对工作目录 */
+	readonly cwd: string;
+	/** 启动作业使用的权限 */
+	readonly scope: TWriteScope;
+};
+
+export interface IRecordedInputResult {
+	/** 后端确认的输入结果，允许只完成两步中的一步 */
+	readonly status: "ok" | IExecutionFailure["status"];
+	/** 后端是否确认写入所指定的 stdin 内容 */
+	readonly wrote: boolean;
+	/** 后端是否确认关闭 stdin */
+	readonly closed: boolean;
+	/** 已知的输入失败原因 */
+	readonly message?: string;
+}
+
+export type TRecordedExecutionResult = TExecutionResult | TApplyPatchResult | IRecordedInputResult;
+
+export interface IRecordedExecution {
+	/**
+	 * 报告已确认的后端结果，持久化异常由记录器处理
+	 * @param result 可信工具边界收到的操作结果
+	 */
+	finish(result: TRecordedExecutionResult): void;
+	/**
+	 * 报告进程树结算，持久化异常由记录器处理
+	 * @param report 作业结束后的状态、日志与退出码
+	 */
+	settle(report: IExecutionReport): void;
+}
+
+/**
+ * 在派发副作用前同步记录意图，抛错时本次操作不再派发
+ * @param intent 解析真实目标且通过权限检查后的操作
+ * @param context 原始调用标识，用于关联轮次和工具
+ */
+export type TExecutionRecorder =
+	(intent: TExecutionIntent, context: IExecutionCallContext | undefined) => IRecordedExecution | undefined;
+
 export interface IJobRunOptions {
 	/** 交回作业之前允许等待的毫秒数 */
 	yieldTimeMs?: number | undefined;
@@ -162,6 +232,8 @@ export interface IJobRunOptions {
 	timeoutMs?: number | undefined;
 	/** 交回作业之前由当前调用持有的取消信号 */
 	signal?: AbortSignal | undefined;
+	/** 发起启动的模型工具调用上下文 */
+	context?: IExecutionCallContext | undefined;
 }
 
 export type TBackendExit = {

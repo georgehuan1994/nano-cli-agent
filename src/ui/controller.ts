@@ -1,16 +1,17 @@
-import { randomUUID } from "node:crypto";
 import { inspect, stripVTControlCharacters } from "node:util";
 
-import { captureToolText, SessionHistory } from "../agent/context/sessionHistory.js";
-import { ExecutionSession, type IHostApproval, type THostApprover } from "../agent/execution/session.js";
+import { captureToolText } from "../agent/context/sessionHistory.js";
+import type { THostApprover } from "../agent/execution/session.js";
 import type {
 	IExecutionBackend, IExecutionSummary, IExecutionTerminal, TTerminalEvent, TWriteScope,
 } from "../agent/execution/types.js";
-import { type IRunResult, runAgent, type TToolEvent } from "../agent/runAgent.js";
+import type { TToolEvent } from "../agent/runAgent.js";
+import { type IRecordedEffect, unsettledEffect } from "../agent/sessions/recovery.js";
+import { SessionRuntime, type TRuntimeEvent } from "../agent/sessions/runtime.js";
 import {
-	findProjectInstructionsPath, type IProjectInstructions, readProjectInstructions,
-} from "../agent/system/projectInstructions.js";
-import { traceTurn } from "../laminar.js";
+	type ISessionJournal, type ISessionSummary, type ISessionWorkspace, readSessionWorkspace, type SessionStore,
+} from "../agent/sessions/store.js";
+import type { TResumeRequest } from "../interactiveOptions.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { ApprovalBroker, displayText, type IApprovalView, type TApprovalDecision } from "./approvals.js";
 import { appendInputHistory, deduplicateInputHistory, readInputHistory } from "./inputHistory.js";
@@ -84,13 +85,25 @@ export interface ITerminalState {
 	readonly permissionStatus: string | undefined;
 	/** 界面应停止接收输入并退出 */
 	readonly exitRequested: boolean;
+	/** 有持久化日志时展示会话编号 */
+	readonly sessionId?: string | undefined;
+	/** 会话存储、恢复或切换的最新提示 */
+	readonly sessionNotice?: string | undefined;
+	/** 当前会话可浏览但不可发起新轮次 */
+	readonly sessionReadOnly?: boolean;
+	/** 正在释放旧会话或打开新会话 */
+	readonly sessionSwitching?: boolean;
+	/** undefined 表示未打开选择器，空数组表示当前执行根无会话 */
+	readonly sessionPicker?: readonly ISessionSummary[] | undefined;
 }
 
-interface IActiveTurn {
-	/** 仅属于本轮的取消信号发起者 */
-	readonly lifetime: AbortController;
+interface IActiveView {
+	/** 运行时在日志中分配给本轮的编号 */
+	readonly id: string;
 	/** 当前轮次展示的工具记录，按首次出现的顺序保存 */
 	readonly tools: Map<string, IToolMessage>;
+	/** 已由可信边界确认结果的工具行 */
+	readonly confirmed: Set<string>;
 	/** 拼接助手发来的原始文本，再整体进行终端过滤 */
 	text: string;
 }
@@ -142,7 +155,7 @@ function toolOutcome(name: string, output: unknown): TToolOutcome {
 
 	switch (output.status) {
 		case "ok":
-			return { status: "已完成", readOnly: true };
+			return readOnlyTools.has(name) ? { status: "已完成", readOnly: true } : { status: "已完成" };
 		case "binary":
 		case "applied":
 			return { status: "已完成" };
@@ -204,22 +217,39 @@ function toToolMessage(event: TToolEvent, id: number): IToolMessage {
 	return pending;
 }
 
-/** 持有独立会话档案、宿主审批、终端授权和模型轮次 */
+/**
+ * 显示执行边界记录，保留原始目标和已确认结果供用户展开
+ * @param effect 记录的操作及其结算
+ * @param id 本条记录的视图编号
+ */
+function recordedTool(effect: IRecordedEffect, id: number): IToolMessage {
+	const result: unknown = effect.settlement ?? effect.result;
+	return {
+		id, role: "tool", name: safeText(effect.tool), input: formatToolValue(effect.target),
+		...toolOutcome(effect.tool, result),
+		...(result === undefined ? {} : { detail: { label: "输出", content: formatToolValue(result) } }),
+	};
+}
+
+/** 将运行时的事实投影到对话、审批和终端视图 */
 export class TerminalController {
 	readonly #config: IOpenAIConfig;
-	readonly #session: ExecutionSession;
+	readonly #workspaceRoot: string;
+	readonly #initialScope: TWriteScope;
+	readonly #backend: IExecutionBackend | undefined;
+	readonly #store: SessionStore | undefined;
 	readonly #approvals: ApprovalBroker;
-	readonly #history: SessionHistory = new SessionHistory();
-	readonly #sessionId: string = randomUUID();
 	readonly #listeners: Set<() => void> = new Set();
+	readonly #effectIds: Map<string, number> = new Map();
+	#runtime: SessionRuntime;
+	#unsubscribe: () => void;
 	#inputHistory: string[] = readInputHistory();
 	#messages: readonly TTerminalMessage[] = [];
 	#nextId: number = 0;
-	#active: IActiveTurn | undefined;
-	#activeTask: Promise<void> | undefined;
-	#projectInstructions: string = "尚未检查";
-	#projectInstructionsCheck: Promise<string | undefined> | undefined;
-	#usage: ITokenUsageInfo | undefined;
+	#active: IActiveView | undefined;
+	#sessionPicker: readonly ISessionSummary[] | undefined;
+	#sessionNotice: string | undefined;
+	#transition: Promise<void> | undefined;
 	#permissionStatus: string | undefined;
 	#terminalWrites: AbortController = new AbortController();
 	#exitRequested: boolean = false;
@@ -231,19 +261,41 @@ export class TerminalController {
 	 * @param workspaceRoot 经 CLI 解析的实际工作区
 	 * @param initialScope 用户从 CLI 参数选择的初始权限
 	 * @param backend 当前平台提供的本地执行后端
+	 * @param store 交互入口使用的持久化会话仓库
 	 */
 	public constructor(
 		config: IOpenAIConfig,
 		workspaceRoot: string,
 		initialScope: TWriteScope = "workspace",
 		backend?: IExecutionBackend,
+		store?: SessionStore,
 	) {
 		this.#config = config;
+		this.#workspaceRoot = workspaceRoot;
+		this.#initialScope = initialScope;
+		this.#backend = backend;
+		this.#store = store;
 		this.#approvals = new ApprovalBroker(workspaceRoot, this.#approvalChanged.bind(this));
-		this.#session = new ExecutionSession({
-			workspaceRoot, initialScope, ...(backend === undefined ? {} : { backend }),
-			approveHost: this.#approveHost.bind(this),
-		});
+		this.#runtime = this.#createRuntime(initialScope);
+		this.#unsubscribe = this.#runtime.subscribe(this.#receive.bind(this));
+	}
+
+	/**
+	 * 打开启动参数指定的会话、选择器或新的持久化会话
+	 * @param selection 可选的会话选择或精确 ID
+	 */
+	public async initialize(selection?: TResumeRequest): Promise<void> {
+		if (selection === "list") {
+			await this.#openPicker();
+		} else {
+			await this.#switchSession(selection?.id, this.#initialScope);
+		}
+	}
+
+	/** 关闭会话选择器，回到当前对话 */
+	public dismissSessionPicker(): void {
+		this.#sessionPicker = undefined;
+		this.#notify();
 	}
 
 	/** 已读取的输入历史，按最近一次发送位置去重 */
@@ -259,16 +311,21 @@ export class TerminalController {
 			streamingText: this.#active === undefined ? undefined : safeText(this.#active.text),
 			model: safeText(this.#config.modelName),
 			reasoningEffort: this.#config.reasoningEffort,
-			workspaceRoot: safeText(this.#session.workspaceRoot),
-			projectInstructions: safeText(this.#projectInstructions),
-			scope: this.#session.scope,
-			executionAvailable: this.#session.available,
-			jobs: this.#session.listExecutions(),
-			usage: this.#usage,
+			workspaceRoot: safeText(this.#workspaceRoot),
+			projectInstructions: safeText(this.#runtime.projectInstructions),
+			scope: this.#runtime.execution.scope,
+			executionAvailable: this.#runtime.execution.available,
+			jobs: this.#runtime.execution.listExecutions(),
+			usage: this.#runtime.usage,
 			contextWindow: this.#config.contextWindow,
 			approval: this.#approvals.active,
 			permissionStatus: this.#permissionStatus,
 			exitRequested: this.#exitRequested,
+			sessionId: this.#runtime.sessionId,
+			sessionNotice: this.#sessionNotice ?? this.#runtime.notice,
+			sessionReadOnly: this.#runtime.readOnly,
+			sessionSwitching: this.#transition !== undefined,
+			sessionPicker: this.#sessionPicker,
 		};
 	}
 
@@ -306,14 +363,18 @@ export class TerminalController {
 						await this.revokeHost();
 					} else {
 						this.#permissionStatus = command.argumentsText === ""
-							? `当前写入范围为 ${this.#session.scope} · /permissions workspace 收回宿主权限`
+							? `当前写入范围为 ${this.#runtime.execution.scope} · /permissions workspace 收回宿主权限`
 							: "可用权限命令为 /permissions workspace。";
 						this.#notify();
 					}
 
 					return;
 				case "status":
-					await this.#checkProjectInstructions();
+					await this.#runtime.checkProjectInstructions();
+					return;
+				case "new":
+				case "resume":
+					await this.#sessionCommand(command.action, command.argumentsText.trimEnd());
 					return;
 				case "help":
 				case "home":
@@ -321,32 +382,26 @@ export class TerminalController {
 			}
 		}
 
-		if (this.#active !== undefined) {
+		if (this.#runtime.busy || this.#runtime.readOnly || this.#transition !== undefined ||
+			this.#sessionPicker !== undefined) {
 			return;
 		}
 
 		appendInputHistory(prompt);
 		this.#inputHistory = deduplicateInputHistory([...this.#inputHistory, prompt]);
-		this.#appendText("user", prompt);
-		const turn: IActiveTurn = { lifetime: new AbortController(), tools: new Map(), text: "" };
-		this.#active = turn;
-		this.#projectInstructionsCheck = undefined;
-		this.#projectInstructions = "正在读取";
-		const task: Promise<void> = this.#runTurn(turn, prompt);
-		this.#activeTask = task;
-		this.#notify();
-		try {
-			await task;
-		} finally {
-			if (this.#activeTask === task) {
-				this.#activeTask = undefined;
+		if (this.#store !== undefined && this.#runtime.sessionId === undefined) {
+			await this.#sessionCommand("new", "");
+			if (!this.#canSubmitManaged()) {
+				return;
 			}
 		}
+
+		await this.#runtime.startTurn(prompt);
 	}
 
 	/** 取消当前模型轮次及其尚未交付的工具和审批 */
 	public cancelTurn(): void {
-		this.#active?.lifetime.abort();
+		this.#runtime.cancelTurn();
 	}
 
 	/**
@@ -366,7 +421,7 @@ export class TerminalController {
 
 		this.#permissionStatus = "当前写入范围为 workspace，正在回收宿主作业。";
 		try {
-			const cleanup: Promise<void> = this.#session.revokeHost();
+			const cleanup: Promise<void> = this.#runtime.execution.revokeHost();
 			this.#notify();
 			await cleanup;
 			this.#permissionStatus = "当前写入范围为 workspace，宿主权限已收回。";
@@ -383,11 +438,11 @@ export class TerminalController {
 	 * @param listener 原始 PTY 数据和关闭事件的接收者
 	 */
 	public attachTerminal(sessionId: string, listener: (event: TTerminalEvent) => void): IExecutionTerminal | undefined {
-		if (this.#exitRequested || this.#approvals.active !== undefined) {
+		if (this.#exitRequested || this.#approvals.active !== undefined || this.#transition !== undefined) {
 			return undefined;
 		}
 
-		const terminal: IExecutionTerminal | undefined = this.#session.attachTerminal(sessionId, listener);
+		const terminal: IExecutionTerminal | undefined = this.#runtime.execution.attachTerminal(sessionId, listener);
 		if (terminal === undefined) {
 			return undefined;
 		}
@@ -429,6 +484,16 @@ export class TerminalController {
 		this.#notify();
 	}
 
+	/** 在等待切换或关闭时取得当前的退出状态 */
+	#isExiting(): boolean {
+		return this.#exitRequested;
+	}
+
+	/** 只有已打开持久化日志且未退出时才发送延迟的模型输入 */
+	#canSubmitManaged(): boolean {
+		return this.#runtime.sessionId !== undefined && !this.#isExiting();
+	}
+
 	/** 等待模型取消与本次终端会话持有的进程和文件操作退出 */
 	public close(): Promise<void> {
 		this.requestExit();
@@ -438,34 +503,18 @@ export class TerminalController {
 
 	/** 等两边都结束后再交给 CLI 刷新链路与退出 */
 	async #closePending(): Promise<void> {
-		const settled: PromiseSettledResult<void>[] =
-			await Promise.allSettled([this.#activeTask ?? Promise.resolve(), this.#session.close()]);
-		for (const result of settled) {
-			if (result.status === "rejected") {
-				throw result.reason;
-			}
+		try {
+			await this.#transition;
+		} finally {
+			await this.#runtime.close();
 		}
-	}
-
-	/**
-	 * 只向当前模型轮次发起宿主授权，由会话核对已绑定的启动请求
-	 * @param request 绑定到本轮工具调用的具体操作
-	 * @param signal 轮次或权限变更时失效的信号
-	 */
-	#approveHost(request: IHostApproval, signal: AbortSignal): ReturnType<THostApprover> {
-		const active: IActiveTurn | undefined = this.#active;
-		if (active === undefined || this.#exitRequested || request.toolCallId === undefined) {
-			return Promise.resolve("deny");
-		}
-
-		return this.#approvals.request(request, AbortSignal.any([active.lifetime.signal, signal]));
 	}
 
 	/** 在界面重绘前暂停透传，丢弃已排队的旧键盘输入与自动回应 */
 	#approvalChanged(): void {
 		if (this.#approvals.active !== undefined) {
 			this.#terminalWrites.abort();
-		} else if (!this.#exitRequested) {
+		} else if (!this.#exitRequested && this.#transition === undefined) {
 			this.#terminalWrites = new AbortController();
 		}
 
@@ -481,110 +530,237 @@ export class TerminalController {
 		this.#messages = [...this.#messages, { id: this.#nextId++, role, content: safeText(content) }];
 	}
 
-	/** 空闲时发现规则路径，有活动轮次时继续显示该轮使用的快照 */
-	async #checkProjectInstructions(): Promise<void> {
-		if (this.#active !== undefined || this.#projectInstructionsCheck !== undefined) {
+	/**
+	 * 创建执行上下文，旧会话的授权由旧运行时负责释放
+	 * @param scope 新会话明确使用的初始权限
+	 * @param journal 已打开的持久化日志
+	 * @param workspace 本次打开时的工作区状态
+	 */
+	#createRuntime(scope: TWriteScope, journal?: ISessionJournal, workspace?: ISessionWorkspace): SessionRuntime {
+		const approveHost: THostApprover = this.#approvals.request.bind(this.#approvals);
+		return new SessionRuntime({
+			config: this.#config, workspaceRoot: this.#workspaceRoot, initialScope: scope, approveHost,
+			...(this.#backend === undefined ? {} : { backend: this.#backend }),
+			...(journal === undefined ? {} : { journal }),
+			...(workspace === undefined ? {} : { workspace }),
+		});
+	}
+
+	/** 按执行根加载可在本终端中续接的会话 */
+	async #openPicker(): Promise<void> {
+		if (this.#store === undefined) {
 			return;
 		}
 
-		const check: Promise<string | undefined> = findProjectInstructionsPath(this.#session.workspaceRoot);
-		this.#projectInstructionsCheck = check;
-		let description: string;
-		try {
-			description = await check ?? "未发现";
-		} catch (error) {
-			description = error instanceof Error ? error.message : "无法检查规则文件";
-		}
-
-		// 新轮次开始后由该轮负责更新状态，避免旧的目录检查覆盖实际指令路径
-		if (this.#projectInstructionsCheck === check) {
-			this.#projectInstructionsCheck = undefined;
-			this.#projectInstructions = description;
+		const workspace: ISessionWorkspace = await readSessionWorkspace(this.#workspaceRoot);
+		const sessions: readonly ISessionSummary[] = await this.#store.list(workspace);
+		if (!this.#exitRequested) {
+			this.#sessionNotice = undefined;
+			this.#sessionPicker = sessions;
 			this.#notify();
 		}
 	}
 
 	/**
-	 * 在请求模型前读取一次项目规则并更新界面
-	 * @param signal 当前轮次的取消信号
+	 * 处理交互中的会话命令，语法或打开失败时留在当前会话
+	 * @param action 命令表中的分发目标
+	 * @param argumentText 去掉分隔空白后剩余的会话编号
 	 */
-	async #loadProjectInstructions(signal: AbortSignal): Promise<IProjectInstructions | undefined> {
-		try {
-			const instructions: IProjectInstructions | undefined =
-				await readProjectInstructions(this.#session.workspaceRoot, signal);
-			signal.throwIfAborted();
-			this.#projectInstructions = instructions?.path ?? "未发现";
-			this.#notify();
-			return instructions;
-		} catch (error) {
-			this.#projectInstructions = signal.aborted ? "读取已取消" : "读取失败";
-			throw error;
+	async #sessionCommand(action: "new" | "resume", argumentText: string): Promise<void> {
+		if (this.#transition !== undefined) {
+			return;
 		}
-	}
 
-	/**
-	 * 保留本轮工具详情与最终消息，并保持执行工作区跨轮持续
-	 * @param turn 当前活动轮次
-	 * @param prompt 用户输入
-	 */
-	async #runTurn(turn: IActiveTurn, prompt: string): Promise<void> {
-		/**
-		 * 如果轮次还拥有界面，将模型 token 合入当前预览
-		 * @param token 网关提供的文本增量
-		 */
-		const onToken: (token: string) => void = (token: string): void => {
-			if (this.#active === turn && !turn.lifetime.signal.aborted) {
-				turn.text += token;
-				this.#notify();
-			}
-		};
-
-		/**
-		 * 按调用 ID 更新同一个工具记录
-		 * @param event SDK 发出的工具状态
-		 */
-		const onToolEvent: (event: TToolEvent) => void = (event: TToolEvent): void => {
-			if (this.#active === turn && !turn.lifetime.signal.aborted) {
-				const id: number = turn.tools.get(event.toolCallId)?.id ?? this.#nextId++;
-				turn.tools.set(event.toolCallId, toToolMessage(event, id));
-				this.#notify();
-			}
-		};
-
-		let role: ITextMessage["role"] = "assistant";
-		let response: string;
 		try {
-			const projectInstructions: IProjectInstructions | undefined =
-				await this.#loadProjectInstructions(turn.lifetime.signal);
-			/** 让同一轮的所有请求与上下文估算使用已读取的规则 */
-			const run: () => Promise<IRunResult> = (): Promise<IRunResult> =>
-				runAgent(this.#config, this.#history, prompt, {
-					onToken, onToolEvent, abortSignal: turn.lifetime.signal, executionSession: this.#session,
-					...(projectInstructions === undefined ? {} : { projectInstructions }),
-				});
-			const result: IRunResult = await traceTurn(this.#sessionId, run);
-			turn.lifetime.signal.throwIfAborted();
-			this.#usage = result.usage;
-			response = result.text;
-		} catch (error) {
-			if (turn.lifetime.signal.aborted) {
-				role = "cancelled";
-				response = "可以继续输入，先前的会话记录已保留。";
+			if (action === "new" && argumentText !== "") {
+				throw new Error("用法：/new");
+			}
+
+			if (action === "resume" && argumentText === "") {
+				await this.#openPicker();
 			} else {
-				role = "error";
-				response = error instanceof Error ? error.message : "请求失败，请重试。";
+				await this.#switchSession(action === "new" ? undefined : argumentText, "workspace");
+			}
+		} catch (error) {
+			this.#sessionNotice = error instanceof Error ? error.message : "无法打开会话。";
+			this.#notify();
+		}
+	}
+
+	/**
+	 * 串行切换会话，并在完成前暂停终端输入
+	 * @param id 恢复已有会话时的精确编号，省略则新建
+	 * @param scope 用户文档允许的新会话起始写入范围
+	 */
+	async #switchSession(id: string | undefined, scope: TWriteScope): Promise<void> {
+		if (this.#exitRequested || this.#store === undefined) {
+			return;
+		}
+
+		if (id !== undefined && id === this.#runtime.sessionId && !this.#runtime.readOnly) {
+			this.dismissSessionPicker();
+			return;
+		}
+
+		const change: Promise<void> = this.#openSession(this.#store, id, scope);
+		this.#transition = change;
+		this.#terminalWrites.abort();
+		this.#notify();
+		try {
+			await change;
+		} finally {
+			this.#transition = undefined;
+			if (!this.#isExiting() && this.#approvals.active === undefined) {
+				this.#terminalWrites = new AbortController();
+			}
+
+			this.#notify();
+		}
+	}
+
+	/**
+	 * 校验目标会话可打开，再等待旧轮次与作业完整关闭
+	 * @param store 当前运行使用的会话存储
+	 * @param id 指定已有会话时的精确编号
+	 * @param scope 新打开的执行会话的初始许可
+	 */
+	async #openSession(store: SessionStore, id: string | undefined, scope: TWriteScope): Promise<void> {
+		const workspace: ISessionWorkspace = await readSessionWorkspace(this.#workspaceRoot);
+		// 同一个会话因本地写入故障进入只读时，先交还旧的写入权再重查日志
+		if (id !== undefined && id === this.#runtime.sessionId) {
+			await this.#runtime.close();
+		}
+
+		const journal: ISessionJournal = id === undefined ? await store.create(workspace) : await store.open(workspace, id);
+		let installed: boolean = false;
+		try {
+			if (this.#isExiting()) {
+				return;
+			}
+
+			await this.#runtime.close();
+			if (this.#isExiting()) {
+				return;
+			}
+
+			const replacement: SessionRuntime = this.#createRuntime(scope, journal, workspace);
+			this.#unsubscribe();
+			this.#runtime = replacement;
+			this.#unsubscribe = replacement.subscribe(this.#receive.bind(this));
+			installed = true;
+			this.#sessionPicker = undefined;
+			this.#sessionNotice = undefined;
+			this.#permissionStatus = undefined;
+			this.#restoreDisplay();
+		} finally {
+			if (!installed) {
+				await journal.close();
 			}
 		}
+	}
 
+	/** 用已持久化的用户输入、操作和轮次结局恢复对话界面 */
+	#restoreDisplay(): void {
+		this.#messages = [];
+		this.#effectIds.clear();
 		this.#active = undefined;
-		const tools: IToolMessage[] = [];
-		for (const message of turn.tools.values()) {
-			tools.push(message.status === "执行中" ? { ...message, status: "待核实" } : message);
+		for (const turn of this.#runtime.recovery.turns) {
+			this.#appendText("user", turn.prompt);
+			for (const effect of turn.effects.values()) {
+				const tool: IToolMessage = recordedTool(effect, this.#nextId++);
+				this.#messages = [...this.#messages, unsettledEffect(effect) ? { ...tool, status: "待核实" } : tool];
+			}
+
+			const finish: typeof turn.finish = turn.finish;
+			this.#appendText(
+				finish?.status === "completed" ? "assistant" : finish?.status === "failed" ? "error" : "cancelled",
+				finish?.text ?? "本轮中断。已保存的结果可以展开，缺失结果的操作需要核对。",
+			);
+		}
+	}
+
+	/**
+	 * 将运行时的事实投影到稳定的消息行
+	 * @param event 当前会话发出的一条事件
+	 */
+	#receive(event: TRuntimeEvent): void {
+		const active: IActiveView | undefined = this.#active;
+		switch (event.type) {
+			case "turn.started":
+				this.#appendText("user", event.prompt);
+				this.#active = { id: event.id, tools: new Map(), confirmed: new Set(), text: "" };
+				break;
+			case "token":
+				if (active !== undefined) {
+					active.text += event.text;
+				}
+
+				break;
+			case "tool":
+				if (active !== undefined && !active.confirmed.has(event.event.toolCallId)) {
+					const id: number = active.tools.get(event.event.toolCallId)?.id ?? this.#nextId++;
+					active.tools.set(event.event.toolCallId, toToolMessage(event.event, id));
+				}
+
+				break;
+			case "effect":
+				this.#receiveEffect(event, active);
+				break;
+			case "turn.finished":
+				this.#active = undefined;
+				if (active !== undefined) {
+					const tools: IToolMessage[] = [];
+					for (const tool of active.tools.values()) {
+						tools.push(tool.status === "执行中" ? { ...tool, status: "待核实" } : tool);
+					}
+
+					this.#messages = [...this.#messages, ...tools];
+				}
+
+				this.#appendText(
+					event.status === "completed" ? "assistant" : event.status === "failed" ? "error" : "cancelled",
+					event.text,
+				);
+				break;
+			case "update":
+				break;
 		}
 
-		this.#messages = [...this.#messages, ...tools];
-		this.#appendText(role, response);
 		this.#notify();
+	}
+
+	/**
+	 * 保留后端确认的结果，晚到的作业更新原先的工具行
+	 * @param event 可信执行边界确认的操作
+	 * @param active 当前仍能接收实时工具事件的轮次
+	 */
+	#receiveEffect(event: Extract<TRuntimeEvent, { type: "effect" }>, active: IActiveView | undefined): void {
+		const key: string = event.toolCallId ?? event.id;
+		if (active?.id === event.turnId) {
+			const id: number = this.#effectIds.get(event.id) ?? active.tools.get(key)?.id ?? this.#nextId++;
+			this.#effectIds.set(event.id, id);
+			const message: IToolMessage = recordedTool({
+				id: event.id, tool: event.intent.tool, target: event.intent, result: event.result,
+			}, id);
+			active.tools.set(key, event.result === undefined ? { ...message, status: "执行中" } : message);
+			if (event.result !== undefined) {
+				active.confirmed.add(key);
+			}
+
+			return;
+		}
+
+		const id: number | undefined = this.#effectIds.get(event.id);
+		const index: number = this.#messages.findIndex(function matches(message: TTerminalMessage): boolean {
+			return message.id === id;
+		});
+		if (id !== undefined && index >= 0) {
+			const next: TTerminalMessage[] = [...this.#messages];
+			next[index] = recordedTool({
+				id: event.id, tool: event.intent.tool, target: event.intent, result: event.result,
+			}, id);
+			this.#messages = next;
+		}
 	}
 
 	/** 通知渲染器获取新的同步快照 */

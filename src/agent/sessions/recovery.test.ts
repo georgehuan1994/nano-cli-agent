@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { type ISessionRecovery, recoverSession, recoveryContext } from "./recovery.js";
+import { type ISessionJournal, type ISessionWorkspace, SessionStore } from "./store.js";
+
+/** 并行工具逆序结束时，按意图顺序恢复各自结果和待核实事项 */
+async function recoverParallelOperations(): Promise<void> {
+	const temp: string = await realpath(await mkdtemp(join(tmpdir(), "nca-recover-parallel-")));
+	const store: SessionStore = new SessionStore(join(temp, "state"));
+	const workspace: ISessionWorkspace = { executionRoot: temp };
+	let writer: ISessionJournal | undefined;
+	let resumed: ISessionJournal | undefined;
+	try {
+		writer = await store.create(workspace);
+		const turnId: string = "parallel";
+		writer.append({ type: "turn.started", turnId, prompt: "同时修改三个文件" });
+		writer.append({
+			type: "operation.started", turnId, operationId: "first", tool: "applyPatch", target: ["first.txt"],
+		});
+		writer.append({
+			type: "operation.started", turnId, operationId: "second", tool: "applyPatch", target: ["second.txt"],
+		});
+		writer.append({
+			type: "operation.started", turnId, operationId: "third", tool: "applyPatch", target: ["third.txt"],
+		});
+		writer.append({
+			type: "operation.finished", turnId, operationId: "second", result: { status: "applied", applied: ["second.txt"] },
+		});
+		writer.append({ type: "turn.finished", turnId, status: "cancelled", text: "用户取消" });
+		writer.append({
+			type: "operation.finished", turnId, operationId: "first", result: { status: "conflict", applied: ["first.txt"] },
+		});
+		await writer.close();
+
+		resumed = await store.open(workspace, writer.id);
+		const recovery: ISessionRecovery = recoverSession(resumed.events);
+		assert.deepEqual([...recovery.turns[0]?.effects.keys() ?? []], ["first", "second", "third"]);
+		const context: string = recoveryContext(recovery) ?? "";
+		assert.match(context, /first\.txt.*已记录结果.*conflict/u);
+		assert.match(context, /second\.txt.*已记录结果.*applied/u);
+		assert.match(context, /third\.txt.*待核实，缺少最终结果/u);
+	} finally {
+		await writer?.close();
+		await resumed?.close();
+		await rm(temp, { recursive: true, force: true });
+	}
+}
+
+void test("recoverSession 将并行 applyPatch 的晚到结果归入原操作并保留待核实事项", recoverParallelOperations);
