@@ -1,0 +1,416 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
+
+import { pnpm, releaseEnvironment, repo, run } from "./release-common.mjs";
+
+const allowUnavailable = process.argv.includes("--allow-unavailable");
+const gatewayKey = "nano-linux-runtime-env-fixture";
+const sandboxMarker = "nano-linux-workspace";
+const terminalMarker = "nano-linux-terminal";
+
+const commands = {
+	"read fixture": { path: "fixture.txt" },
+	"check workspace": {
+		description: "验证 Linux 工作区",
+		command: "printf 'written in workspace' > inside.txt && ! (printf 'unexpected' > ../outside.txt) "
+			+ "&& ! (printf 'link escape' > outside-link) && test -z \"${OPENAI_API_KEY+x}\"",
+	},
+	"patch workspace": {
+		patch: "*** Begin Patch\n*** Update File: inside.txt\n@@\n-written in workspace\n+patched in workspace\n*** End Patch",
+	},
+	"patch conflict": {
+		patch: "*** Begin Patch\n*** Update File: inside.txt\n@@\n-incorrect text\n+must not change\n*** End Patch",
+	},
+	"check hard timeout": {
+		description: "验证 Linux 硬超时",
+		command: 'exec -a nano-linux-timeout-child /usr/bin/sleep 120',
+		timeoutMs: 500,
+	},
+	"deny terminal": {
+		description: "Linux PTY 审批夹具",
+		command: "printf '%s-%s\\n' nano-linux terminal; IFS= read -r line; printf 'pty-echo:%s\\n' \"$line\";"
+			+ ' printf pty-size:; stty size; exec -a nano-linux-host-child /usr/bin/sleep 120',
+		inputMode: "pty",
+		yieldTimeMs: 0,
+		hostReason: "验证宿主交互终端",
+	},
+};
+commands["run terminal"] = commands["deny terminal"];
+
+/**
+ * 等待真实终端输出或系统进程表中的预期结果
+ * @param check 当前是否已满足条件
+ * @param describe 超时诊断
+ */
+async function waitFor(check, describe) {
+	const deadline = performance.now() + 10_000;
+	while (performance.now() < deadline) {
+		const result = await check();
+		if (result) {
+			return result;
+		}
+
+		await delay(25);
+	}
+
+	throw new Error(describe());
+}
+
+/**
+ * 构造固定模型响应驱动真实安装的 CLI
+ * @param request OpenAI 请求
+ * @param response 本次 SSE 响应
+ */
+async function reply(request, response) {
+	assert.equal(request.headers.authorization, `Bearer ${gatewayKey}`);
+	const chunks = [];
+	for await (const chunk of request) {
+		chunks.push(chunk);
+	}
+
+	const { model, messages } = JSON.parse(Buffer.concat(chunks));
+	assert.equal(model, "nano-linux-config-model");
+	/**
+	 * 选取本轮用户输入作为夹具键
+	 * @param message 网关接收的消息
+	 */
+	function isUser(message) {
+		return message.role === "user";
+	}
+
+	const prompt = messages.findLast(isUser).content;
+	const last = messages.at(-1);
+	const finished = last.role === "tool";
+	let delta;
+	if (finished) {
+		const result = JSON.parse(last.content);
+		const suffix = "exitCode" in result ? `-${result.exitCode}` : "";
+		const prefix = prompt === "check workspace" ? sandboxMarker : prompt.replaceAll(" ", "-");
+		delta = { role: "assistant", content: `${prefix}-${result.status}${suffix}` };
+	} else {
+		delta = {
+			role: "assistant",
+			tool_calls: [{
+				index: 0, id: `linux-fixture-${messages.length}`, type: "function",
+				function: {
+					name: prompt === "read fixture" ? "readFile" : prompt.startsWith("patch ") ? "applyPatch" : "execCommand",
+					arguments: JSON.stringify(commands[prompt]),
+				},
+			}],
+		};
+	}
+
+	response.writeHead(200, { "Content-Type": "text/event-stream" });
+	response.end(`data: ${JSON.stringify({
+		id: "nano-linux-fixture", model, created: 1,
+		choices: [{ index: 0, delta, finish_reason: finished ? "stop" : "tool_calls" }],
+	})}\n\ndata: [DONE]\n\n`);
+}
+
+/**
+ * 搜索给长运行的夹具进程设置的 argv[0]
+ * @param marker 进程名标记
+ */
+function processPresent(marker) {
+	const result = spawnSync("ps", ["-eo", "args="], { encoding: "utf8" });
+	assert.equal(result.status, 0);
+	/**
+	 * 核对当前进程参数的首项
+	 * @param line ps 输出的一行
+	 */
+	function isFixture(line) {
+		return line.trimStart().startsWith(`${marker} `);
+	}
+
+	return result.stdout.split("\n").some(isFixture);
+}
+
+/**
+ * 操作外层 Linux PTY，通过实际 nca 验证默认权限、审批和终端恢复
+ * @param bin 用户目录安装生成的入口
+ * @param workspace 工作区目录
+ * @param env 独立用户环境
+ * @param unavailable 已观察到的内核能力限制
+ */
+async function verifyTerminal(bin, workspace, env, unavailable) {
+	let transcript = "";
+	let serverError;
+	/**
+	 * 记录夹具故障并结束当前请求
+	 * @param request 回环请求
+	 * @param response 本次响应流
+	 */
+	function handleRequest(request, response) {
+		/**
+		 * 向终端等待器交付诊断
+		 * @param error 网关夹具异常
+		 */
+		function fail(error) {
+			serverError = error;
+			response.destroy();
+		}
+
+		void reply(request, response).catch(fail);
+	}
+
+	const server = createServer(handleRequest);
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const child = spawn("script", ["-qefc", 'stty cols 112 rows 32; exec "$NANO_E2E_BIN"', "/dev/null"], {
+		cwd: workspace,
+		env: {
+			...env, TERM: "xterm-256color", SHELL: "/bin/sh", NANO_E2E_BIN: bin,
+			OPENAI_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, OPENAI_API_KEY: gatewayKey,
+		},
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	const childExit = once(child, "close");
+	child.stdout.setEncoding("utf8");
+	/**
+	 * 在同一记录中保留控制序列和诊断
+	 * @param data 外层终端数据
+	 */
+	function capture(data) {
+		transcript += data.toString();
+	}
+
+	child.stdout.on("data", capture);
+	child.stderr.on("data", capture);
+
+	/**
+	 * 等候实际渲染器输出的文本标记
+	 * @param marker 预期字符串或正则
+	 * @param offset 模拟输入前的记录位置
+	 */
+	function waitForText(marker, offset = 0) {
+		/** 在真实输出中匹配新的文本 */
+		function match() {
+			if (serverError) {
+				throw serverError;
+			}
+
+			const text = stripVTControlCharacters(transcript.slice(offset));
+			return text.search(marker) !== -1 && text;
+		}
+
+		/** 返回有限的测试输出 */
+		function describe() {
+			return `未等到 ${marker}\n${stripVTControlCharacters(transcript).slice(-3000)}`;
+		}
+
+		return waitFor(match, describe);
+	}
+
+	try {
+		await waitForText("Nano");
+		child.stdin.write("read fixture\r");
+		await waitForText("read-fixture-ok");
+		child.stdin.write("check workspace\r");
+		if (unavailable) {
+			await waitForText(`${sandboxMarker}-unavailable`);
+		} else {
+			await waitForText(`${sandboxMarker}-exited-0`);
+			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "written in workspace");
+			const outside = join(workspace, "..", "outside.txt");
+			assert.equal(await readFile(outside, "utf8"), "outside sentinel");
+
+			child.stdin.write("patch workspace\r");
+			await waitForText("patch-workspace-applied");
+			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "patched in workspace");
+			child.stdin.write("patch conflict\r");
+			await waitForText("patch-conflict-conflict");
+			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "patched in workspace");
+
+			child.stdin.write("check hard timeout\r");
+			await waitForText("check-hard-timeout-timed_out");
+			assert.equal(processPresent("nano-linux-timeout-child"), false);
+			const denied = transcript.length;
+			child.stdin.write("deny terminal\r");
+			await waitForText("【拒绝】", denied);
+			child.stdin.write("\r");
+			await waitForText("deny-terminal-denied", denied);
+
+			const approved = transcript.length;
+			child.stdin.write("run terminal\r");
+			await waitForText("【拒绝】", approved);
+			child.stdin.write("\x1b[C");
+			await waitForText("【仅本次】", approved);
+			child.stdin.write("\r");
+			await waitForText("F6 去交互终端", approved);
+			child.stdin.write("\x1b[17~");
+			await waitForText(terminalMarker, approved);
+			child.stdin.write("linux-terminal-input\r");
+			await waitForText("pty-echo:linux-terminal-input", approved);
+			await waitForText(/pty-size:[1-9]\d* [1-9]\d*/u, approved);
+			/** 识别获得宿主权限后实际启动的夹具 */
+			function hostChildPresent() {
+				return processPresent("nano-linux-host-child");
+			}
+
+			/** 报告未找到预期的宿主夹具 */
+			function hostChildMissing() {
+				return "PTY 夹具进程未启动";
+			}
+
+			await waitFor(hostChildPresent, hostChildMissing);
+			child.stdin.write("\x1b[17~");
+			await delay(120);
+			child.stdin.write("/permissions workspace\r");
+			/** 以实际进程退出判定撤权，原始终端记录只包含增量渲染 */
+			function hostChildGone() {
+				return !hostChildPresent();
+			}
+
+			/** 报告撤权后未回收的进程 */
+			function hostChildStayed() {
+				return "撤回宿主权限后 PTY 夹具仍存活";
+			}
+
+			await waitFor(hostChildGone, hostChildStayed);
+		}
+
+		child.stdin.write("\x03");
+		const closed = await Promise.race([childExit, delay(8_000, undefined, { ref: false })]);
+		assert.deepEqual(closed, [0, null], stripVTControlCharacters(transcript).slice(-3000));
+		assert.ok(transcript.includes("\x1b[?1049l"), "CLI 退出后应恢复外层终端");
+	} finally {
+		child.kill();
+		server.closeAllConnections();
+		server.close();
+	}
+}
+
+/**
+ * 强制退出监督 Node，检查逃离原进程组的子进程仍被回收
+ * @param node 发布包的 Node
+ * @param execution 已装包内本地执行后端
+ * @param workspace 临时工作区
+ * @param env 独立用户环境
+ */
+async function verifySupervisorLoss(node, execution, workspace, env) {
+	const child = spawn(node, ["--input-type=module", "-e", [
+		"const { createLinuxExecutionBackend } = await import(process.argv[1]);",
+		"const cwd = process.cwd();",
+		"const request = { workspaceRoot: cwd, cwd, scope: 'host', inputMode: 'none', description: 'fixture',",
+		"action: { kind: 'command', command: \"setsid bash -c 'exec -a nano-linux-orphan-child sleep 120' & wait\" }};",
+		"const job = await createLinuxExecutionBackend().commands.start(request, () => {}, new AbortController().signal);",
+		"if (job.status !== 'started') throw new Error(JSON.stringify(job));",
+		"await job.process.exited;",
+	].join("\n"), pathToFileURL(execution).href], { cwd: workspace, env, stdio: "inherit" });
+	const exited = once(child, "close");
+	/** 识别独立进程组中的失联夹具 */
+	function orphanPresent() {
+		return processPresent("nano-linux-orphan-child");
+	}
+
+	/** 确认已回收进程组外的受管夹具 */
+	function orphanGone() {
+		return !orphanPresent();
+	}
+
+	/** 报告未找到预期的回收夹具 */
+	function orphanMissing() {
+		return "失联回收夹具未启动";
+	}
+
+	/** 报告未回收的子进程 */
+	function orphanStayed() {
+		return "CLI 异常退出后子进程仍存活";
+	}
+
+	try {
+		await waitFor(orphanPresent, orphanMissing);
+		child.kill("SIGKILL");
+		await exited;
+		await waitFor(orphanGone, orphanStayed);
+	} finally {
+		child.kill("SIGKILL");
+	}
+}
+
+/** 构建、离线安装和验证 Linux 发布包 */
+async function verifyPackage() {
+	assert.equal(process.platform, "linux");
+	assert.equal(process.arch, "x64");
+	assert.notEqual(process.getuid(), 0);
+	const fixture = await mkdtemp("/tmp/nano-linux-package-");
+	try {
+		const env = releaseEnvironment();
+		pnpm(repo, ["release"], env);
+		const manifest = JSON.parse(await readFile(join(repo, "package.json"), "utf8"));
+		const artifact = join(repo, "release", `${manifest.name}-${manifest.version}-linux-x64.tar.gz`);
+		const bundle = join(fixture, "安装 package");
+		const home = join(fixture, "用户 home");
+		const workspace = join(fixture, "工作 space");
+		const config = join(fixture, "config");
+		for (const path of [bundle, home, workspace, join(config, "nano-cli-agent")]) {
+			await mkdir(path, { recursive: true });
+		}
+		const packageContents = spawnSync("tar", ["-tzf", artifact], { encoding: "utf8" });
+		assert.equal(packageContents.status, 0);
+		/**
+		 * 找出安装包中与 dotenv 配置相关的条目
+		 * @param entry tar 输出的相对路径
+		 */
+		function isDotenv(entry) {
+			return /(^|\/)\.env[^/]*$/u.test(entry);
+		}
+
+		assert.deepEqual(packageContents.stdout.split("\n").filter(isDotenv), [".env.example"]);
+		run("tar", ["-xzf", artifact, "-C", bundle], fixture, env);
+
+		const userEnv = { ...env, HOME: home, XDG_CONFIG_HOME: config, PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
+		const bin = join(home, ".local", "bin", "nca");
+		const versions = join(home, ".local", "share", "nano-cli-agent", "versions");
+		await mkdir(join(home, ".local", "bin"), { recursive: true });
+		await writeFile(bin, "custom command");
+		const collision = spawnSync(join(bundle, "install.sh"), [], { cwd: fixture, env: userEnv });
+		assert.equal(collision.status, 1);
+		assert.equal(await readFile(bin, "utf8"), "custom command");
+		await rm(bin);
+
+		run(join(bundle, "install.sh"), [], fixture, userEnv);
+		run(bin, ["--help"], workspace, userEnv);
+		assert.equal((await readdir(versions)).length, 1);
+		run(join(bundle, "install.sh"), [], fixture, userEnv);
+		assert.equal((await readdir(versions)).length, 2);
+		const current = (await readFile(join(versions, "..", "current"), "utf8")).trim();
+		const installed = join(versions, current);
+		const root = join(installed, "node_modules", manifest.name);
+		for (const dataset of ["shell-tools", "agent-multiturn"]) {
+			assert.ok(JSON.parse(await readFile(join(root, "evals", "data", `${dataset}.json`), "utf8")).length > 0);
+		}
+
+		await writeFile(join(config, "nano-cli-agent", ".env"),
+			"OPENAI_API_KEY=ignored-config-key\nOPENAI_MODEL=nano-linux-config-model\n", { mode: 0o600 });
+		await writeFile(join(workspace, ".env"), "OPENAI_MODEL=ignored-workspace-model\n", { mode: 0o600 });
+		await writeFile(join(workspace, "fixture.txt"), "工作区读取夹具\n");
+		await writeFile(join(fixture, "outside.txt"), "outside sentinel");
+		await symlink("../outside.txt", join(workspace, "outside-link"));
+		const execution = join(root, "dist", "agent", "execution", "linux");
+		const { linuxExecutionUnavailable } = await import(pathToFileURL(join(execution, "process.js")).href);
+		const unavailable = linuxExecutionUnavailable();
+		if (unavailable && !allowUnavailable) {
+			throw new Error(unavailable);
+		}
+
+		await verifyTerminal(bin, workspace, userEnv, unavailable);
+		if (unavailable) {
+			console.log(`Linux 安装及不可用路径验收通过。完整隔离验收未运行。${unavailable}`);
+		} else {
+			await verifySupervisorLoss(join(installed, "node"), join(execution, "backend.js"), workspace, userEnv);
+			console.log("Linux 安装包、真实 TUI、工作区隔离、宿主 PTY 与进程回收验收通过。");
+		}
+	} finally {
+		await rm(fixture, { recursive: true, force: true });
+	}
+}
+
+await verifyPackage();

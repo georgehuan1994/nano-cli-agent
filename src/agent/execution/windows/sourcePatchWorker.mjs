@@ -1,6 +1,6 @@
 import { registerHooks } from "node:module";
 
-const directory = new URL("./", import.meta.url).href;
+const directory = new URL("../", import.meta.url).href;
 
 /**
  * 将受信任 worker 的 ESM 相对导入映射到工作树中的 TypeScript 源文件
@@ -9,7 +9,7 @@ const directory = new URL("./", import.meta.url).href;
  * @param nextResolve Node 的下一个解析处理器
  */
 function resolveSource(specifier, context, nextResolve) {
-	if (context.parentURL?.startsWith(directory) && specifier.startsWith("./") && specifier.endsWith(".js")) {
+	if (context.parentURL?.startsWith(directory) && specifier.startsWith(".") && specifier.endsWith(".js")) {
 		return nextResolve(`${specifier.slice(0, -3)}.ts`, context);
 	}
 
