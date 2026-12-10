@@ -326,6 +326,32 @@ async function handleLocalActions(): Promise<void> {
 	}
 }
 
+/** 无参 /permissions 报告当前范围，撤权命令仍可切换到 workspace */
+async function reportWriteScope(): Promise<void> {
+	const controller: TerminalController = new TerminalController(config, process.cwd(), "host");
+	try {
+		await controller.submit("/permissions");
+		assert.equal(
+			controller.snapshot().permissionStatus, "当前写入范围为 host · /permissions workspace 收回宿主权限",
+		);
+		assert.equal(controller.snapshot().scope, "host");
+
+		await controller.submit("/permissions workspace");
+		assert.equal(controller.snapshot().scope, "workspace");
+		assert.equal(controller.snapshot().permissionStatus, "当前写入范围为 workspace，宿主权限已收回。");
+
+		await controller.submit("/permissions");
+		assert.equal(
+			controller.snapshot().permissionStatus, "当前写入范围为 workspace · /permissions workspace 收回宿主权限",
+		);
+		assert.equal(controller.snapshot().scope, "workspace");
+		assert.deepEqual(controller.snapshot().messages, []);
+	} finally {
+		await controller.close();
+	}
+}
+
 void test("ApprovalBroker 展示完整补丁并拒绝已取消或用过的审批 ID", approvalsAreBoundToCurrentRequest);
 void test("TerminalController 只执行获准的 host 工具，取消审批后恢复且不补发 PTY 输入", approveRealToolTurn);
 void test("TerminalController 在本地处理 /permissions workspace 和 quit", handleLocalActions);
+void test("TerminalController 的无参 /permissions 报告当前写入范围且不影响撤权命令", reportWriteScope);
