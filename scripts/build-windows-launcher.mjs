@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,13 +22,26 @@ function buildLauncher(outputDirectory) {
 	const output = outputDirectory === undefined ? fileURLToPath(new URL("../dist/native/", import.meta.url))
 		: resolve(outputDirectory);
 	mkdirSync(output, { recursive: true });
-	const result = spawnSync(compiler, [
-		"/nologo", "/utf8output", "/target:exe", "/platform:x64", "/optimize+",
-		"/reference:System.Web.Extensions.dll",
-		`/out:${join(output, "nano-windows-launcher.exe")}`, source,
-	], { stdio: "inherit", windowsHide: true });
-	if (result.error !== undefined || result.status !== 0) {
-		throw new Error("无法构建 Windows x64 启动器。", { cause: result.error });
+	// csc 写入产物时需要临时文件，沿用构建目录的写入权限
+	const temporary = mkdtempSync(join(realpathSync.native(output), ".csc-"));
+	try {
+		const result = spawnSync(compiler, [
+			"/nologo", "/utf8output", "/target:exe", "/platform:x64", "/optimize+",
+			"/reference:System.Web.Extensions.dll",
+			`/out:${join(output, "nano-windows-launcher.exe")}`, source,
+		], {
+			env: { ...process.env, TEMP: temporary, TMP: temporary },
+			stdio: "inherit",
+			windowsHide: true,
+		});
+		if (result.error !== undefined || result.status !== 0) {
+			throw new Error("无法构建 Windows x64 启动器。", { cause: result.error });
+		}
+	} finally {
+		// 仅回收本次构建创建且未被重定向的目录
+		if (realpathSync.native(temporary) === temporary) {
+			rmSync(temporary, { recursive: true, force: true, maxRetries: 3 });
+		}
 	}
 }
 

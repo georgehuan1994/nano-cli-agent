@@ -105,6 +105,8 @@ pnpm start
 
 在仓库根目录根据 `.env.example` 准备 `.env`，或在终端直接设置网关变量。Linux 的原生构建需要 C 编译器及 Linux 开发头文件。Windows x64 使用系统自带的 .NET Framework 编译器。只重建本地执行监督器时，可在对应平台运行 `pnpm build:linux` 或 `pnpm build:windows`。
 
+安装依赖后，在仓库根目录运行 `pnpm build:install`，即可从当前源码构建并为当前用户安装或更新 `nca`，省去手动打包和解压。Windows x64 需要仓库根目录的 `.env`，首次安装后需重开终端。Linux x64 需要 glibc 2.41 和 tar，请以普通用户运行，并确保 `~/.local/bin` 已加入 PATH。
+
 源码默认以当前目录为工作区。从源码测试受限写入时，可先构建，再使用 Nano 仓库外的目录作为工作区，同时传入项目 Node、CLI 入口和配置文件的绝对路径。在 VS Code 中，F5 的「调试 Nano CLI Agent」适合调试界面。Windows x64 的「调试 Nano CLI Agent（本地执行）」会在检出目录外准备运行副本，支持在当前仓库测试受限写入并命中源码断点。 [VS Code 配置](.vscode/launch.json)
 
 回环测试和真实模型测量见 [M0 自开发基线](docs/nca-m0-baseline.md)。

@@ -8,18 +8,25 @@ import { pnpm, releaseEnvironment, repo, run, stageDependencies } from "./releas
 
 const templates = join(repo, "scripts", "linux-release");
 
-/** 核对发布环境和 Node 运行时 */
-function checkRuntime() {
-	const [major, minor] = process.versions.node.split(".").map(Number);
+/**
+ * 核对发布环境和 Node 运行时
+ * @param version 项目 Node 的版本号
+ */
+function checkRuntime(version) {
+	const [major, minor] = version.split(".").map(Number);
 	if (process.platform !== "linux" || process.arch !== "x64" || major !== 26 || minor < 4
 		|| process.report.getReport().header.glibcVersionRuntime !== "2.41") {
-		throw new Error("请在 glibc 2.41 的 Linux x64 上使用项目的 Node 26.4 或更新的 26.x 运行 pnpm release。");
+		throw new Error("请在 glibc 2.41 的 Linux x64 上使用项目的 Node 26.4 或更新的 26.x");
 	}
 }
 
-/** 构建自包含的 Linux 安装包 */
-function buildRelease() {
-	checkRuntime();
+/**
+ * 构建 Linux 运行包，按调用方式执行安装或生成 tar.gz
+ * @param runtime 随包 Node 的路径和版本
+ * @param installAfterBuild 是否直接安装构建产物
+ */
+export function buildRelease(runtime, installAfterBuild) {
+	checkRuntime(runtime.version);
 	const manifest = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
 	const output = join(repo, "release");
 	mkdirSync(output, { recursive: true });
@@ -44,7 +51,7 @@ function buildRelease() {
 			"-C", packageRoot], stage, env);
 
 		const node = join(app, "node");
-		copyFileSync(process.execPath, node);
+		copyFileSync(runtime.executable, node);
 		chmodSync(node, 0o755);
 		for (const file of ["install.sh", "install.mjs", "nca"]) {
 			copyFileSync(join(templates, file), join(bundle, file));
@@ -67,6 +74,12 @@ function buildRelease() {
 		run(launcher, ["--version"], app, env);
 		run(node, ["--experimental-ffi", "--input-type=module", "-e", "await import('@opentui/core')"], app, env);
 		run(node, [join(app, "launch.mjs"), "--help"], app, env);
+		if (installAfterBuild) {
+			// 验证成功后直接安装暂存目录中的运行包，省去归档和解压
+			run(node, [join(bundle, "install.mjs")], bundle, env, "inherit");
+			return;
+		}
+
 		const archive = join(stage, name);
 		run("tar", ["-czf", archive, "-C", bundle, "install.sh", "install.mjs", "nca", ".env.example", "app"], stage, env);
 		renameSync(archive, join(output, name));
@@ -77,5 +90,3 @@ function buildRelease() {
 		}
 	}
 }
-
-buildRelease();

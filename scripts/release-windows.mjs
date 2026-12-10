@@ -8,11 +8,14 @@ import { pnpm, repo, run, stageDependencies } from "./release-common.mjs";
 const templates = join(repo, "scripts", "windows-release");
 const tar = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
 
-/** 核对发布环境与打包产物使用的项目运行时 */
-function checkRuntime() {
-	const [major, minor] = process.versions.node.split(".").map(Number);
+/**
+ * 核对发布环境与打包产物使用的项目运行时
+ * @param version 项目 Node 的版本号
+ */
+function checkRuntime(version) {
+	const [major, minor] = version.split(".").map(Number);
 	if (process.platform !== "win32" || process.arch !== "x64" || major !== 26 || minor < 4) {
-		throw new Error("请在 Windows x64 上使用项目的 Node 26.4 或更新的 26.x 运行 pnpm release");
+		throw new Error("请在 Windows x64 上使用项目的 Node 26.4 或更新的 26.x");
 	}
 }
 
@@ -36,12 +39,16 @@ function checkBundle(app, cli) {
 	run(node, [cli, "--help"], app);
 }
 
-/** 按当前版本构建可在 Windows 上独立安装的 ZIP */
-function buildRelease() {
-	checkRuntime();
+/**
+ * 构建 Windows 运行包，按调用方式执行安装或生成 ZIP
+ * @param runtime 随包 Node 的路径和版本
+ * @param installAfterBuild 是否直接安装构建产物
+ */
+export function buildRelease(runtime, installAfterBuild) {
+	checkRuntime(runtime.version);
 	const envFile = join(repo, ".env");
 	if (!statSync(envFile, { throwIfNoEntry: false })?.isFile()) {
-		throw new Error("请先在项目目录准备 .env，再运行 pnpm release");
+		throw new Error("请先在项目目录准备 .env");
 	}
 
 	const manifest = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
@@ -72,16 +79,22 @@ function buildRelease() {
 			throw new Error("发布包缺少 Windows x64 宿主启动器");
 		}
 
-		copyFileSync(process.execPath, join(app, "node.exe"));
+		copyFileSync(runtime.executable, join(app, "node.exe"));
 		const installerFiles = ["install.cmd", "install.mjs", "nca.cmd"];
 		for (const file of installerFiles) {
 			copyFileSync(join(templates, file), join(bundle, file));
 		}
 
 		copyFileSync(join(templates, "launch.mjs"), join(app, "launch.mjs"));
-		process.stdout.write(`正在验证随包 Node.js ${process.version}、原生依赖和 CLI 入口\n`);
+		process.stdout.write(`正在验证随包 Node.js v${runtime.version}、原生依赖和 CLI 入口\n`);
 		checkBundle(app, cli);
 		copyFileSync(envFile, join(app, ".env"));
+		if (installAfterBuild) {
+			// 安装继承启动 pnpm 的权限，避免仓库内的 Node 带 Low 完整性标签时无法写入用户目录
+			run(process.execPath, [join(bundle, "install.mjs")], bundle, process.env, "inherit");
+			return;
+		}
+
 		process.stdout.write("正在生成 ZIP 安装包\n");
 		const archive = join(stage, name);
 		// 显式列出根条目，避免带 ./ 前缀的 ZIP 在 Windows 资源管理器中显示为空
@@ -102,5 +115,3 @@ function buildRelease() {
 		"",
 	].join("\n"));
 }
-
-buildRelease();

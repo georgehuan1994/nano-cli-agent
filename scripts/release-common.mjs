@@ -18,25 +18,29 @@ export function releaseEnvironment() {
 }
 
 /**
- * 运行发布子步骤，仅在失败时输出诊断并停止生成发布包
+ * 运行构建或安装子步骤，失败时输出诊断并停止流程
  * @param executable 子进程的可执行文件
  * @param args 子进程参数
  * @param cwd 子进程工作目录
  * @param env 子进程使用的环境
+ * @param stdio 子进程的标准流设置，默认仅在失败时显示输出
+ * @returns 默认捕获的标准输出，继承标准流时为空字符串
  */
-export function run(executable, args, cwd, env = process.env) {
+export function run(executable, args, cwd, env = process.env, stdio = ["ignore", "pipe", "pipe"]) {
 	const result = spawnSync(executable, args, {
-		cwd, env, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+		cwd, env, stdio, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, windowsHide: true,
 	});
 	if (result.error !== undefined || result.status !== 0) {
 		process.stderr.write(result.stdout ?? "");
 		process.stderr.write(result.stderr ?? "");
 		throw new Error(`${executable} ${args.join(" ")} 执行失败，退出码 ${result.status}`, { cause: result.error });
 	}
+
+	return result.stdout ?? "";
 }
 
 /**
- * 复用启动当前脚本的 pnpm，保持同一个项目级 Node
+ * 复用启动当前脚本的 pnpm，由它选择项目脚本的 Node 版本
  * @param cwd 子命令的工作目录
  * @param args pnpm 子命令和参数
  * @param env 子进程使用的环境
@@ -44,14 +48,20 @@ export function run(executable, args, cwd, env = process.env) {
 export function pnpm(cwd, args, env = process.env) {
 	const executable = process.env.npm_execpath;
 	if (executable === undefined) {
-		throw new Error("请从项目运行 pnpm release");
+		throw new Error("请从项目运行 pnpm release 或 pnpm build:install");
 	}
 
 	if (executable.toLowerCase().endsWith(".exe")) {
-		run(executable, args, cwd, env);
-	} else {
-		run(process.execPath, [executable, ...args], cwd, env);
+		return run(executable, args, cwd, env);
 	}
+
+	return run(process.execPath, [executable, ...args], cwd, env);
+}
+
+/** 从 pnpm 读取项目固定的 Node 路径和版本 */
+export function projectRuntime() {
+	const probe = "JSON.stringify({ executable: process.execPath, version: process.versions.node })";
+	return JSON.parse(pnpm(repo, ["exec", "node", "-p", probe]));
 }
 
 /**
