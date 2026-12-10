@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 
-import { type CapturedSpan, type Renderable, RGBA } from "@opentui/core";
+import { type CapturedSpan, CliRenderEvents, type Renderable, RGBA, TextareaRenderable } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
@@ -200,7 +201,7 @@ async function startAndHelp(): Promise<void> {
 		assert.match(home, /workspace/u);
 		assert.match(home, /Files · patch · shell/u);
 		assert.match(home, /API key configured/u);
-		assert.match(home, /Ctrl\+C 退出/u);
+		assert.match(home, /Ctrl\+C ×2 退出/u);
 
 		/**
 		 * 查找使用暗色终端混合底色的输入区
@@ -216,12 +217,14 @@ async function startAndHelp(): Promise<void> {
 		}
 
 		assert.ok(composerFound);
-		app.update({ gitWorkspace: { head: "b00123456789" }, executionAvailable: false });
+		const directory: string = "E:\\专案\\版本交付\\基础工具\\终端交互\\权限处理\\本次任务验证";
+		app.update({ gitWorkspace: { head: "b00123456789" }, executionAvailable: false, workspaceRoot: directory });
 		await fixture.flush();
 		const detached: string = fixture.captureCharFrame();
 		assert.match(detached, /detached b001234/u);
 		assert.match(detached, /Tools\s+unavailable/u);
 		assert.doesNotMatch(detached, /feature\/welcome/u);
+		assert.equal(detached.includes(directory), false);
 
 		fixture.mockInput.pressKey("/");
 		await fixture.renderOnce();
@@ -232,9 +235,10 @@ async function startAndHelp(): Promise<void> {
 		fixture.mockInput.pressEnter();
 		await fixture.renderOnce();
 		assert.match(fixture.captureCharFrame(), /Session status/u);
+		assert.ok(fixture.captureCharFrame().includes(directory));
 		assert.match(fixture.captureCharFrame(), /AGENTS\.md: +E:\\专案\\AGENTS\.md/u);
 		fixture.mockInput.pressEscape();
-		fixture.mockInput.pressKey("?");
+		fixture.mockInput.pressKey("\u001b[47:63;2u");
 		await fixture.renderOnce();
 		assert.match(fixture.captureCharFrame(), /Keyboard shortcuts/u);
 		assert.match(fixture.captureCharFrame(), /Shift\+Enter/u);
@@ -375,6 +379,10 @@ async function composeAndInspect(): Promise<void> {
 		assert.doesNotMatch(fixture.captureCharFrame(), /fixture-result/u);
 		assert.equal(app.cancellations, 0);
 		fixture.mockInput.pressEscape();
+		assert.equal(app.cancellations, 0);
+		await fixture.renderOnce();
+		assert.match(fixture.captureCharFrame(), /再按 Esc 中断/u);
+		fixture.mockInput.pressEscape();
 		assert.equal(app.cancellations, 1);
 		fixture.mockInput.pressKey("\u007f");
 
@@ -410,7 +418,9 @@ function terminalJob(id: string): IExecutionSummary {
 
 /** 两个嵌入式终端各自收取编码输入与响应，审批隔离和撤销清空焦点 */
 async function switchTerminalJobs(): Promise<void> {
-	const fixture: TestRendererSetup = await createTestRenderer({ width: 72, height: 20, kittyKeyboard: true });
+	const fixture: TestRendererSetup = await createTestRenderer({
+		width: 72, height: 20, kittyKeyboard: true, exitOnCtrlC: false,
+	});
 	const app: LocalController = new LocalController();
 	const first: LocalPty = new LocalPty();
 	const second: LocalPty = new LocalPty();
@@ -423,7 +433,7 @@ async function switchTerminalJobs(): Promise<void> {
 		await fixture.renderOnce();
 		assert.match(fixture.captureCharFrame(), /PTY READY/u);
 		assert.match(first.writes.join(""), /\[\d+;\d+R/u);
-		assert.deepEqual(first.sizes.at(-1), [72, 5]);
+		assert.deepEqual(first.sizes.at(-1), [68, 5]);
 		await fixture.mockInput.pasteBracketedText("输入🙂");
 		fixture.mockInput.pressKey("F7");
 		fixture.mockInput.pressKey("q");
@@ -431,7 +441,10 @@ async function switchTerminalJobs(): Promise<void> {
 		await fixture.renderOnce();
 		assert.match(first.writes.join(""), /输入🙂/u);
 		assert.equal(second.writes.at(-1), "q");
-		assert.deepEqual(second.sizes.at(-1), [58, 5]);
+		assert.deepEqual(second.sizes.at(-1), [54, 5]);
+		fixture.mockInput.pressCtrlC();
+		assert.equal(second.writes.at(-1), "\u0003");
+		assert.equal(app.snapshot().exitRequested, false);
 		fixture.mockInput.pressKey("F7");
 		await fixture.renderOnce();
 		assert.equal(first.connections, 1);
@@ -558,6 +571,12 @@ async function inspectToolGroups(): Promise<void> {
 		await fixture.renderOnce();
 		assert.doesNotMatch(fixture.captureCharFrame(), /↳ applyPatch/u);
 		assert.equal(app.cancellations, 0);
+		fixture.mockInput.pressKey("o", { ctrl: true });
+		await fixture.flush();
+		assert.equal(fixture.renderer.root.findDescendantById("conversation-1")?.visible, true);
+		fixture.mockInput.pressKey("o", { ctrl: true });
+		await fixture.flush();
+		assert.equal(fixture.renderer.root.findDescendantById("conversation-1")?.visible, false);
 	} finally {
 		dispose();
 		await fixture.dispose();
@@ -573,6 +592,8 @@ async function followNewMessages(): Promise<void> {
 	for (let id: number = 0; id < 30; id++) {
 		messages.push({ id, role: "assistant", content: `较早记录 ${String(id)}` });
 	}
+
+	messages.push({ id: 30, role: "user", content: "本轮请求" }, readTool(31, "readFile"));
 
 	try {
 		app.update({ messages });
@@ -590,6 +611,10 @@ async function followNewMessages(): Promise<void> {
 		const withNewOutput: string = fixture.captureCharFrame();
 		assert.equal(withNewOutput.split("\n").slice(0, 6).join("\n"), earlier.split("\n").slice(0, 6).join("\n"));
 		assert.doesNotMatch(withNewOutput, /最新的模型输出/u);
+		fixture.mockInput.pressKey("o", { ctrl: true });
+		await fixture.flush();
+		assert.equal(fixture.captureCharFrame().split("\n").slice(0, 6).join("\n"),
+			earlier.split("\n").slice(0, 6).join("\n"));
 		fixture.mockInput.pressKey("END", { ctrl: true });
 		await fixture.renderOnce();
 		await fixture.renderOnce();
@@ -624,7 +649,8 @@ async function pickSession(): Promise<void> {
 		assert.match(opened, /· main/u);
 		assert.match(opened, /· preview/u);
 		assert.match(opened, /40000000-0000-4000-8000-000000000002/u);
-		assert.doesNotMatch(opened, /Ask nca/u);
+		assert.match(opened, /Ask nca/u);
+		assert.match(opened, /Enter 恢复/u);
 		await fixture.mockInput.pasteBracketedText("不应粘贴到输入区");
 		fixture.mockInput.pressArrow("down");
 		await fixture.renderOnce();
@@ -696,6 +722,152 @@ async function switchSession(): Promise<void> {
 	}
 }
 
+/** 命令建议只处理普通导航，Esc 返回原草稿和光标 */
+async function composeWithMenu(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 24, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		assert.ok(editor instanceof TextareaRenderable);
+		fixture.mockInput.pressKey("/");
+		fixture.mockInput.pressArrow("down", { meta: true });
+		fixture.mockInput.pressEnter({ meta: true });
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /› \/help/u);
+		assert.match(fixture.captureCharFrame(), /fixture-result/u);
+		fixture.mockInput.pressArrow("down");
+		fixture.mockInput.pressTab();
+		assert.equal(editor.plainText, "/status ");
+		assert.equal(editor.cursorOffset, 8);
+		assert.deepEqual(app.submissions, []);
+
+		editor.setText("/");
+		editor.gotoBufferEnd();
+		fixture.mockInput.pressEnter({ shift: true });
+		assert.equal(editor.plainText, "/\n");
+		assert.deepEqual(app.submissions, []);
+
+		editor.setText("/res");
+		editor.cursorOffset = 2;
+		fixture.mockInput.pressEscape();
+		await fixture.flush();
+		assert.doesNotMatch(fixture.captureCharFrame(), /› \/resume +/u);
+		assert.equal(editor.plainText, "/res");
+		assert.equal(editor.cursorOffset, 2);
+
+		app.update({ sessionPicker: [] });
+		fixture.mockInput.pressCtrlC();
+		assert.equal(editor.focused, true);
+		assert.equal(editor.plainText, "/res");
+		assert.equal(editor.cursorOffset, 2);
+		fixture.mockInput.pressCtrlC();
+		assert.equal(editor.plainText, "");
+		assert.equal(app.snapshot().exitRequested, false);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 忙碌与空闲的确认互相隔离，按键重复、焦点变化和超时不会确认 */
+async function interruptAndExit(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 24, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	let exits: number = 0;
+
+	/** 记录确认后的退出请求 */
+	function recordExit(): void {
+		exits++;
+	}
+
+	const dispose: () => void = mountTerminal(fixture.renderer, app, recordExit);
+	try {
+		app.update({ streamingText: "" });
+		fixture.mockInput.pressEscape();
+		app.update({ streamingText: undefined });
+		app.update({ streamingText: "" });
+		fixture.mockInput.pressEscape();
+		assert.equal(app.cancellations, 0);
+
+		await fixture.mockInput.pasteBracketedText("保留草稿");
+		fixture.mockInput.pressArrow("left");
+		fixture.mockInput.pressCtrlC();
+		assert.equal(app.cancellations, 1);
+		await fixture.mockInput.pasteBracketedText("原位");
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.submissions, ["保留草原位稿"]);
+
+		fixture.mockInput.pressCtrlC();
+		fixture.mockInput.pressKey("\u001b[99;5:2u");
+		assert.equal(app.snapshot().exitRequested, false);
+		fixture.renderer.emit(CliRenderEvents.BLUR);
+		fixture.mockInput.pressCtrlC();
+		assert.equal(app.snapshot().exitRequested, false);
+		await setTimeout(2050);
+		fixture.mockInput.pressCtrlC();
+		assert.equal(app.snapshot().exitRequested, false);
+		app.update({ sessionId: "new-session" });
+		fixture.mockInput.pressCtrlC();
+		assert.equal(app.snapshot().exitRequested, false);
+		fixture.mockInput.pressCtrlC();
+		assert.equal(exits, 1);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 验证正常入口在各窗口和主题下保留内容、输入焦点及审批末行 */
+async function checkRailSizes(): Promise<void> {
+	const themes: readonly ITerminalTheme[] = [
+		terminalTheme({ defaultBackground: "#101010", defaultForeground: "#F0F0F0" }),
+		terminalTheme({ defaultBackground: "#F5F5F5", defaultForeground: "#202020" }),
+		terminalTheme(undefined, "unknown"),
+	];
+	const directory: string = `E:\\项目\\${"中文目录".repeat(11)}\\交付`;
+	for (const theme of themes) {
+		const fixture: TestRendererSetup = await createTestRenderer({ width: 120, height: 32 });
+		const app: LocalController = new LocalController();
+		const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit, theme);
+		try {
+			for (const [width, height] of [[120, 32], [80, 24], [43, 14]] as const) {
+				fixture.resize(width, height);
+				app.update({ workspaceRoot: directory, messages: [], gitWorkspace: { head: "b00123456789" },
+					approval: undefined });
+				await fixture.flush();
+				const rail: Renderable | undefined = fixture.renderer.root.findDescendantById("nano");
+				const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+				const welcome: Renderable | undefined = fixture.renderer.root.findDescendantById("welcome");
+				assert.ok(rail !== undefined && editor instanceof TextareaRenderable && welcome !== undefined);
+				assert.equal(rail.width, Math.min(width - 4, 96));
+				assert.equal(welcome.x, rail.x);
+				assert.equal(editor.x, rail.x + 2);
+				assert.ok(welcome.y <= 1 && editor.y < height && editor.focused);
+				const home: string = fixture.captureCharFrame();
+				assert.match(home, /Nano CLI Agent/u);
+				assert.match(home, /…[^\n]*交付/u);
+				assert.match(home, /detached b001234/u);
+				app.update({ approval: { ...approval("layout"), text: directory + "\n" + "审批内容\n".repeat(25) } });
+				await fixture.flush();
+				const frame: string = fixture.captureCharFrame();
+				assert.match(frame, /2\. Yes, and approve for this/u);
+				assert.match(frame, /› 3\. No, and tell nca/u);
+				assert.match(frame, /Press enter to confirm/u);
+				assert.doesNotMatch(frame, /Ask nca/u);
+			}
+
+			app.update({ approval: undefined, gitWorkspace: undefined, workspaceRoot: "E:\\普通目录" });
+			await fixture.flush();
+			assert.match(fixture.captureCharFrame(), /普通目录/u);
+			assert.doesNotMatch(fixture.captureCharFrame(), /detached/u);
+		} finally {
+			dispose();
+			await fixture.dispose();
+		}
+	}
+}
+
 void test("OpenTUI 首页提供命令与快捷键帮助，窄屏审批返回后保留草稿", startAndHelp);
 void test("OpenTUI 在亮色窄屏显示欢迎页，操作入口可点击并随新会话恢复", welcomeActions);
 void test("OpenTUI 审批独占输入并绑定已渲染的请求编号", approvalKeys);
@@ -706,3 +878,6 @@ void test("OpenTUI 折叠连续只读工具并保留 applyPatch、失败和待�
 void test("OpenTUI 浏览早期记录时维持位置，Ctrl+End 返回最新模型输出", followNewMessages);
 void test("OpenTUI 的 resume 列表显示分支与未完成状态，按 Enter 提交确切 ID", pickSession);
 void test("OpenTUI 在 resume 后替换旧记录，允许从只读会话使用 /new", switchSession);
+void test("OpenTUI 命令菜单保留 Alt 和 Shift 快捷键，关闭面板还原草稿光标", composeWithMenu);
+void test("OpenTUI 按 Ctrl+C 保留忙碌草稿，空闲退出需要两次独立按键", interruptAndExit);
+void test("OpenTUI 深色、浅色及无颜色布局在 43 至 120 列保留审批选项", checkRailSizes);

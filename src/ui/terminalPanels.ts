@@ -34,12 +34,9 @@ export function displayDirectory(workspace: string): string {
 	return safeTerminalText(path);
 }
 
-/**
- * 生成位于对话第一行组的会话标题
- * @param workspace 当前会话真实的执行根
- */
-export function sessionHeader(workspace: string): StyledText {
-	return t`\n  ${bold(">_ Nano CLI Agent")}${dim(terminalVersion)}\n     ${dim(displayDirectory(workspace))}`;
+/** 生成对话时间线的单行标题 */
+export function sessionHeader(): StyledText {
+	return t`${bold(">_ Nano CLI Agent")}${dim(terminalVersion)}`;
 }
 
 /** 输入框上方共用的快捷键和状态面板 */
@@ -64,8 +61,8 @@ export class TerminalGuide {
 	public constructor(context: RenderContext, theme: ITerminalTheme) {
 		this.view = new ScrollBoxRenderable(context, {
 			width: "100%", flexShrink: 0, visible: false,
-			rootOptions: { backgroundColor: theme.shortcuts },
-			contentOptions: { flexDirection: "column", paddingX: 2, paddingY: 1 },
+			rootOptions: { backgroundColor: theme.background },
+			contentOptions: { flexDirection: "column", paddingY: 1 },
 			scrollbarOptions: { visible: false },
 		});
 		this.content = new BoxRenderable(context, { width: "100%", flexDirection: "column", flexShrink: 0 });
@@ -76,11 +73,14 @@ export class TerminalGuide {
 			width: "100%", flexShrink: 0, gap: 1,
 		});
 		const groups: readonly string[][] = [
-			["Compose", "/            Commands", "Shift+Enter  New line", "↑ / ↓        Input history"],
-			["Session", "Enter   Send message", "Esc     Interrupt", "Ctrl+C  Quit", "F6 / F7  Switch terminal or job"],
+			["Compose", "/ · ↑ / ↓  Find a command", "Tab        Complete command", "Enter      Send or run",
+				"Shift+Enter  New line"],
+			["Session", "Esc       Close panel or details", "Esc ×2    Interrupt (500 ms)",
+				"Ctrl+C    Cancel turn / clear", "Ctrl+C ×2 Quit empty input (2 s)",
+				"F6 / F7   Switch terminal or job"],
 			[
-				"Transcript", "PgUp / PgDn    Scroll", "Ctrl+End       Go to latest", "Alt+↑ / Alt+↓  Select tool record",
-				"Alt+Enter      Toggle details",
+				"Transcript", "PgUp / PgDn    Scroll", "Ctrl+End       Go to latest", "Alt+↑ / ↓      Select tool",
+				"Alt+Enter      Toggle details", "Ctrl+O         Toggle turn tools",
 			],
 		];
 		for (const [heading, ...keys] of groups) {
@@ -112,11 +112,11 @@ export class TerminalGuide {
 	/**
 	 * 在窄终端纵向排列快捷键列，留出输入和状态行
 	 * @param width 终端当前列数
-	 * @param height 终端当前行数
+	 * @param height 分配给底部面板的行数
 	 */
 	public resize(width: number, height: number): void {
 		this.columns.flexDirection = width >= 90 ? "row" : "column";
-		this.columns.gap = width >= 90 ? 3 : 1;
+		this.columns.gap = width >= 90 ? 2 : 1;
 		this.rows = width >= 90 ? 19 : 30;
 		this.height = height;
 		this.resizePanel();
@@ -163,7 +163,7 @@ export class TerminalGuide {
 
 	/** 将面板限制在终端的一部分以便保留对话与输入 */
 	private resizePanel(): void {
-		this.view.height = Math.max(1, Math.min(this.page === "help" ? this.rows : 10, this.height - 7));
+		this.view.height = Math.max(1, Math.min(this.page === "help" ? this.rows : 10, this.height));
 	}
 }
 
@@ -190,7 +190,7 @@ function sessionTime(updatedAt: string): string {
 
 /** 在当前终端中按最近活动逐页浏览执行根的会话 */
 export class TerminalSessionPicker {
-	/** 占用输入区的键盘选择面板 */
+	/** 输入区上方独占导航键的会话列表 */
 	public readonly view: BoxRenderable;
 	private readonly theme: ITerminalTheme;
 	private readonly rows: TextRenderable[] = [];
@@ -211,7 +211,7 @@ export class TerminalSessionPicker {
 		this.theme = theme;
 		this.view = new BoxRenderable(context, {
 			id: "session-picker", width: "100%", flexDirection: "column", flexShrink: 0, visible: false,
-			paddingX: 2, paddingY: 1, backgroundColor: theme.shortcuts,
+			backgroundColor: theme.background,
 		});
 		this.view.add(new TextRenderable(context, {
 			content: t`${bold("恢复当前目录的会话")}`, fg: theme.text, height: 1, flexShrink: 0,
@@ -249,10 +249,10 @@ export class TerminalSessionPicker {
 
 	/**
 	 * 在短终端保留对话空间，选择项个数随行高调整
-	 * @param height 当前终端行数
+	 * @param height 分配给会话选择器的行数
 	 */
 	public resize(height: number): void {
-		const pageSize: number = Math.max(1, Math.min(this.rows.length, Math.floor((height - 4) / 4)));
+		const pageSize: number = Math.max(1, Math.min(this.rows.length, Math.floor((height - 5) / 2)));
 		if (this.pageSize !== pageSize) {
 			this.pageSize = pageSize;
 			this.draw();
@@ -305,7 +305,7 @@ export class TerminalSessionPicker {
 				row.content = `${title}\n  ${sessionTime(entry.updatedAt)} · ${branch}`;
 				row.attributes = selected ? this.theme.selectionAttributes : 0;
 				row.fg = selected ? this.theme.selectionText : this.theme.text;
-				row.bg = selected ? this.theme.selection : this.theme.shortcuts;
+				row.bg = selected ? this.theme.selection : this.theme.background;
 			}
 		}
 

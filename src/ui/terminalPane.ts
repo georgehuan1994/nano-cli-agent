@@ -97,6 +97,7 @@ export class TerminalPane {
 	 */
 	public setBlocked(blocked: boolean): void {
 		this.blocked = blocked;
+		this.view.visible = !blocked && this.active !== undefined;
 		if (blocked) {
 			this.active?.screen.blur();
 		}

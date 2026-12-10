@@ -2,7 +2,7 @@
 // 上游许可、版权及源码版本见 licenses/codex
 import {
 	bold, BoxRenderable, type CliRenderer, type CliRendererErrorEvent, CliRenderEvents, createCliRenderer, dim, fg,
-	type KeyEvent, type PasteEvent, type RenderContext, ScrollBoxRenderable, t, TextareaRenderable,
+	type KeyEvent, measureEditText, type PasteEvent, type RenderContext, ScrollBoxRenderable, t, TextareaRenderable,
 	TextAttributes, TextRenderable,
 } from "@opentui/core";
 
@@ -18,7 +18,7 @@ import {
 } from "./terminalPanels.js";
 import { type ITerminalTheme, readTerminalTheme, terminalTheme } from "./terminalTheme.js";
 import { safeTerminalText, TerminalTranscript } from "./terminalTranscript.js";
-import { TerminalWelcome, type TWelcomeAction } from "./terminalWelcome.js";
+import { shortenTerminalPath, TerminalWelcome, type TWelcomeAction } from "./terminalWelcome.js";
 
 /** 渲染器只持有交互所需的控制器接口 */
 export type TTerminalController = Pick<TerminalController,
@@ -47,6 +47,9 @@ interface IDraft {
 	cursor: number;
 }
 
+/** 需要两次独立按键的操作 */
+type TConfirmation = "interrupt" | "quit";
+
 const choices: readonly IApprovalChoice[] = [
 	{ decision: "once", label: "Yes, proceed" },
 	{ decision: "session", label: "Yes, and approve for this session" },
@@ -59,6 +62,42 @@ const approvalHeadings: Readonly<Record<IApprovalView["request"]["action"]["kind
 	launch: "Would you like to run the following command?",
 };
 const tokenNumber: Intl.NumberFormat = new Intl.NumberFormat("zh-CN");
+const confirmationHint: Readonly<Record<TConfirmation, string>> = {
+	interrupt: "再按 Esc 中断", quit: "再按 Ctrl+C 退出",
+};
+
+/**
+ * 判断按键是否独立按下，避免长按越过确认步骤
+ * @param key 终端解析的按键
+ */
+function freshPress(key: KeyEvent): boolean {
+	return key.eventType === "press" && key.repeated !== true;
+}
+
+/**
+ * 判断是否还有 Ctrl 和 Shift 以外的组合键
+ * @param key 终端解析的按键
+ */
+function extraModifiers(key: KeyEvent): boolean {
+	return key.meta || key.option || key.super === true || key.hyper === true;
+}
+
+/**
+ * 只允许无修饰键导航应用面板
+ * @param key 终端解析的按键
+ */
+function plainKey(key: KeyEvent): boolean {
+	return !key.ctrl && !key.shift && !extraModifiers(key);
+}
+
+/**
+ * 匹配只带 Ctrl 修饰的指定键
+ * @param key 终端解析的按键
+ * @param name 要匹配的按键名
+ */
+function controlKey(key: KeyEvent, name: string): boolean {
+	return key.name === name && key.ctrl && !key.shift && !extraModifiers(key);
+}
 
 /**
  * 阻止已由应用消费的数据继续到焦点组件
@@ -104,6 +143,7 @@ class TerminalView {
 	private readonly renderer: CliRenderer;
 	private readonly controller: TTerminalController;
 	private readonly theme: ITerminalTheme;
+	private readonly screen: BoxRenderable;
 	private readonly layout: BoxRenderable;
 	private readonly guide: TerminalGuide;
 	private readonly picker: TerminalSessionPicker;
@@ -114,7 +154,9 @@ class TerminalView {
 	private readonly editor: TextareaRenderable;
 	private readonly commandMenu: BoxRenderable;
 	private readonly commandRows: TextRenderable[] = [];
+	private readonly dock: BoxRenderable;
 	private readonly footer: TextRenderable;
+	private readonly activity: TextRenderable;
 	private readonly approval: BoxRenderable;
 	private readonly approvalTitle: TextRenderable;
 	private readonly approvalScroll: ScrollBoxRenderable;
@@ -136,7 +178,14 @@ class TerminalView {
 	private composerHeight: number = 3;
 	private historyIndex: number | undefined;
 	private unsent: IDraft | undefined;
+	private columns: number = 1;
+	private dockRows: number = 1;
 	private footerText: string = "";
+	private activityText: string = "";
+	private busy: boolean = false;
+	private confirmation: TConfirmation | undefined;
+	private confirmationDeadline: number = 0;
+	private confirmationTimer: NodeJS.Timeout | undefined;
 	private disposed: boolean = false;
 
 	/**
@@ -155,13 +204,14 @@ class TerminalView {
 		this.theme = theme;
 		const context: RenderContext = renderer.root.ctx;
 		renderer.setBackgroundColor(theme.background);
-		this.layout = new BoxRenderable(context, {
-			id: "nano", width: "100%", height: "100%", flexDirection: "column",
+		this.screen = new BoxRenderable(context, {
+			width: "100%", height: "100%", alignItems: "center",
 			backgroundColor: theme.background,
 		});
+		this.layout = new BoxRenderable(context, { id: "nano", height: "100%", flexDirection: "column" });
 		this.guide = new TerminalGuide(context, theme);
 		this.picker = new TerminalSessionPicker(context, theme);
-		this.transcript = new TerminalTranscript(context, theme, sessionHeader(controller.snapshot().workspaceRoot));
+		this.transcript = new TerminalTranscript(context, theme, sessionHeader());
 		this.welcome = new TerminalWelcome(context, theme, this.runWelcomeAction.bind(this));
 		this.terminal = new TerminalPane(
 			context, controller.attachTerminal.bind(controller), this.focusEditor.bind(this), theme,
@@ -188,8 +238,7 @@ class TerminalView {
 		}));
 		this.composer.add(this.editor);
 		this.commandMenu = new BoxRenderable(context, {
-			flexShrink: 0, flexDirection: "column", overflow: "hidden",
-			backgroundColor: theme.background,
+			id: "command-menu", flexShrink: 0, flexDirection: "column", overflow: "hidden",
 			visible: false,
 		});
 		for (const name of commandNames) {
@@ -201,27 +250,35 @@ class TerminalView {
 		}
 
 		this.footer = new TextRenderable(context, {
-			id: "session-status", fg: theme.muted, wrapMode: "word", flexShrink: 0, maxHeight: 5, marginX: 2,
+			id: "session-status", fg: theme.muted, wrapMode: "none", truncate: true, height: 1, flexShrink: 0,
+		});
+		this.activity = new TextRenderable(context, {
+			id: "session-activity", fg: theme.muted, wrapMode: "word", flexShrink: 0, maxHeight: 2,
+		});
+		this.dock = new BoxRenderable(context, {
+			id: "composer-dock", flexDirection: "column", flexShrink: 0, width: "100%", visible: false,
 		});
 		this.layout.add(this.transcript.root);
 		this.layout.add(this.welcome.root);
 		this.layout.add(this.terminal.view);
-		this.layout.add(this.guide.view);
-		this.layout.add(this.commandMenu);
-		this.layout.add(this.picker.view);
+		this.layout.add(this.dock);
+		this.dock.add(this.guide.view);
+		this.dock.add(this.commandMenu);
+		this.dock.add(this.picker.view);
 		this.layout.add(this.composer);
 		this.layout.add(this.footer);
+		this.layout.add(this.activity);
 
 		this.approval = new BoxRenderable(context, {
-			id: "approval", width: "100%", flexDirection: "column", paddingTop: 1,
-			backgroundColor: theme.background, flexShrink: 0, visible: false,
+			id: "approval", width: "100%", flexDirection: "column", flexShrink: 0, visible: false,
+			border: ["top"], borderColor: theme.composerRule ?? theme.muted,
 		});
 		this.approvalTitle = new TextRenderable(context, {
-			fg: theme.text, attributes: TextAttributes.BOLD, wrapMode: "word", flexShrink: 0, marginX: 2,
+			fg: theme.text, attributes: TextAttributes.BOLD, wrapMode: "word", flexShrink: 0, marginX: 1,
 		});
 		this.approval.add(this.approvalTitle);
 		this.approvalScroll = new ScrollBoxRenderable(context, {
-			flexGrow: 1, flexBasis: 0, minHeight: 1, marginX: 2, marginY: 1,
+			flexGrow: 1, flexBasis: 0, minHeight: 1, marginX: 1,
 			scrollbarOptions: { visible: false },
 		});
 		this.approvalBody = new TextRenderable(context, {
@@ -237,7 +294,7 @@ class TerminalView {
 			const row: BoxRenderable = new BoxRenderable(context, { flexDirection: "row", flexShrink: 0 });
 			const marker: TextRenderable = new TextRenderable(context, { width: 5, height: 1, flexShrink: 0 });
 			const label: TextRenderable = new TextRenderable(context, {
-				content: choice.label, flexGrow: 1, flexBasis: 0, minWidth: 0, wrapMode: "word", marginRight: 2,
+				content: choice.label, flexGrow: 1, flexBasis: 0, minWidth: 0, wrapMode: "word", marginRight: 1,
 			});
 			row.add(marker);
 			row.add(label);
@@ -247,10 +304,11 @@ class TerminalView {
 
 		this.approval.add(new TextRenderable(context, {
 			content: t`${dim("Press enter to confirm or esc to cancel")}`, fg: theme.text,
-			wrapMode: "word", flexShrink: 0, marginX: 2,
+			wrapMode: "word", flexShrink: 0, marginX: 1,
 		}));
-		this.layout.add(this.approval);
-		renderer.root.add(this.layout);
+		this.dock.add(this.approval);
+		this.screen.add(this.layout);
+		renderer.root.add(this.screen);
 
 		const update: () => void = this.refresh.bind(this);
 		this.unsubscribe = controller.subscribe(update);
@@ -261,9 +319,11 @@ class TerminalView {
 		renderer.keyInput.prependListener("paste", this.onPaste);
 		renderer.on(CliRenderEvents.RESIZE, this.onResize);
 		renderer.on(CliRenderEvents.FRAME, this.onFrame);
+		renderer.on(CliRenderEvents.FOCUS, this.onFocusChange);
+		renderer.on(CliRenderEvents.BLUR, this.onFocusChange);
+		renderer.on(CliRenderEvents.FOCUSED_RENDERABLE, this.onFocusChange);
 		this.editor.onContentChange = this.updateDraft.bind(this);
 		this.onResize();
-		this.refresh();
 		this.focusEditor();
 	}
 
@@ -276,13 +336,17 @@ class TerminalView {
 		this.disposed = true;
 		this.unsubscribe();
 		clearInterval(this.ticker);
+		this.clearConfirmation();
 		this.renderer.keyInput.off("keypress", this.onKey);
 		this.renderer.keyInput.off("keyrelease", this.onKeyRelease);
 		this.renderer.keyInput.off("paste", this.onPaste);
 		this.renderer.off(CliRenderEvents.RESIZE, this.onResize);
 		this.renderer.off(CliRenderEvents.FRAME, this.onFrame);
+		this.renderer.off(CliRenderEvents.FOCUS, this.onFocusChange);
+		this.renderer.off(CliRenderEvents.BLUR, this.onFocusChange);
+		this.renderer.off(CliRenderEvents.FOCUSED_RENDERABLE, this.onFocusChange);
 		this.terminal.dispose();
-		this.layout.destroyRecursively();
+		this.screen.destroyRecursively();
 	}
 
 	/** 读取状态并优先展示独占式审批 */
@@ -299,12 +363,20 @@ class TerminalView {
 
 		if (state.sessionId !== this.sessionId) {
 			this.sessionId = state.sessionId;
+			this.clearConfirmation();
 			this.resetConversation(state);
+		}
+
+		const busy: boolean = state.streamingText !== undefined;
+		if (busy !== this.busy) {
+			this.busy = busy;
+			this.clearConfirmation();
 		}
 
 		const approval: IApprovalView | undefined = state.approval;
 		this.updateInputMode(state);
 		if (approval?.id !== this.approvalId) {
+			this.clearConfirmation();
 			this.approvalId = approval?.id;
 			this.paintedApprovalId = undefined;
 			this.approvalChoice = defaultApprovalChoice;
@@ -319,12 +391,9 @@ class TerminalView {
 			}
 		}
 
-		this.commandMenu.visible = !this.inputBlocked && this.matches.length > 0;
 		this.terminal.update(state.jobs, this.renderer.height);
-		this.guide.show(!this.inputBlocked && !this.commandMenu.visible ? this.guidePage : undefined,
-			state, tokenLine(state.usage, state.contextWindow));
 		const empty: boolean = state.messages.length === 0 && state.liveTools.length === 0
-			&& state.streamingText === undefined;
+			&& !busy;
 		this.welcome.root.visible = empty && !this.inputBlocked;
 		this.transcript.root.visible = !this.welcome.root.visible;
 		if (this.welcome.root.visible) {
@@ -332,6 +401,7 @@ class TerminalView {
 		}
 
 		this.transcript.update(state);
+		this.updateDock(state);
 		this.updateStatus(state);
 	}
 
@@ -357,12 +427,11 @@ class TerminalView {
 		const approving: boolean = state.approval !== undefined;
 		const switching: boolean = state.sessionSwitching === true;
 		this.picker.show(!approving && !switching ? state.sessionPicker : undefined, state.sessionNotice);
-		const composing: boolean = !approving && !this.picker.view.visible;
-		this.composer.visible = composing;
-		this.footer.visible = composing;
+		this.composer.visible = !approving;
 
-		const blocked: boolean = !composing || switching;
+		const blocked: boolean = approving || switching || this.picker.view.visible;
 		if (this.inputBlocked !== blocked) {
+			this.clearConfirmation();
 			this.inputBlocked = blocked;
 			this.terminal.setBlocked(blocked);
 			if (blocked) {
@@ -374,24 +443,64 @@ class TerminalView {
 	}
 
 	/**
+	 * 为当前操作分配底部槽位，保留编辑器、状态和少量内容区行高
+	 * @param state 控制器提供的当前状态
+	 */
+	private updateDock(state: ITerminalState): void {
+		const terminalRows: number = this.terminal.view.visible ? this.terminal.view.height : 0;
+		this.dockRows = Math.max(1, this.renderer.height - terminalRows - this.composerHeight - 5);
+		this.guide.resize(this.columns, this.dockRows);
+		this.picker.resize(this.renderer.height - this.composerHeight - 2);
+		this.commandMenu.visible = !this.inputBlocked && !this.terminal.focused && this.matches.length > 0;
+		if (this.commandMenu.visible) {
+			this.renderCommandMenu();
+		}
+
+		this.guide.show(!this.inputBlocked && !this.terminal.focused && !this.commandMenu.visible
+			? this.guidePage : undefined, state, tokenLine(state.usage, state.contextWindow));
+		this.dock.visible = this.approval.visible || this.picker.view.visible || this.commandMenu.visible
+			|| this.guide.view.visible;
+	}
+
+	/**
 	 * 计算输入下方的模型、目录、权限和本地运行状态
 	 * @param state 控制器提供的当前状态
 	 */
 	private updateStatus(state: ITerminalState): void {
 		const contextUsed: number | undefined = state.usage?.contextTokens;
-		const context: string = contextUsed !== undefined && state.contextWindow !== undefined && state.contextWindow > 0
+		const context: string = this.columns >= 64 && contextUsed !== undefined
+			&& state.contextWindow !== undefined && state.contextWindow > 0
 			? ` · Context ${String(Math.round(100 * contextUsed / state.contextWindow))}% used` : "";
 		const effort: string = state.reasoningEffort === undefined ? "" : ` ${state.reasoningEffort}`;
-		const model: string = safeTerminalText(state.model) + effort;
-		const scope: string = !state.executionAvailable ? "本地执行不可用"
-			: state.scope === "workspace" ? "工作区权限" : "宿主权限";
-		const lines: string[] = this.welcome.root.visible ? []
-			: [`${model} · ${scope} · ${displayDirectory(state.workspaceRoot)}${context}`];
+		const scope: string = !state.executionAvailable ? "本地不可用"
+			: state.scope === "workspace" ? "工作区" : "宿主";
+		const widthMethod: RenderContext["widthMethod"] = this.layout.ctx.widthMethod;
+		const available: number = this.columns - measureEditText(` · ${scope} · ${context}`, { widthMethod });
+		const model: string = shortenTerminalPath(state.model + effort, Math.max(1, available - 10), widthMethod);
+		const directory: string = shortenTerminalPath(displayDirectory(state.workspaceRoot),
+			available - measureEditText(model, { widthMethod }), widthMethod);
+		const footer: string = this.welcome.root.visible ? "" : `${model} · ${scope} · ${directory}${context}`;
+		const showStatus: boolean = this.composer.visible && !this.picker.view.visible;
+		this.footer.visible = showStatus && footer !== "";
+		if (footer !== this.footerText) {
+			this.footerText = footer;
+			this.footer.content = footer;
+		}
 
+		const lines: string[] = [];
 		if (state.sessionSwitching === true) {
 			lines.push("正在切换会话…");
+		} else if (this.confirmation !== undefined) {
+			lines.push(confirmationHint[this.confirmation]);
 		} else if (state.sessionReadOnly === true) {
 			lines.push("会话只读 · /new 新建 · /resume 切换");
+		} else if (state.streamingText !== undefined && !this.terminal.focused) {
+			const unsent: string = this.editor.plainText.trim() === "" ? "运行中" : "Draft not sent";
+			lines.push(`${unsent} · Esc ×2 中断 · Ctrl+C 取消`);
+		} else if (this.guide.view.visible) {
+			lines.push(this.guidePage === "help" ? "PgUp/PgDn · ? / Esc 关闭" : "PgUp/PgDn · Esc 关闭");
+		} else if (this.terminal.hasJobs) {
+			lines.push(this.terminal.focused ? "F6 返回对话 · F7 切换作业" : "F6 去交互终端 · F7 切换作业");
 		}
 
 		if (state.sessionNotice !== undefined) {
@@ -402,37 +511,25 @@ class TerminalView {
 			lines.push(safeTerminalText(state.permissionStatus));
 		}
 
-		const jobs: string[] = [];
-		for (const job of state.jobs) {
-			if (job.status === "running" || job.status === "stopping") {
-				const title: string = safeTerminalText(job.description).replace(/\s+/gu, " ");
-				jobs.push(`${title} [${job.scope} · ${job.status === "running" ? "运行中" : "回收中"}]`);
+		if (lines.length < 2 && !this.terminal.focused) {
+			for (const job of state.jobs) {
+				if (job.status === "running" || job.status === "stopping") {
+					const title: string = safeTerminalText(job.description).replace(/\s+/gu, " ");
+					lines.push(`作业 · ${job.status === "running" ? "运行中" : "回收中"} · ${title}`);
+					break;
+				}
 			}
 		}
 
-		if (jobs.length > 0) {
-			lines.push(`作业 · ${jobs.join(" · ")}`);
+		if (lines.length === 0 && !this.commandMenu.visible && this.editor.plainText === "") {
+			lines.push(this.welcome.root.visible ? "? for shortcuts · Ctrl+C ×2 退出" : "? for shortcuts");
 		}
 
-		if (this.terminal.hasJobs) {
-			lines.push(this.terminal.focused ? "F6 返回对话 · F7 切换作业" : "F6 去交互终端 · F7 切换作业");
-		}
-
-		if (!this.commandMenu.visible) {
-			if (this.guidePage !== undefined) {
-				lines.push(this.guidePage === "help" ? "? / esc close" : "esc close");
-			} else if (state.streamingText !== undefined) {
-				const unsent: string = this.editor.plainText.trim() === "" ? "" : "Draft not sent · ";
-				lines.push(`${unsent}esc to interrupt`);
-			} else if (this.editor.plainText === "") {
-				lines.push(this.welcome.root.visible ? "Ctrl+C 退出" : "? for shortcuts");
-			}
-		}
-
-		const footer: string = lines.join("\n");
-		if (footer !== this.footerText) {
-			this.footerText = footer;
-			this.footer.content = footer;
+		const activity: string = lines.join("\n");
+		this.activity.visible = showStatus && activity !== "";
+		if (activity !== this.activityText) {
+			this.activityText = activity;
+			this.activity.content = activity;
 		}
 	}
 
@@ -462,33 +559,40 @@ class TerminalView {
 
 	/** 更新编辑草稿影响的菜单、输入框高度和底栏 */
 	private updateDraft(): void {
-		this.updateCommandMatches();
+		this.clearConfirmation();
 		this.resizeComposer();
-		this.updateStatus(this.controller.snapshot());
+		this.updateCommandMatches();
+		const state: ITerminalState = this.controller.snapshot();
+		this.updateDock(state);
+		this.updateStatus(state);
 	}
 
 	/** 根据当前草稿更新可用的命令建议 */
-	private updateCommandMatches(): void {
+	private updateCommandMatches(): boolean {
 		const input: string = this.editor.plainText;
 		if (input === this.commandInput) {
-			return;
+			return false;
 		}
 
 		this.commandInput = input;
 		this.matches = commandMatches(input);
 		this.commandIndex = 0;
-		this.renderCommandMenu();
+		if (this.matches.length > 0) {
+			this.guidePage = undefined;
+		}
+
+		return true;
 	}
 
 	/** 绘制命令建议和当前高亮选项 */
 	private renderCommandMenu(): void {
-		const state: ITerminalState = this.controller.snapshot();
-		this.commandMenu.visible = !this.inputBlocked && this.matches.length > 0;
+		const first: number = Math.max(0, Math.min(this.commandIndex - this.dockRows + 1,
+			this.matches.length - this.dockRows));
 		for (const [index, row] of this.commandRows.entries()) {
-			const name: TTerminalCommand | undefined = this.matches[index];
+			const name: TTerminalCommand | undefined = index < this.dockRows ? this.matches[first + index] : undefined;
 			row.visible = name !== undefined;
 			if (name !== undefined) {
-				const selected: boolean = index === this.commandIndex;
+				const selected: boolean = first + index === this.commandIndex;
 				const padding: string = " ".repeat(Math.max(2, 14 - name.length));
 				const description: string = terminalCommands[name].description;
 				if (selected) {
@@ -502,10 +606,6 @@ class TerminalView {
 				row.bg = selected ? this.theme.selection : this.theme.background;
 			}
 		}
-
-		this.guide.show(this.commandMenu.visible || this.inputBlocked ? undefined : this.guidePage,
-			state, tokenLine(state.usage, state.contextWindow));
-		this.updateStatus(state);
 	}
 
 	/** 只有全局输入恢复且界面存活时才恢复编辑器焦点 */
@@ -557,16 +657,14 @@ class TerminalView {
 	 */
 	private pickerKey(key: KeyEvent): void {
 		consume(key);
-		if (key.ctrl || key.meta || key.option || key.shift) {
+		if (!plainKey(key)) {
 			return;
 		}
 
-		if (key.name === "escape") {
-			this.controller.dismissSessionPicker();
-		} else if (key.name === "up" || key.name === "down" || key.name === "pageup" || key.name === "pagedown") {
+		if (key.name === "up" || key.name === "down" || key.name === "pageup" || key.name === "pagedown") {
 			this.picker.move(key.name === "up" || key.name === "pageup" ? -1 : 1,
 				key.name === "pageup" || key.name === "pagedown");
-		} else if (key.name === "return" && key.eventType === "press" && key.repeated !== true) {
+		} else if (key.name === "return" && freshPress(key)) {
 			const id: string | undefined = this.picker.selected?.id;
 			if (id !== undefined) {
 				void this.controller.submit(`/resume ${id}`);
@@ -627,15 +725,19 @@ class TerminalView {
 	 * 审批独占键盘，只接受当前已绘制请求的独立按键
 	 * @param key 终端解析的按键
 	 * @param approval 当前审批及其唯一编号
+	 * @param cancel 是否按下当前请求的取消键
 	 */
-	private approvalKey(key: KeyEvent, approval: IApprovalView): void {
+	private approvalKey(key: KeyEvent, approval: IApprovalView, cancel: boolean): void {
 		consume(key);
-		if (key.name === "escape") {
-			this.controller.cancelTurn();
+		if (cancel) {
+			if (freshPress(key)) {
+				this.controller.cancelTurn();
+			}
+
 			return;
 		}
 
-		if (this.paintedApprovalId !== approval.id || key.eventType !== "press" || key.repeated === true) {
+		if (this.paintedApprovalId !== approval.id || !freshPress(key) || !plainKey(key)) {
 			return;
 		}
 
@@ -643,7 +745,7 @@ class TerminalView {
 			const next: number = key.name === "right" || key.name === "down" ? 1 : -1;
 			this.approvalChoice = (this.approvalChoice + next + choices.length) % choices.length;
 			this.showApprovalChoice();
-		} else if (key.name === "return" && !key.ctrl && !key.meta && !key.option && !key.shift) {
+		} else if (key.name === "return") {
 			const choice: IApprovalChoice | undefined = choices[this.approvalChoice];
 			if (choice !== undefined) {
 				this.controller.decideApproval(approval.id, choice.decision);
@@ -653,26 +755,87 @@ class TerminalView {
 		}
 	}
 
-	/**
-	 * 先收起仍可见的面板或详情，再允许下一次 Esc 取消轮次
-	 * @param busy 当前是否有可取消的模型轮次
-	 */
-	private handleEscape(busy: boolean): boolean {
-		if (this.guidePage !== undefined) {
+	/** 关闭当前面板并保留草稿及光标 */
+	private closePanel(): boolean {
+		if (this.picker.view.visible) {
+			this.controller.dismissSessionPicker();
+		} else if (this.commandMenu.visible) {
+			this.matches = [];
+		} else if (this.guide.view.visible) {
 			this.guidePage = undefined;
-			this.refresh();
-			return true;
+		} else {
+			return false;
 		}
 
-		if (this.transcript.closeDetails()) {
-			return true;
+		this.clearConfirmation();
+		this.refresh();
+		return true;
+	}
+
+	/** 清除未完成的双击确认和超时回调 */
+	private clearConfirmation(): void {
+		clearTimeout(this.confirmationTimer);
+		this.confirmationTimer = undefined;
+		this.confirmation = undefined;
+		this.confirmationDeadline = 0;
+	}
+
+	/** 焦点变化或超时后移除确认文字 */
+	private readonly onFocusChange: () => void = (): void => {
+		if (this.confirmation !== undefined) {
+			this.clearConfirmation();
+			this.updateStatus(this.controller.snapshot());
+		}
+	};
+
+	/**
+	 * 在交互上下文稳定的时间窗口内接受第二次独立按键
+	 * @param action 本次按键尝试确认的操作
+	 */
+	private confirm(action: TConfirmation): boolean {
+		const now: number = performance.now();
+		const confirmed: boolean = this.confirmation === action && now <= this.confirmationDeadline;
+		this.clearConfirmation();
+		if (!confirmed) {
+			const windowMs: number = action === "interrupt" ? 500 : 2000;
+			this.confirmation = action;
+			this.confirmationDeadline = now + windowMs;
+			this.confirmationTimer = setTimeout(this.onFocusChange, windowMs);
+			this.confirmationTimer.unref();
 		}
 
-		if (busy) {
+		this.updateStatus(this.controller.snapshot());
+		return confirmed;
+	}
+
+	/**
+	 * 优先关闭面板或详情，只有连续两次 Esc 才中止当前轮次
+	 * @param busy 当前是否有正在运行的模型轮次
+	 */
+	private handleEscape(busy: boolean): void {
+		if (!this.closePanel() && !this.transcript.closeDetails() && busy && this.confirm("interrupt")) {
 			this.controller.cancelTurn();
 		}
+	}
 
-		return busy;
+	/**
+	 * 忙碌时直接取消轮次，空闲时根据面板及草稿状态处理 Ctrl+C
+	 * @param busy 当前是否有正在运行的模型轮次
+	 */
+	private handleInterrupt(busy: boolean): void {
+		if (busy) {
+			this.clearConfirmation();
+			this.controller.cancelTurn();
+		} else if (!this.closePanel()) {
+			if (this.editor.plainText !== "") {
+				this.historyIndex = undefined;
+				this.unsent = undefined;
+				this.editor.setText("");
+				this.updateDraft();
+			} else if (this.confirm("quit")) {
+				this.controller.requestExit();
+			}
+		}
 	}
 
 	/**
@@ -680,15 +843,15 @@ class TerminalView {
 	 * @param key 终端解析的按键
 	 */
 	private readonly onKey: (key: KeyEvent) => void = (key: KeyEvent): void => {
-		if (key.ctrl && key.name === "c" && !key.shift && !key.meta && !key.option) {
-			consume(key);
-			this.controller.requestExit();
-			return;
+		const interrupt: boolean = controlKey(key, "c");
+		const escape: boolean = key.name === "escape" && plainKey(key);
+		if ((this.confirmation === "interrupt" && !escape) || (this.confirmation === "quit" && !interrupt)) {
+			this.onFocusChange();
 		}
 
 		const state: ITerminalState = this.controller.snapshot();
 		if (state.approval !== undefined) {
-			this.approvalKey(key, state.approval);
+			this.approvalKey(key, state.approval, escape || interrupt);
 			return;
 		}
 
@@ -697,19 +860,17 @@ class TerminalView {
 			return;
 		}
 
-		if (this.picker.view.visible) {
-			this.pickerKey(key);
-			return;
-		}
-
-		if (key.name === "f6" || key.name === "f7") {
+		if (!this.picker.view.visible && plainKey(key) && (key.name === "f6" || key.name === "f7")) {
 			consume(key);
-			const focused: boolean = key.name === "f6" ? this.terminal.toggleFocus() : this.terminal.focusNext();
-			if (!focused) {
-				this.focusEditor();
+			if (freshPress(key)) {
+				const focused: boolean = key.name === "f6" ? this.terminal.toggleFocus() : this.terminal.focusNext();
+				if (!focused) {
+					this.focusEditor();
+				}
+
+				this.refresh();
 			}
 
-			this.refresh();
 			return;
 		}
 
@@ -717,25 +878,58 @@ class TerminalView {
 			return;
 		}
 
-		if (key.name === "/" && !key.shift && !key.ctrl && !key.meta && !key.option && this.editor.plainText === "") {
+		// 同一批终端输入可能在编辑器内容通知前已经带来了 Enter 或 Esc
+		if (!this.inputBlocked && this.updateCommandMatches()) {
+			this.updateDock(state);
+		}
+
+		if (escape || interrupt) {
 			consume(key);
-			this.editor.setText("/");
-			this.editor.gotoBufferEnd();
-			this.updateCommandMatches();
+			if (freshPress(key)) {
+				const busy: boolean = state.streamingText !== undefined;
+				if (escape) {
+					this.handleEscape(busy);
+				} else {
+					this.handleInterrupt(busy);
+				}
+			}
+
 			return;
 		}
 
-		this.updateCommandMatches();
+		if (this.picker.view.visible) {
+			this.pickerKey(key);
+		} else {
+			this.composerKey(key);
+		}
+	};
+
+	/**
+	 * 处理编辑区、命令菜单和工具时间线共用的快捷键
+	 * @param key 终端解析的按键
+	 */
+	private composerKey(key: KeyEvent): void {
+		if (key.name === "/" && plainKey(key) && this.editor.plainText === "") {
+			consume(key);
+			this.editor.setText("/");
+			this.editor.gotoBufferEnd();
+			this.updateDraft();
+			return;
+		}
+
 		if (this.commandMenu.visible && this.handleMenuKey(key)) {
 			return;
 		}
 
-		if (key.name === "?" && this.editor.plainText === "") {
+		if (key.sequence === "?" && !key.ctrl && !extraModifiers(key) && this.editor.plainText === "") {
 			consume(key);
-			this.toggleHelp();
-		} else if (key.name === "escape") {
-			if (this.handleEscape(state.streamingText !== undefined)) {
-				consume(key);
+			if (freshPress(key)) {
+				this.toggleHelp();
+			}
+		} else if (controlKey(key, "o") && this.editor.plainText === "") {
+			consume(key);
+			if (freshPress(key)) {
+				this.transcript.toggleLatestTurnDetails();
 			}
 		} else if ((key.meta || key.option) && (key.name === "up" || key.name === "down")) {
 			consume(key);
@@ -749,28 +943,29 @@ class TerminalView {
 			consume(key);
 			const activeView: ScrollBoxRenderable = this.guide.view.visible ? this.guide.view : this.transcript.view;
 			activeView.scrollBy(key.name === "pageup" ? -1 : 1, "viewport");
-		} else if (!key.shift && !key.ctrl && !key.meta && !key.option && (key.name === "up" || key.name === "down")) {
+		} else if (plainKey(key) && (key.name === "up" || key.name === "down")) {
 			if (this.browseHistory(key.name === "up" ? -1 : 1)) {
 				consume(key);
 			}
 		}
-	};
+	}
 
 	/**
 	 * 处理命令菜单的导航和选择，其余输入继续交给编辑器
 	 * @param key 最新终端键盘事件
 	 */
 	private handleMenuKey(key: KeyEvent): boolean {
+		if (!plainKey(key)) {
+			return false;
+		}
+
 		if (key.name === "up" || key.name === "down") {
 			const shift: number = key.name === "up" ? -1 : 1;
 			this.commandIndex = (this.commandIndex + this.matches.length + shift) % this.matches.length;
 			this.renderCommandMenu();
-		} else if (key.name === "escape") {
-			this.matches = [];
-			this.renderCommandMenu();
-		} else if ((key.name === "return" || key.name === "tab") && !key.shift && !key.ctrl && !key.meta) {
+		} else if (key.name === "return" || key.name === "tab") {
 			const selected: TTerminalCommand | undefined = this.matches[this.commandIndex];
-			if (selected !== undefined) {
+			if (selected !== undefined && freshPress(key)) {
 				this.editor.setText(key.name === "tab" ? `${selected} ` : selected);
 				this.editor.gotoBufferEnd();
 				if (key.name === "return") {
@@ -790,7 +985,7 @@ class TerminalView {
 	 * @param key 终端解析的释放事件
 	 */
 	private readonly onKeyRelease: (key: KeyEvent) => void = (key: KeyEvent): void => {
-		if (this.inputBlocked || key.name === "f6" || key.name === "f7") {
+		if (this.inputBlocked || (plainKey(key) && (key.name === "f6" || key.name === "f7"))) {
 			consume(key);
 		}
 	};
@@ -800,6 +995,7 @@ class TerminalView {
 	 * @param paste 粘贴事件
 	 */
 	private readonly onPaste: (paste: PasteEvent) => void = (paste: PasteEvent): void => {
+		this.onFocusChange();
 		if (this.inputBlocked) {
 			consume(paste);
 		}
@@ -809,7 +1005,10 @@ class TerminalView {
 	private readonly onFrame: () => void = (): void => {
 		this.paintedApprovalId = this.approvalId;
 		if (!this.inputBlocked && !this.terminal.focused) {
-			this.updateCommandMatches();
+			if (this.updateCommandMatches()) {
+				this.updateDraft();
+			}
+
 			this.resizeComposer();
 		} else if (this.approvalId !== undefined) {
 			const visible: boolean = this.approvalScroll.scrollHeight > this.approvalScroll.viewport.height
@@ -822,12 +1021,12 @@ class TerminalView {
 
 	/** 在较矮的终端保留对话空间，并更新交互窗格布局 */
 	private readonly onResize: () => void = (): void => {
-		const prompt: string = this.renderer.width >= 50 ? "Ask nca about your project" : "Ask nca";
+		this.columns = Math.max(1, Math.min(96, this.renderer.width - 4));
+		this.layout.width = this.columns;
+		const prompt: string = this.columns >= 50 ? "Ask nca about your project" : "Ask nca";
 		this.editor.placeholder = t`${dim(`${prompt} · `)}${fg(this.theme.accent)("/")}${dim(" for commands")}`;
+		this.welcome.resize(this.columns, this.renderer.height);
 		this.resizeComposer();
-		this.guide.resize(this.renderer.width, this.renderer.height);
-		this.picker.resize(this.renderer.height);
-		this.welcome.resize(this.renderer.width, this.renderer.height);
 		this.resizeApproval();
 		this.refresh();
 	};
@@ -839,19 +1038,25 @@ class TerminalView {
 		if (height !== this.composerHeight) {
 			this.composerHeight = height;
 			this.composer.height = height;
+			this.updateDock(this.controller.snapshot());
 		}
 	}
 
 	/** 将审批放在底部，长命令和补丁可独立滚动 */
 	private resizeApproval(): void {
 		const body: string = this.controller.snapshot().approval?.text ?? "";
-		const width: number = Math.max(1, this.renderer.width - 5);
+		const width: number = Math.max(1, this.columns - 2);
+		const widthMethod: RenderContext["widthMethod"] = this.layout.ctx.widthMethod;
 		let bodyRows: number = 0;
 		for (const line of body.split("\n")) {
-			bodyRows += Math.max(1, Math.ceil(line.length / width));
+			bodyRows += Math.max(1, Math.ceil(measureEditText(line, { widthMethod }) / width));
+			if (bodyRows >= this.renderer.height) {
+				break;
+			}
 		}
 
-		this.approval.height = Math.min(this.renderer.height, 8 + bodyRows + (this.renderer.width < 50 ? 2 : 0));
+		this.approval.height = Math.max(1, Math.min(this.renderer.height - 1,
+			7 + bodyRows + (this.columns < 45 ? 2 : 0)));
 	}
 }
 
