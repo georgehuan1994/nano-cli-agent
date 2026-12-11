@@ -516,6 +516,6 @@ PowerShell 的 `FullLanguage` 允许完整语言功能，`ConstrainedLanguage` �
 | 怎样替换 Ink？ | 保留或扩展 Ink、用 Rust Ratatui 写薄前端、用 OpenTUI 保留 TypeScript。 | 选 OpenTUI Core 与 node-pty，现有 TypeScript 代码和界面可共用同一个 Node 运行时。开发时由 pnpm 安装项目级 Node 26，交互入口开启 FFI。 [OpenTUI 运行时支持](https://opentui.com/docs/getting-started/runtime-support/) |
 | 受限模式也开放 PTY 吗？ | 两种权限模式都接 PTY，或先验证本机权限模式的 ConPTY。 | 首版在本机权限模式开放 PTY，默认受限模式先提供可续接管道。受限 PTY 要额外验证受限令牌、终端启动方式和后代进程回收的组合。 |
 
-交互入口通过执行会话注册结构化文件工具、真实 Shell 工具 `execCommand`、`runCode` 和作业管理工具。Linux 隔离环境不可用时仍可使用聊天和只读文件工具。 [当前工具注册表](../src/agent/tools/registry.ts) · [平台权限与依赖](../README.md#工作区与宿主授权)
+交互入口通过执行会话注册结构化文件工具、真实 Shell 工具 `execCommand`、`runCode` 和作业管理工具。Linux 隔离环境不可用时仍可使用聊天和只读文件工具。 [当前工具注册表](../src/agent/tools/registry.ts) · [平台权限与依赖](usage.md#工作区与宿主授权)
 
-单轮 `shell-tools` 复用生产工具的参数声明，检查模型能否在 Shell、结构化文件工具和直接回答之间正确选择。多轮 `agent-multiturn` 复用执行工具，在内存工作区模拟文件操作和命令，记录操作顺序、调用效率、禁用工具命中情况和回复评分。历史用例中的 `runCommand` 记录仍可回放。真实写入、权限审批、PTY 和进程回收由平台集成测试验证。 [评估与追踪](../README.md#评估与追踪) · [分阶段实施方案](nca-coding-agent-implementation-plan.md)
+单轮 `shell-tools` 复用生产工具的参数声明，检查模型能否在 Shell、结构化文件工具和直接回答之间正确选择。多轮 `agent-multiturn` 复用执行工具，在内存工作区模拟文件操作和命令，记录操作顺序、调用效率、禁用工具命中情况和回复评分。历史用例中的 `runCommand` 记录仍可回放。真实写入、权限审批、PTY 和进程回收由平台集成测试验证。 [评估与追踪](development.md#评估与追踪) · [分阶段实施方案](nca-coding-agent-implementation-plan.md)
