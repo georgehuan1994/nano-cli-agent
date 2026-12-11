@@ -2,7 +2,7 @@
 
 ## 本地开发与调试
 
-项目使用 pnpm 11.25.0。可用 Node.js 22.13 及以上的 22.x 版本或 Node.js 24 及以上启动 pnpm。安装依赖后，项目脚本使用锁文件指定的 Node 26。交互入口要求 Node.js 26.4.0 或更新的 26.x，必要时会用同一个 Node 启用 FFI 后重启。
+项目使用 pnpm 11.25.0。可用 Node.js 22.13 及以上的 22.x 版本或 Node.js 24 及以上启动 pnpm。`pnpm build`、`pnpm release` 和 `pnpm build:install` 沿用启动 pnpm 的 Node。安装依赖后，交互、测试和随包运行使用项目锁定的 Node 26。交互入口要求 Node.js 26.4.0 或更新的 26.x，必要时会用同一个 Node 启用 FFI 后重启。
 
 在仓库根目录按示例准备 `.env`，或在终端直接设置网关变量。 [配置示例](../.env.example)
 
@@ -28,6 +28,8 @@ Linux 的原生构建需要 C 编译器和 Linux 开发头文件。Windows x64 �
 ## 构建、发布与验收
 
 安装依赖后，在对应的 x64 平台运行 `pnpm release` 生成安装包，产物写入 `release/`。运行 `pnpm build:install` 可直接从当前源码为当前用户安装或升级 `nca`。
+
+Windows 构建沿用启动 pnpm 的 Node 执行清理与编译，仓库内的 Node 硬链接即使带有 Low 完整性标签，也能正常构建。发布包仍包含项目锁定的 Node 26。
 
 | 平台 | 构建和安装条件 |
 | --- | --- |
