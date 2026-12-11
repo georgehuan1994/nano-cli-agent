@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -156,6 +156,27 @@ function handleRequest(request: IncomingMessage, response: ServerResponse): void
 }
 
 /**
+ * 在独立用户目录中配置回环网关
+ * @param profile 真实终端进程使用的用户目录
+ * @param port 回环模拟服务端口
+ */
+function writeFixtureSettings(profile: string, port: number): void {
+	const directory: string = join(profile, ".nano-cli-agent");
+	mkdirSync(directory, { recursive: true });
+	writeFileSync(join(directory, "settings.json"), JSON.stringify({
+		schemaVersion: 2,
+		defaultProfile: fixtureModel,
+		providers: {
+			fixture: {
+				name: "Fixture", type: "openai-compatible", apiType: "chat-completions",
+				baseURL: `http://127.0.0.1:${String(port)}/v1`, apiKey: "local-fixture",
+				models: { [fixtureModel]: { id: fixtureModel, name: fixtureModel, toolCalling: true } },
+			},
+		},
+	}));
+}
+
+/**
  * 选择仓库源码或 Windows 安装生成的实际 npm 命令
  * @param workspace CLI 启动目录
  * @param scratch 工作区外的临时文件目录
@@ -167,12 +188,10 @@ function invocation(
 	workspace: string, scratch: string, port: number, bin?: string, ...args: readonly string[]
 ): IWindowsInvocation {
 	const profile: string = join(scratch, "profile");
-	mkdirSync(profile, { recursive: true });
+	writeFixtureSettings(profile, port);
 	const env: Record<string, string> = {
 		...windowsChildEnvironment(workspace, scratch),
 		USERPROFILE: profile,
-		OPENAI_BASE_URL: `http://127.0.0.1:${String(port)}/v1`,
-		OPENAI_API_KEY: "local-fixture", OPENAI_MODEL: fixtureModel,
 	};
 	if (bin === undefined) {
 		return {
@@ -726,6 +745,7 @@ async function projectRulesConpty(): Promise<void> {
 		assert.ok(port !== undefined);
 		const launch: IWindowsInvocation = invocation(workspace, scratch, port);
 		// 让欢迎页使用真实的主目录缩写，状态面板仍核对完整执行目录
+		writeFixtureSettings(scratch, port);
 		active = await startConpty({ ...launch, env: { ...launch.env, USERPROFILE: scratch } });
 		await active.waitFor("Ask nca", 0, 20_000);
 		await active.waitFor("Nano CLI Agent");
@@ -1036,7 +1056,8 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		const statusStart: number = active.offset();
 		await active.press("/status\r");
 		await active.waitFor("Session status", statusStart);
-		await active.waitFor(id, statusStart);
+		// 终端可复用会话 ID 开头已有的字符，完整 ID 已由恢复的事件日志验证
+		await active.waitFor(id.slice(-12), statusStart);
 		const closeStatus: number = active.offset();
 		await active.press("\u001b");
 		// 已恢复会话的命令结算或中断提示会占用快捷键提示所在位置
@@ -1231,8 +1252,10 @@ async function planConpty(): Promise<void> {
 		await active.waitFor("›", approvalSelection);
 		await active.press("\r");
 		await active.waitFor("› 3. No, and tell nca");
+		const implementationStart: number = active.offset();
 		await active.press("\r");
-		await active.waitFor("m3-implementation-denied");
+		// ConPTY 的差分帧可复用屏幕上的部分字符，完整答复由落盘事件核对
+		await active.waitFor("m3-implementation-", implementationStart);
 		await waitForCompletedTurn(stateRoot, "m3-implementation-denied");
 		await exitConpty(active);
 

@@ -21,7 +21,7 @@ async function persistsWindowSize(): Promise<void> {
 	const directory: string = await realpath(await mkdtemp(join(tmpdir(), "nca-window-size-")));
 	try {
 		const config: string = join(directory, ".nano-cli-agent");
-		const path: string = join(config, "window.json");
+		const path: string = join(config, "settings.json");
 		const defaults: ITerminalWindowSize = { columns: 80, rows: 23 };
 		const custom: ITerminalWindowSize = { columns: 110, rows: 34 };
 		const settings: TerminalWindowSettings = new TerminalWindowSettings(path);
@@ -29,26 +29,27 @@ async function persistsWindowSize(): Promise<void> {
 		await settings.reset();
 		await settings.save(custom);
 		assert.deepEqual(await new TerminalWindowSettings(path).read(), custom);
-		assert.deepEqual(await readdir(config), ["window.json"]);
+		assert.deepEqual(await readdir(config), ["settings.json"]);
 
-		const profilePath: string = join(config, "config.json");
-		await writeFile(profilePath, "{\"defaultProfile\":\"primary\"}\n", "utf8");
 		const invalidSettings: readonly string[] = [
-			"{", "null", "{\"columns\":100}", "{\"columns\":\"100\",\"rows\":30}", "{\"columns\":100,\"rows\":0}",
+			"{", "null", "{\"window\":{\"columns\":100}}", "{\"window\":{\"columns\":100,\"rows\":0}}",
 		];
 		for (const malformed of invalidSettings) {
 			await writeFile(path, malformed, "utf8");
 			assert.deepEqual(await settings.read(), defaults);
+			await assert.rejects(settings.save(custom), /settings\.json/u);
+			assert.equal(await readFile(path, "utf8"), malformed);
 		}
 
+		await writeFile(path, "{\"defaultProfile\":\"primary\"}\n", "utf8");
 		await settings.save(custom);
 		await settings.save({ columns: 120, rows: 36 });
 		await assert.rejects(settings.save({ columns: -5, rows: 36 }), RangeError);
 		assert.deepEqual(await new TerminalWindowSettings(path).read(), { columns: 120, rows: 36 });
 		await settings.reset();
 		assert.deepEqual(await new TerminalWindowSettings(path).read(), defaults);
-		assert.deepEqual(await readdir(config), ["config.json"]);
-		assert.equal(await readFile(profilePath, "utf8"), "{\"defaultProfile\":\"primary\"}\n");
+		assert.deepEqual(await readdir(config), ["settings.json"]);
+		assert.equal(await readFile(path, "utf8"), "{\n\t\"defaultProfile\": \"primary\",\n\t\"schemaVersion\": 2\n}\n");
 	} finally {
 		if (await realpath(directory) === directory) {
 			await rm(directory, { recursive: true, force: true, maxRetries: 3 });

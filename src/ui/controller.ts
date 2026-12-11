@@ -25,11 +25,14 @@ import {
 	DEFAULT_TERMINAL_WINDOW_SIZE, type ITerminalWindowSize, MAX_TERMINAL_WINDOW_DIMENSION, parseTerminalWindowSize,
 	type TerminalWindowSettings,
 } from "../terminalWindowSettings.js";
-import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
+import type { IOpenAIConfig, ITokenUsageInfo, TReasoningEffort } from "../types.js";
 import { ApprovalBroker, displayText, type IApprovalView, type TApprovalDecision } from "./approvals.js";
+import { CatalogSettings, type ICatalogPage } from "./catalogSettings.js";
 import { appendInputHistory, deduplicateInputHistory, readInputHistory } from "./inputHistory.js";
+import { openUserSettingsInEditor } from "./settingsEditor.js";
 import type { ITerminalChoice } from "./terminalChoice.js";
 import { parseTerminalCommand, type TTerminalAction } from "./terminalCommands.js";
+import type { ISettingsItem } from "./terminalSettings.js";
 
 export interface ITextMessage {
 	/** 会话内用于显示和导航的唯一消息序号 */
@@ -88,7 +91,7 @@ export interface ITerminalState {
 	readonly reasoningEffort?: IOpenAIConfig["reasoningEffort"];
 	/** 是否配置了网关 API Key，不代表已经验证连接 */
 	readonly gatewayConfigured?: boolean;
-	/** 是否配置了独立的 DeepSeek 搜索凭据 */
+	/** 当前轮次的模型是否启用了提供商网页搜索 */
 	readonly searchAvailable?: boolean;
 	/** 执行会话固定的实际工作目录 */
 	readonly workspaceRoot: string;
@@ -163,6 +166,17 @@ type TCollaborationAction = Extract<TTerminalAction, "plan" | "model" | "setting
 interface ILocalChoice extends ITerminalChoice {
 	/** 用户确认选项或提交编辑内容时执行的本地操作 */
 	readonly pick?: (index: number, answer?: string) => void | Promise<void>;
+	/** 按 Esc 后返回上一级设置页面 */
+	readonly back?: () => void;
+}
+
+type TModelPickerTarget = "session" | "default";
+
+interface IModelPickerItem {
+	/** 用户设置中的稳定模型名称 */
+	readonly name: string;
+	/** 用于展示的模型与网关信息 */
+	readonly model: IModelSelection;
 }
 
 interface IActiveView {
@@ -213,7 +227,7 @@ const approvalLabels: Readonly<Record<TApprovalDecision, string>> = {
 
 const modelSources: Readonly<Record<IModelSelection["source"], string>> = {
 	session: "当前会话", argument: "--profile", environment: "NCA_PROFILE", project: "项目默认",
-	user: "用户默认", dotenv: ".env / 进程环境",
+	user: "用户设置", fixed: "启动配置",
 };
 
 /**
@@ -222,17 +236,70 @@ const modelSources: Readonly<Record<IModelSelection["source"], string>> = {
  */
 function describeModel(selection: IModelSelection): string {
 	const config: IOpenAIConfig | undefined = selection.config;
-	const source: string = `${selection.name ?? ".env"} · ${modelSources[selection.source]}`;
+	const source: string = modelSources[selection.source];
 	if (config === undefined) {
-		return `${source}\n${selection.error ?? "缺少模型配置"}`;
+		return [selection.provider, selection.modelName, `${source} · ${selection.error ?? "缺少模型配置"}`]
+			.filter(Boolean).join("\n");
 	}
 
-	return [source, ...(selection.sourcePath === undefined ? [] : [selection.sourcePath]),
-		`端点 ${config.baseURL}`, `模型 ${config.modelName}`, "能力 · 工具调用",
+	return [`模型 ${config.modelName}${selection.provider === undefined ? "" : ` · ${selection.provider}`}`,
+		`端点 ${config.baseURL}`,
 		`推理档位 ${config.reasoningEffort ?? "网关默认"}`,
 		`上下文 ${config.contextWindow === undefined ? "未配置" : String(config.contextWindow)}`,
-		`模型凭据 ${selection.apiKeyEnv ?? "OPENAI_API_KEY"} · ${config.apiKey.trim() === "" ? "未配置" : "已配置"}`,
+		`网关凭据 ${config.apiKey.trim() === "" ? "未配置" : "已配置"} · ${source}`,
+		...(selection.sourcePath === undefined ? [] : [selection.sourcePath]),
 	].join("\n");
+}
+
+/**
+ * 将模型选择变成简短标签，缺少凭据时仍可辨认模型
+ * @param selection 已解析的模型信息
+ */
+function modelLabel(selection: IModelSelection): string {
+	const name: string = selection.label ?? selection.name ?? selection.modelName ?? selection.config?.modelName ?? "待配置";
+	const effort: string | undefined = selection.reasoningEffort ?? selection.config?.reasoningEffort;
+	return effort === undefined ? name : `${name} · ${effort}`;
+}
+
+/**
+ * 用公开的模型状态提示正确的凭据配置入口
+ * @param selection 下一轮请求使用的模型
+ */
+function modelError(selection: IModelSelection): string | undefined {
+	return selection.credentialState === "missing" || selection.credentialState === "invalid"
+		? `请在 /settings › 提供商与模型 › ${selection.provider ?? "当前网关"} › 编辑网关 中配置 API Key。`
+		: selection.error;
+}
+
+/**
+ * 用相同的口径报告模型原生网页搜索状态
+ * @param selection 当前轮次或下一轮的模型
+ */
+function modelSearchStatus(selection: IModelSelection): string {
+	if (selection.config?.webSearch === true) {
+		return "可用";
+	}
+
+	if (selection.config === undefined) {
+		return "模型不可用";
+	}
+
+	return selection.searchSupported === true ? "已关闭" : "此模型不支持原生搜索";
+}
+
+/**
+ * 按提供商和模型名称排列，确保同一个网关的模型相邻
+ * @param left 用于比较的第一个模型
+ * @param right 用于比较的第二个模型
+ */
+function comparePickerModels(left: IModelPickerItem, right: IModelPickerItem): number {
+	const providerOrder: number = (left.model.provider ?? "").localeCompare(right.model.provider ?? "");
+	if (providerOrder !== 0) {
+		return providerOrder;
+	}
+
+	const modelOrder: number = (left.model.label ?? left.name).localeCompare(right.model.label ?? right.name);
+	return modelOrder === 0 ? left.name.localeCompare(right.name) : modelOrder;
 }
 
 /**
@@ -387,9 +454,11 @@ export class TerminalController {
 	#lastRevocation: string | undefined;
 	#lastApproval: TApprovalDecision | undefined;
 	#choice: ILocalChoice | undefined;
+	#pendingChoice: string | undefined;
 	#nextChoice: number = 0;
 	#dismissedPlan: string | undefined;
 	#profileOverride: string | undefined;
+	#effortOverride: TReasoningEffort | undefined;
 	#modelRevision: number = 0;
 	#activeModel: IModelSelection | undefined;
 	#usageModel: IModelSelection | undefined;
@@ -457,7 +526,17 @@ export class TerminalController {
 	 * @param id 已显示的操作标识
 	 */
 	public dismissChoice(id: string): void {
+		if (this.#pendingChoice === id) {
+			return;
+		}
+
 		if (this.#choice?.id === id) {
+			const back: ILocalChoice["back"] = this.#choice.back;
+			if (back !== undefined) {
+				back();
+				return;
+			}
+
 			this.#choice = undefined;
 		} else if (this.#planChoice(this.#runtime.plan)?.id === id) {
 			this.#dismissedPlan = id;
@@ -477,7 +556,12 @@ export class TerminalController {
 		const runtime: SessionRuntime = this.#runtime;
 		const current: ITerminalChoice | undefined = local ?? this.#planChoice(runtime.plan);
 		if (current?.id !== id || current.options[index] === undefined || this.#isExiting() ||
-			this.#transition !== undefined || this.#approvals.active !== undefined) {
+			this.#transition !== undefined || this.#approvals.active !== undefined || this.#pendingChoice === id) {
+			return;
+		}
+
+		if (local?.menu !== undefined) {
+			await this.#chooseSettings(local, index, answer);
 			return;
 		}
 
@@ -492,6 +576,31 @@ export class TerminalController {
 			}
 		} catch (error) {
 			this.#reportSessionError(error);
+		}
+	}
+
+	/**
+	 * 保持页面对齐，等待文件操作完成后再切换页面或显示错误
+	 * @param choice 已由用户确认的设置页面
+	 * @param index 用户确认的原始列表索引
+	 * @param answer 正在编辑的设置值
+	 */
+	async #chooseSettings(choice: ILocalChoice, index: number, answer?: string): Promise<void> {
+		this.#pendingChoice = choice.id;
+		try {
+			await choice.pick?.(index, answer);
+		} catch (error) {
+			if (choice === this.#choice) {
+				this.#publishSettings({ ...choice, menu: {
+					...choice.menu, selected: index,
+					...(answer === undefined || choice.menu?.secretInput === true ? {} : { editValue: answer }),
+					notice: error instanceof Error ? error.message : "无法更新设置。",
+				} });
+			}
+		} finally {
+			if (this.#pendingChoice === choice.id) {
+				this.#pendingChoice = undefined;
+			}
 		}
 	}
 
@@ -549,10 +658,10 @@ export class TerminalController {
 			messages: this.#messages,
 			liveTools: this.#active === undefined ? [] : [...this.#active.tools.values()],
 			streamingText: this.#active === undefined ? undefined : safeText(this.#active.text),
-			model: safeText(model?.modelName ?? "待配置"),
-			...(model === undefined ? {} : { reasoningEffort: model.reasoningEffort }),
+			model: safeText(model?.modelName ?? shown.modelName ?? "待配置"),
+			reasoningEffort: shown.reasoningEffort ?? model?.reasoningEffort,
 			gatewayConfigured: (model?.apiKey.trim() ?? "") !== "",
-			searchAvailable: this.#profiles?.hasSearch ?? model?.searchApiKey !== undefined,
+			searchAvailable: model?.webSearch === true,
 			workspaceRoot: safeText(this.#workspaceRoot),
 			gitWorkspace: this.#gitWorkspace,
 			projectInstructions: safeText(this.#runtime.projectInstructions),
@@ -574,10 +683,20 @@ export class TerminalController {
 			reviewRunning: this.#runtime.reviewRunning,
 			planning: plan.active,
 			planBlocked: plan.question !== undefined || plan.answer !== undefined || plan.proposal !== undefined,
-			modelError: nextModel.error,
-			choice: this.#choice ?? this.#planChoice(plan),
+			modelError: modelError(nextModel),
+			choice: this.#choiceView() ?? this.#planChoice(plan),
 			failedDraft: this.#failedDraft,
 		};
+	}
+
+	/** 只发布可渲染的设置数据，操作回调及草稿由控制器保管 */
+	#choiceView(): ITerminalChoice | undefined {
+		const choice: ILocalChoice | undefined = this.#choice;
+		return choice === undefined ? undefined : { id: choice.id, title: choice.title, options: choice.options,
+			...(choice.text === undefined ? {} : { text: choice.text }),
+			...(choice.menu === undefined ? {} : { menu: choice.menu }),
+			...(choice.freeTextIndex === undefined ? {} : { freeTextIndex: choice.freeTextIndex }),
+			...(choice.freeTextPlaceholder === undefined ? {} : { freeTextPlaceholder: choice.freeTextPlaceholder }) };
 	}
 
 	/**
@@ -908,9 +1027,19 @@ export class TerminalController {
 	/** 解析本轮启动时应使用的 profile，旧调用者仍可传入固定配置 */
 	#modelSelection(): IModelSelection {
 		const name: string | undefined = this.#runtime.preferences.profile ?? this.#profileOverride;
-		return this.#profiles?.resolve(name) ?? {
-			source: "dotenv", ...(this.#fixedConfig === undefined ? {} : { config: this.#fixedConfig }),
+		const effort: TReasoningEffort | "" | undefined = this.#runtime.preferences.reasoningEffort ?? this.#effortOverride;
+		return this.#profiles?.resolve(name, effort === "" ? undefined : effort) ?? {
+			source: "fixed", ...(this.#fixedConfig === undefined ? {} : { config: this.#fixedConfig }),
 		};
+	}
+
+	/**
+	 * 用新的确认编号发布设置页面
+	 * @param choice 设置页面内容及用户动作
+	 */
+	#publishSettings(choice: Omit<ILocalChoice, "id">): void {
+		this.#choice = { ...choice, id: `local-${String(this.#nextChoice++)}` };
+		this.#notify();
 	}
 
 	/**
@@ -1026,7 +1155,7 @@ export class TerminalController {
 
 					break;
 				case "settings":
-					await this.#showSettings();
+					this.#showSettings();
 					break;
 				case "projects":
 					await this.#openProjects();
@@ -1076,151 +1205,484 @@ export class TerminalController {
 		this.#notify();
 	}
 
-	/** 打开用户配置中的命名模型列表 */
-	#openModels(): void {
-		const names: readonly string[] = this.#profiles?.list() ?? [];
-		const hasOverride: boolean = this.#runtime.preferences.profile !== undefined || this.#profileOverride !== undefined;
-		if (names.length === 0 && !hasOverride) {
-			this.#showInformation("模型 profile", "尚未配置命名 profile。用 /settings 查看当前来源。");
-			return;
-		}
-
-		/**
-		 * 把选中的已配置名称交给正常模型切换入口
-		 * @param index 用户选择的列表位置
-		 */
-		function pick(this: TerminalController, index: number): void {
-			const name: string | undefined = names[index];
-			if (name !== undefined) {
-				this.#selectModel(name);
-			} else if (hasOverride) {
-				this.#setModelOverride(undefined);
+	/**
+	 * 打开可筛选的模型列表，从当前模型开始浏览
+	 * @param fromSettings 是否从设置首页进入
+	 * @param target 将选择保存到当前会话或用户设置
+	 * @param selected 从推理档位返回时应高亮的原列表索引
+	 */
+	#openModels(fromSettings: boolean = false, target: TModelPickerTarget = "session", selected?: number): void {
+		const profiles: ModelProfiles | undefined = this.#profiles;
+		const next: IModelSelection = this.#modelSelection();
+		const hasOverride: boolean = target === "session" && next.source === "session";
+		const models: IModelPickerItem[] = [];
+		if (profiles !== undefined) {
+			for (const name of profiles.list()) {
+				models.push({ name, model: profiles.select(name) });
 			}
 		}
 
-		this.#choice = {
-			id: `local-${String(this.#nextChoice++)}`, title: "模型 profile", pick: pick.bind(this),
-			options: hasOverride ? [...names, "使用启动配置"] : names,
-		};
-		this.#notify();
+		models.sort(comparePickerModels);
+		const names: string[] = [];
+		const labels: string[] = [];
+		const items: ISettingsItem[] = [];
+		for (const { name, model } of models) {
+			const status: string[] = [];
+			if (next.name === name) {
+				status.push("下一轮");
+			}
+
+			if (model.config === undefined) {
+				status.push(model.selectable === true ? "需配置网关 API Key" : "不可用");
+			}
+
+			names.push(name);
+			labels.push(model.label ?? name);
+			items.push({ value: [model.provider ?? "自定义", ...status].join(" · "),
+				detail: describeModel(model), keywords: `${name} ${model.modelName ?? model.config?.modelName ?? ""}` });
+		}
+
+		if (hasOverride) {
+			labels.push("使用启动配置");
+			items.push({ detail: "清除当前会话的显式模型和推理档位选择。" });
+		}
+
+		if (labels.length === 0) {
+			labels.push("查看配置文件");
+			items.push({ detail: next.error ?? "请在配置文件中添加提供商及模型后重新载入。" });
+		}
+
+		/**
+		 * 先选择模型，再按支持的档位决定是否请求推理强度
+		 * @param index 模型列表中被确认的原始索引
+		 */
+		async function pick(this: TerminalController, index: number): Promise<void> {
+			const name: string | undefined = names[index];
+			if (name === undefined) {
+				if (hasOverride) {
+					await this.#applyPickerModel(fromSettings, target, undefined);
+				} else {
+					this.#showConfiguration(undefined, this.#openModels.bind(this, fromSettings, target));
+				}
+
+				return;
+			}
+
+			const selection: IModelSelection = this.#requireModel(name);
+			const efforts: readonly TReasoningEffort[] = selection.reasoningEfforts ?? [];
+			if (efforts.length === 0) {
+				await this.#chooseModelScope(fromSettings, target, name, undefined,
+					this.#openModels.bind(this, fromSettings, target, index));
+			} else {
+				this.#pickEffort(fromSettings, target, name, selection, efforts, index);
+			}
+		}
+
+		this.#publishSettings({
+			title: target === "default" ? "设置 › 默认模型" : fromSettings ? "设置 › 会话模型" : "选择模型",
+			text: target === "default" ? "保存到用户设置，用于没有更高优先级设置的会话。"
+				: `下一轮 · ${modelLabel(next)}`,
+			options: labels, menu: { items, selected: selected ?? (next.name === undefined ? 0 : names.indexOf(next.name)),
+				filterable: names.length > 0, back: fromSettings },
+			...(fromSettings ? { back: this.#showSettings.bind(this) } : {}), pick: pick.bind(this),
+		});
 	}
 
 	/**
-	 * 保存下一轮的显式选择，空白会话延迟到首轮落盘
-	 * @param name 用户配置中的 profile 名称
+	 * 只为所选模型提供该模型声明支持的推理档位
+	 * @param fromSettings 是否从设置首页进入模型列表
+	 * @param target 将选择保存到当前会话或用户设置
+	 * @param name 模型在配置中的唯一名称
+	 * @param selection 已核验的模型配置及显示信息
+	 * @param efforts 模型支持的推理强度
+	 * @param previousIndex 返回模型列表时高亮的索引
 	 */
-	#selectModel(name: string): void {
-		const selected: IModelSelection | undefined = this.#profiles?.select(name);
-		if (selected?.config === undefined) {
-			throw new Error(selected?.error ?? "未配置可供选择的模型 profile。");
+	#pickEffort(
+		fromSettings: boolean, target: TModelPickerTarget, name: string, selection: IModelSelection,
+		efforts: readonly TReasoningEffort[], previousIndex: number,
+	): void {
+		const configured: TReasoningEffort | undefined = selection.reasoningEffort ?? selection.config?.reasoningEffort;
+		const next: IModelSelection = this.#modelSelection();
+		const current: TReasoningEffort | undefined = target === "session" && next.name === name
+			? next.reasoningEffort ?? next.config?.reasoningEffort : configured;
+		const selected: number = current === undefined || current === configured ? 0 : efforts.indexOf(current) + 1;
+		/**
+		 * 确认完成后成对保存模型与档位
+		 * @param index 选择列表中的档位索引，首项为模型配置值
+		 */
+		function pick(this: TerminalController, index: number): Promise<void> {
+			return this.#chooseModelScope(fromSettings, target, name, efforts[index - 1],
+				this.#pickEffort.bind(this, fromSettings, target, name, selection, efforts, previousIndex));
 		}
 
+		this.#publishSettings({ title: `${selection.label ?? name} › 推理档位`,
+			options: ["使用模型配置", ...efforts], menu: { selected, back: true, items: [{ value: configured ?? "网关默认" }] },
+			back: this.#openModels.bind(this, fromSettings, target, previousIndex), pick: pick.bind(this) });
+	}
+
+	/**
+	 * 确认模型应用范围，设置首页的默认模型入口直接保存用户配置
+	 * @param fromSettings 是否从设置首页进入
+	 * @param target 模型选择器的原始入口
+	 * @param name 用户选择的模型
+	 * @param effort 用户选择的推理档位
+	 * @param back 返回修改模型或档位的动作
+	 */
+	async #chooseModelScope(
+		fromSettings: boolean, target: TModelPickerTarget, name: string, effort: TReasoningEffort | undefined,
+		back: () => void,
+	): Promise<void> {
+		if (target === "default") {
+			await this.#applyPickerModel(fromSettings, target, name, effort);
+			return;
+		}
+
+		const selected: IModelSelection = this.#requireModel(name, effort);
+		/**
+		 * 保存所选的应用范围
+		 * @param index 仅此会话或同时保存为用户默认
+		 */
+		function pick(this: TerminalController, index: number): Promise<void> {
+			return this.#applyPickerModel(fromSettings, index === 0 ? "session" : "both", name, effort);
+		}
+
+		this.#publishSettings({ title: "模型应用范围", text: modelLabel(selected),
+			options: ["仅此会话", "此会话和用户默认"], menu: { back: true, items: [
+				{ detail: "从下一轮起使用，恢复此会话时保留选择。" },
+				{ detail: "从下一轮起使用，同时保存为新会话的用户默认模型。" },
+			] }, back, pick: pick.bind(this) });
+	}
+
+	/**
+	 * 校验模型及指定的档位可选，允许随后再配置 API Key
+	 * @param name 用户设置中的模型名称
+	 * @param effort 用户指定的推理档位
+	 */
+	#requireModel(name: string, effort?: TReasoningEffort): IModelSelection {
+		const selected: IModelSelection | undefined = this.#profiles?.select(name, effort);
+		if (selected?.config === undefined && selected?.selectable !== true) {
+			throw new Error(selected?.error ?? "请在设置中添加模型配置。");
+		}
+
+		return selected;
+	}
+
+	/**
+	 * 保存选择，活动轮次继续使用自己的快照
+	 * @param fromSettings 是否在保存后返回设置首页
+	 * @param target 保存到当前会话、用户设置或两者
+	 * @param name 模型名称，省略时清除会话覆盖
+	 * @param effort 用户选择的推理档位
+	 */
+	async #applyPickerModel(
+		fromSettings: boolean, target: TModelPickerTarget | "both", name: string | undefined, effort?: TReasoningEffort,
+	): Promise<void> {
+		const choice: ILocalChoice | undefined = this.#choice;
+		if (target !== "default" && this.#runtime.readOnly) {
+			throw new Error("当前会话只能查看，无法保存会话设置。");
+		}
+
+		if (target !== "session" && name !== undefined) {
+			await this.#profiles?.saveDefault(name, effort);
+			this.#modelRevision++;
+			if (choice !== this.#choice || this.#transition !== undefined || this.#isExiting()) {
+				return;
+			}
+
+			if (target === "default") {
+				this.#showSettings("已保存用户默认模型。");
+				return;
+			}
+		}
+
+		if (name !== undefined) {
+			this.#requireModel(name, effort);
+		}
+
+		this.#setModelOverride(name, effort);
+		if (target === "both") {
+			this.#sessionNotice = `${this.#sessionNotice ?? ""}已保存为用户默认。`;
+		}
+
+		if (fromSettings) {
+			this.#showSettings(this.#sessionNotice);
+		} else {
+			this.#choice = undefined;
+			this.#notify();
+		}
+	}
+
+	/**
+	 * 为命令行形式的 /model 应用已核验的模型默认档位
+	 * @param name 用户配置中的模型名称
+	 */
+	#selectModel(name: string): void {
+		this.#requireModel(name);
 		this.#setModelOverride(name);
 	}
 
 	/**
-	 * 按同一条会话偏好路径记录下一轮模型或恢复启动选择
-	 * @param name 显式选择的名称，省略时按启动优先级解析
+	 * 空白会话的选择延迟到首轮落盘，已开始的会话立即记录
+	 * @param name 显式选择的名称，省略时恢复启动优先级
+	 * @param effort 显式推理档位，省略时使用模型配置
 	 */
-	#setModelOverride(name: string | undefined): void {
+	#setModelOverride(name: string | undefined, effort?: TReasoningEffort): void {
 		if (this.#runtime.sessionId === undefined) {
 			this.#profileOverride = name;
+			this.#effortOverride = effort;
 		} else {
-			this.#runtime.updatePreferences({ profile: name ?? "" });
+			this.#runtime.updatePreferences({ profile: name ?? "", reasoningEffort: effort ?? "" });
 		}
 
 		this.#modelRevision++;
-		this.#sessionNotice = name === undefined ? "下一轮将按启动配置选择模型。" : `模型 profile ${name} 将用于下一轮。`;
+		this.#sessionNotice = name === undefined ? "下一轮将按启动配置选择模型。"
+			: `下一轮模型已切换为 ${modelLabel(this.#modelSelection())}。`;
 		this.#notify();
 	}
 
 	/**
-	 * 展示模型与搜索配置，并提供独立窗口尺寸设置
-	 * @param validation 用户上次尝试提交无效尺寸时的提示
+	 * 显示设置首页，用具体的操作入口与状态代替配置长文
+	 * @param notice 最近完成的设置操作反馈
 	 */
-	async #showSettings(validation?: string): Promise<void> {
-		const runtime: SessionRuntime = this.#runtime;
-		const previous: ILocalChoice | undefined = this.#choice;
-		const windowSettings: TerminalWindowSettings | undefined = this.#windowSettings;
-		const defaults: ITerminalWindowSize = DEFAULT_TERMINAL_WINDOW_SIZE;
-		let size: ITerminalWindowSize = defaults;
-		let readFailed: boolean = false;
-		if (windowSettings !== undefined) {
-			try {
-				size = await windowSettings.read();
-			} catch {
-				// 启动器读取失败时使用默认值，其他配置仍可浏览
-				readFailed = true;
-			}
-		}
-
-		if (runtime !== this.#runtime || previous !== this.#choice || this.#transition !== undefined || this.#isExiting()) {
-			return;
-		}
-
+	#showSettings(notice?: string): void {
 		const next: IModelSelection = this.#modelSelection();
 		const active: IModelSelection | undefined = this.#activeModel;
-		const details: string[] = ["生效配置", describeModel(active ?? next)];
-		if (active !== undefined && active.name !== next.name) {
-			details.push("", "下一轮", describeModel(next));
+		const options: string[] = ["会话模型"];
+		const items: ISettingsItem[] = [{ value: modelLabel(next), detail: describeModel(next) }];
+		const actions: (() => void | Promise<void>)[] = [this.#openModels.bind(this, true)];
+		if (this.#profiles !== undefined) {
+			options.push("默认模型", "提供商与模型", "网页搜索", "配置文件");
+			items.push(
+				{ value: "用户设置", detail: "选择新会话使用的用户默认模型及推理档位。" },
+				{ detail: "设置网关和共享 API Key，管理模型和 token 限制。" },
+				{ value: modelSearchStatus(next), detail: "查看模型能力并启用或停用提供商的原生网页搜索。" },
+				{ value: "settings.json", detail: this.#profiles.userPath },
+			);
+			actions.push(this.#openModels.bind(this, true, "default"), this.#showCatalog.bind(this),
+				this.#showSearchSettings.bind(this),
+				this.#showConfiguration.bind(this));
 		}
 
-		const search: boolean = this.#profiles?.hasSearch ?? next.config?.searchApiKey !== undefined;
-		details.push("", `网页搜索 ${search ? "已配置" : "未配置（DEEPSEEK_SEARCH_API_KEY）"}`);
-		if (windowSettings === undefined) {
-			this.#showInformation("设置", details.join("\n"));
-			return;
-		}
-
-		details.unshift(
-			`独立窗口 ${String(size.columns)} 列 × ${String(size.rows)} 行` +
-			`（默认 ${String(defaults.columns)} × ${String(defaults.rows)}）`,
-			"修改后从下次打开的独立窗口生效", "",
-		);
-		if (readFailed) {
-			details.unshift("无法读取独立窗口尺寸，开窗时使用默认值", "");
-		}
-
-		if (validation !== undefined) {
-			details.unshift(validation, "");
+		if (this.#windowSettings !== undefined) {
+			options.push("独立窗口");
+			items.push({ value: "下次打开时生效", detail: "调整 Windows 独立终端窗口的列数与行数。" });
+			actions.push(this.#openWindowSettings.bind(this));
 		}
 
 		/**
-		 * 应用尺寸设置并刷新面板，返回选项仅关闭面板
-		 * @param settings 本次操作写入的用户级窗口设置
-		 * @param index 用户选中的设置操作
-		 * @param answer 用户提交的列数和行数
+		 * 根据高亮的设置项打开对应页面
+		 * @param index 用户确认的设置入口
 		 */
-		async function pick(
-			this: TerminalController, settings: TerminalWindowSettings, index: number, answer?: string,
-		): Promise<void> {
-			if (index === 0) {
-				const entered: ITerminalWindowSize | undefined = parseTerminalWindowSize(answer ?? "");
-				if (entered === undefined) {
-					await this.#showSettings(`请输入列数 × 行数，两项均为 1–${String(MAX_TERMINAL_WINDOW_DIMENSION)} ` +
-						"的整数，例如 100x30");
-					return;
-				}
+		function pick(index: number): void | Promise<void> {
+			return actions[index]?.();
+		}
 
-				await settings.save(entered);
-			} else if (index === 1) {
-				await settings.reset();
-			} else {
-				return;
-			}
+		this.#publishSettings({
+			title: "设置", options, pick, menu: { items, notice },
+			text: active === undefined ? modelSources[next.source]
+				: `当前轮次 · ${modelLabel(active)}\n下一轮 · ${modelLabel(next)}`,
+		});
+	}
 
-			// 写入期间可能已打开其他面板，保留用户后续的选择
-			if (runtime === this.#runtime && this.#choice === undefined) {
-				await this.#showSettings();
+	/** 打开可编辑目录，晚到的写入结果不能覆盖后来打开的页面 */
+	#showCatalog(): void {
+		const profiles: ModelProfiles | undefined = this.#profiles;
+		if (profiles === undefined) {
+			return;
+		}
+
+		const parent: ILocalChoice | undefined = this.#choice;
+		let current: ICatalogPage | undefined;
+		/** 核验目录页面仍属于当前设置交互 */
+		function canNavigate(this: TerminalController): boolean {
+			return this.#profiles === profiles && this.#transition === undefined && !this.#isExiting() &&
+				(current === undefined ? this.#choice === parent : this.#choice?.pick === current.pick);
+		}
+
+		/**
+		 * 只用目录中的公开页面数据刷新界面
+		 * @param page 新页及用户操作
+		 */
+		function show(this: TerminalController, page: ICatalogPage): void {
+			if (canNavigate.call(this)) {
+				current = page;
+				this.#publishSettings(page);
 			}
 		}
 
-		this.#choice = {
-			id: `local-${String(this.#nextChoice++)}`, title: "设置", text: details.join("\n"),
-			options: ["修改独立窗口尺寸", "恢复默认尺寸", "返回"], freeTextIndex: 0,
-			freeTextPlaceholder: "列数 × 行数，例如 100x30", pick: pick.bind(this, windowSettings),
-		};
-		this.#notify();
+		/** 使异步准备中的旧模型输入不能发送到刚更新的网关 */
+		function changed(this: TerminalController): void {
+			this.#modelRevision++;
+		}
+
+		/** 从目录首页返回设置 */
+		function back(this: TerminalController): void {
+			if (canNavigate.call(this)) {
+				this.#showSettings();
+			}
+		}
+
+		new CatalogSettings(profiles, show.bind(this), changed.bind(this), back.bind(this)).open();
+	}
+
+	/**
+	 * 展示搜索是否可用及其用户级开关
+	 * @param notice 更新用户设置后的反馈
+	 */
+	#showSearchSettings(notice?: string): void {
+		const profiles: ModelProfiles | undefined = this.#profiles;
+		const next: IModelSelection = this.#modelSelection();
+		const enabled: boolean = profiles?.webSearchEnabled === true;
+		/** 保存搜索开关，下一轮按当前提供商重新计算可用性 */
+		async function toggle(this: TerminalController): Promise<void> {
+			const choice: ILocalChoice | undefined = this.#choice;
+			await profiles?.setWebSearch(!enabled);
+			this.#modelRevision++;
+			if (choice === this.#choice) {
+				this.#showSearchSettings("已保存，下一轮生效。");
+			}
+		}
+
+		this.#publishSettings({ title: "设置 › 网页搜索", text: `${modelLabel(next)} · ${modelSearchStatus(next)}`,
+			options: [enabled ? "关闭网页搜索" : "启用网页搜索"], menu: { back: true, notice,
+				items: [{ value: enabled ? "用户设置已开启" : "用户设置已关闭",
+					detail: "已开启时，仅支持原生搜索的模型可以联网，本设置从下一轮生效。" }] },
+			pick: toggle.bind(this), back: this.#showSettings.bind(this) });
+	}
+
+	/**
+	 * 明确配置路径，以及从示例初始化或在编辑后重新载入的入口
+	 * @param notice 初始化或重新载入的反馈
+	 * @param back 返回配置文件页面的上一级
+	 */
+	#showConfiguration(notice?: string, back: () => void = this.#showSettings.bind(this)): void {
+		const profiles: ModelProfiles | undefined = this.#profiles;
+		const next: IModelSelection = this.#modelSelection();
+		/**
+		 * 初始化或重新读入文件后刷新已准备的下一轮模型
+		 * @param index 被选择的配置操作
+		 */
+		async function pick(this: TerminalController, index: number): Promise<void> {
+			const choice: ILocalChoice | undefined = this.#choice;
+			if (index === 0 && profiles !== undefined) {
+				const opened: string = await openUserSettingsInEditor(profiles.userPath, this.#workspaceRoot);
+				if (choice === this.#choice) {
+					this.#showConfiguration(opened, back);
+				}
+
+				return;
+			}
+
+			try {
+				if (index === 1) {
+					await profiles?.reload();
+				} else {
+					await profiles?.createExample();
+				}
+			} finally {
+				this.#modelRevision++;
+			}
+
+			if (choice === this.#choice) {
+				this.#showConfiguration(index === 1 ? "已重新载入设置。" : "已生成示例，请编辑用户设置并重新载入。", back);
+			}
+		}
+
+		const paths: string = profiles === undefined ? "当前入口使用固定的启动配置。"
+			: `用户设置  ${profiles.userPath}\n项目设置  ${profiles.projectPath}`;
+		this.#publishSettings({ title: "设置 › 配置文件", text: next.error ?? "编辑文件后，重新载入方可更新当前会话。",
+			options: profiles === undefined ? [] : ["打开用户配置", "重新载入设置", "生成示例配置"],
+			menu: { back: true, notice, items: [{ detail: paths }, { detail: paths }, { detail: profiles?.userPath }] },
+			pick: pick.bind(this), back });
+	}
+
+	/** 读取下次启动的独立窗口尺寸，不阻塞设置首页 */
+	async #openWindowSettings(): Promise<void> {
+		const settings: TerminalWindowSettings | undefined = this.#windowSettings;
+		if (settings === undefined) {
+			return;
+		}
+
+		const choice: ILocalChoice | undefined = this.#choice;
+		let size: ITerminalWindowSize = DEFAULT_TERMINAL_WINDOW_SIZE;
+		let notice: string | undefined;
+		try {
+			size = await settings.read();
+		} catch {
+			// 与 Windows 启动器保持一致，读取失败时按默认尺寸显示
+			notice = "无法读取独立窗口尺寸，开窗时使用默认值。";
+		}
+
+		if (choice === this.#choice) {
+			this.#showWindowSettings(settings, size, notice);
+		}
+	}
+
+	/**
+	 * 显示下次独立开窗的尺寸，提供修改及恢复操作
+	 * @param settings 当前用户的独立窗口设置
+	 * @param size 下次开窗采用的列数与行数
+	 * @param notice 当前操作的反馈
+	 */
+	#showWindowSettings(settings: TerminalWindowSettings, size: ITerminalWindowSize, notice?: string): void {
+		const value: string = `${String(size.columns)} 列 × ${String(size.rows)} 行`;
+		const defaults: ITerminalWindowSize = DEFAULT_TERMINAL_WINDOW_SIZE;
+		/**
+		 * 打开专用编辑器或立即恢复默认值
+		 * @param index 用户确认的尺寸操作
+		 */
+		async function pick(this: TerminalController, index: number): Promise<void> {
+			if (index === 0) {
+				this.#editWindowSize(settings, size);
+				return;
+			}
+
+			const choice: ILocalChoice | undefined = this.#choice;
+			await settings.reset();
+			if (choice === this.#choice) {
+				this.#showWindowSettings(settings, defaults, "已恢复默认尺寸，下次打开独立窗口时生效。");
+			}
+		}
+
+		this.#publishSettings({ title: "设置 › 独立窗口", text: `下次打开独立窗口 · ${value}`,
+			options: ["修改独立窗口尺寸", "恢复默认尺寸"],
+			menu: { back: true, notice,
+				items: [undefined, { value: `${String(defaults.columns)} × ${String(defaults.rows)}` }] },
+			pick: pick.bind(this), back: this.#showSettings.bind(this) });
+	}
+
+	/**
+	 * 就地编辑尺寸，输入有误可保留原文并继续修改
+	 * @param settings 当前用户的独立窗口设置
+	 * @param size 编辑前的有效尺寸
+	 */
+	#editWindowSize(settings: TerminalWindowSettings, size: ITerminalWindowSize): void {
+		/**
+		 * 校验并保存列数与行数
+		 * @param index 专用编辑器固定使用首个操作索引
+		 * @param answer 输入的列数和行数
+		 */
+		async function save(this: TerminalController, index: number, answer?: string): Promise<void> {
+			if (index !== 0) {
+				return;
+			}
+
+			const parsed: ITerminalWindowSize | undefined = parseTerminalWindowSize(answer ?? "");
+			if (parsed === undefined) {
+				throw new Error(`请输入列数 × 行数，两项均为 1–${String(MAX_TERMINAL_WINDOW_DIMENSION)} 的整数。`);
+			}
+
+			const choice: ILocalChoice | undefined = this.#choice;
+			await settings.save(parsed);
+			if (choice === this.#choice) {
+				this.#showWindowSettings(settings, parsed, "已保存尺寸，下次打开独立窗口时生效。");
+			}
+		}
+
+		this.#publishSettings({ title: "设置 › 独立窗口 › 修改尺寸", text: "输入列数 × 行数，例如 100x30。",
+			options: ["保存尺寸"], freeTextIndex: 0, freeTextPlaceholder: "例如 100x30",
+			menu: { back: true, editValue: `${String(size.columns)}x${String(size.rows)}` },
+			pick: save.bind(this), back: this.#showWindowSettings.bind(this, settings, size) });
 	}
 
 	/** 从会话存储汇总最近执行根并打开选择器 */
@@ -1524,7 +1986,8 @@ export class TerminalController {
 		const journal: ISessionJournal = id === undefined ? await store.create(workspace) : await store.open(workspace, id);
 		if (id === undefined && this.#profileOverride !== undefined) {
 			try {
-				journal.append({ type: "session.preferences", preferences: { profile: this.#profileOverride } });
+				journal.append({ type: "session.preferences", preferences: { profile: this.#profileOverride,
+					...(this.#effortOverride === undefined ? {} : { reasoningEffort: this.#effortOverride }) } });
 			} catch (error) {
 				await journal.close();
 				throw error;
@@ -1556,6 +2019,7 @@ export class TerminalController {
 			this.#unsubscribe();
 			this.#runtime = replacement;
 			this.#profileOverride = undefined;
+			this.#effortOverride = undefined;
 			this.#activeModel = undefined;
 			this.#usageModel = undefined;
 			this.#failedDraft = undefined;

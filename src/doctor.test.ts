@@ -64,6 +64,12 @@ async function diagnoseGateway(context: TestContext): Promise<void> {
 	assert.equal(online.ok, false);
 	assert.match(formatDoctorResult(online), /\[故障\] 网关连通性 · HTTP 401/u);
 	assert.doesNotMatch(formatDoctorResult(online), /example response body|local-fixture-key/u);
+	await runDoctor({
+		workspaceRoot, stateDirectory, config: { ...config, provider: "openai", apiType: "responses" }, checkGateway: true,
+	});
+	assert.equal(requests, 2);
+	assert.equal(path, "/v1/responses");
+	assert.equal(authentication, `Bearer ${apiKey}`);
 
 	await writeFile(stateDirectory, "");
 	const invalid: Awaited<ReturnType<typeof runDoctor>> = await runDoctor({
@@ -74,4 +80,4 @@ async function diagnoseGateway(context: TestContext): Promise<void> {
 	assert.match(formatDoctorResult(invalid), /\[故障\] 模型配置 · profile 配置不可用/u);
 }
 
-void test("doctor 默认离线，显式探测时仅展示安全的 HTTP 结果", diagnoseGateway);
+void test("doctor 默认离线，显式探测 Chat Completions 与 Responses 时仅展示 HTTP 状态", diagnoseGateway);

@@ -1,7 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import {
+	type ISettingsFile, MAX_TERMINAL_WINDOW_DIMENSION, readUserSettings, type TUserSettings,
+	updateUserSettings, userSettingsPath,
+} from "./settings.js";
+
+export { MAX_TERMINAL_WINDOW_DIMENSION } from "./settings.js";
 
 export interface ITerminalWindowSize {
 	/** 独立窗口打开时的字符列数 */
@@ -11,14 +13,13 @@ export interface ITerminalWindowSize {
 }
 
 export const DEFAULT_TERMINAL_WINDOW_SIZE: ITerminalWindowSize = Object.freeze({ columns: 80, rows: 23 });
-export const MAX_TERMINAL_WINDOW_DIMENSION: number = 32767;
 
 /**
  * 验证尺寸可作为 Windows Terminal 字符网格参数
  * @param value 列数或行数
  */
-function isWindowDimension(value: unknown): value is number {
-	return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_TERMINAL_WINDOW_DIMENSION;
+function isWindowDimension(value: number): boolean {
+	return Number.isInteger(value) && value >= 1 && value <= MAX_TERMINAL_WINDOW_DIMENSION;
 }
 
 /**
@@ -33,41 +34,26 @@ export function parseTerminalWindowSize(input: string): ITerminalWindowSize | un
 	return isWindowDimension(columns) && isWindowDimension(rows) ? { columns, rows } : undefined;
 }
 
-/** 跨工作区保存 Windows 独立窗口的启动尺寸 */
+/** 使用同一份用户设置保存 Windows 独立窗口的尺寸 */
 export class TerminalWindowSettings {
 	private readonly path: string;
 
 	/**
-	 * 使用用户目录下独立于模型 profile 的设置文件
-	 * @param path 需要覆盖时使用的设置文件路径
+	 * 启动器和终端界面通过同一路径读取窗口尺寸
+	 * @param path 测试可覆盖的用户设置路径
 	 */
-	public constructor(path: string = join(homedir(), ".nano-cli-agent", "window.json")) {
+	public constructor(path: string = userSettingsPath()) {
 		this.path = path;
 	}
 
-	/** 读取下次开窗的尺寸，在文件缺失或格式无效时使用默认尺寸 */
+	/** 读取下次开窗的尺寸，配置不可用时回退默认值 */
 	public async read(): Promise<ITerminalWindowSize> {
-		let data: unknown;
-		try {
-			data = JSON.parse(await readFile(this.path, "utf8"));
-		} catch (error) {
-			if (error instanceof SyntaxError || error instanceof Error && "code" in error && error.code === "ENOENT") {
-				return DEFAULT_TERMINAL_WINDOW_SIZE;
-			}
-
-			throw error;
-		}
-
-		if (typeof data === "object" && data && "columns" in data && "rows" in data
-			&& isWindowDimension(data.columns) && isWindowDimension(data.rows)) {
-			return { columns: data.columns, rows: data.rows };
-		}
-
-		return DEFAULT_TERMINAL_WINDOW_SIZE;
+		const config: ISettingsFile<TUserSettings> = await readUserSettings(this.path);
+		return config.data?.window ?? DEFAULT_TERMINAL_WINDOW_SIZE;
 	}
 
 	/**
-	 * 原子替换设置文件，使同时启动的窗口只读到完整设置
+	 * 保存窗口尺寸，保留原有模型和用户偏好
 	 * @param size 用户确认保存的字符网格尺寸
 	 */
 	public async save(size: ITerminalWindowSize): Promise<void> {
@@ -76,19 +62,27 @@ export class TerminalWindowSettings {
 			throw new RangeError("独立窗口尺寸超出有效范围。");
 		}
 
-		await mkdir(dirname(this.path), { recursive: true });
-		const temporary: string = `${this.path}.${randomUUID()}.tmp`;
-		try {
-			await writeFile(temporary, `${JSON.stringify({ columns, rows }, undefined, "\t")}\n`, "utf8");
-			await rename(temporary, this.path);
-		} finally {
-			// 写入或替换失败时清理临时文件，保留原尺寸
-			await rm(temporary, { force: true });
+		/**
+		 * 更新窗口设置
+		 * @param settings 最新的用户设置
+		 */
+		function setWindow(settings: TUserSettings): void {
+			settings.window = { columns, rows };
 		}
+
+		await updateUserSettings(this.path, setWindow);
 	}
 
-	/** 移除自定义尺寸，使后续窗口使用随版本提供的默认值 */
+	/** 移除自定义窗口尺寸，保留其他字段 */
 	public async reset(): Promise<void> {
-		await rm(this.path, { force: true });
+		/**
+		 * 清除窗口设置，使后续启动使用版本默认值
+		 * @param settings 最新的用户设置
+		 */
+		function resetWindow(settings: TUserSettings): void {
+			delete settings.window;
+		}
+
+		await updateUserSettings(this.path, resetWindow);
 	}
 }

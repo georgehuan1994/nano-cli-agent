@@ -1,195 +1,333 @@
-import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 
-import { z } from "zod";
-
-import type { IOpenAIConfig, TReasoningEffort } from "../types.js";
-import { normalizeOpenAIEndpoint, parseReasoningEffort, readOpenAIConfig, readSearchApiKey } from "./config.js";
-import { registerModelCredentialVariable } from "./localEnvironment.js";
+import {
+	initializeUserSettings, invalidSettingsField, type ISettingsFile, modelSettings, providerSettings,
+	readSettingsFile, readUserSettings, resolveSettingsCredential, settingsLabel, settingsObject, type TCredentialState,
+	type TModelSettings, type TProviderSettings, type TSettingsCredential, type TUserSettings, type TWorkspaceSettings,
+	updateUserSettings, userSettingsPath, workspaceSettings,
+} from "../settings.js";
+import type { IOpenAIConfig, TModelApiType, TModelProvider, TReasoningEffort } from "../types.js";
+import { normalizeOpenAIEndpoint } from "./config.js";
 import { type ISessionWorkspace, readSessionWorkspace } from "./sessions/workspace.js";
 
-const profileName: z.ZodString = z.string().trim().min(1).regex(/^[^\p{Cc}]+$/u);
-const credentialVariable: z.ZodString = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/u);
-const credentialFields = { apiKeyEnv: credentialVariable } satisfies z.ZodRawShape;
-const credentialReference: z.ZodObject<typeof credentialFields> = z.object(credentialFields);
-const profileFields = {
-	baseURL: z.string().trim().min(1),
-	modelName: z.string().trim().min(1),
-	apiKeyEnv: credentialVariable,
-	reasoningEffort: z.string().optional(),
-	contextWindow: z.int().positive().optional(),
-	capabilities: z.strictObject({ toolCalling: z.boolean(), reasoningEffort: z.boolean().optional() }),
-} satisfies z.ZodRawShape;
-const profileDefinition: z.ZodObject<typeof profileFields, z.core.$strict> = z.strictObject(profileFields);
-const projectFields = { defaultProfile: profileName.optional() } satisfies z.ZodRawShape;
-const userFields = {
-	...projectFields,
-	profiles: z.record(profileName, z.unknown()).optional(),
-} satisfies z.ZodRawShape;
-const userConfiguration: z.ZodObject<typeof userFields, z.core.$strict> = z.strictObject(userFields);
-const projectConfiguration: z.ZodObject<typeof projectFields, z.core.$strict> = z.strictObject(projectFields);
-
-type TUserConfiguration = z.infer<typeof userConfiguration>;
-type TProjectConfiguration = z.infer<typeof projectConfiguration>;
-
-interface IConfigurationFile<TValue> {
-	/** 用于定位和展示配置来源的绝对路径 */
-	readonly path: string;
-	/** 通过校验的配置，文件不存在时省略 */
-	readonly data?: TValue;
-	/** 读取或解析失败时的诊断，不包含原始配置内容 */
-	readonly error?: string;
-}
-
-export type TModelSource = "session" | "argument" | "environment" | "project" | "user" | "dotenv";
+export type TModelSource = "session" | "argument" | "environment" | "project" | "user" | "fixed";
 
 export interface IModelSelection {
-	/** 被选中的命名 profile，传统 dotenv 模式下省略 */
+	/** 用户用来选择模型的稳定 profile 名 */
 	readonly name?: string | undefined;
 	/** 首个具有配置的选择来源 */
 	readonly source: TModelSource;
-	/** 来源对应的配置文件路径，启动参数等来源省略 */
+	/** 来源对应的文件位置 */
 	readonly sourcePath?: string | undefined;
-	/** 运行时允许读取的凭据变量名，适合在设置面板显示 */
-	readonly apiKeyEnv?: string | undefined;
-	/** 交给本轮模型的配置，凭据值仅在运行时使用 */
+	/** 模型的显示名称 */
+	readonly label?: string | undefined;
+	/** 网关提供商的显示名称 */
+	readonly provider?: string | undefined;
+	/** 模型和协议结构可用于会话选择，凭据可稍后填写 */
+	readonly selectable?: boolean | undefined;
+	/** 请求所需的凭据状态，不包含密钥或引用值 */
+	readonly credentialState?: TCredentialState | undefined;
+	/** 请求使用的模型 ID，缺少密钥时仍可展示 */
+	readonly modelName?: string | undefined;
+	/** 已选择的有效推理档位 */
+	readonly reasoningEffort?: TReasoningEffort | undefined;
+	/** 界面可供选择的档位 */
+	readonly reasoningEfforts?: readonly TReasoningEffort[] | undefined;
+	/** 该模型的网关支持搜索，忽略用户开关 */
+	readonly searchSupported?: boolean | undefined;
+	/** 仅供本轮模型请求使用的配置 */
 	readonly config?: IOpenAIConfig | undefined;
-	/** 选择存在但无效时的诊断 */
+	/** 无法继续时可直接展示的诊断 */
 	readonly error?: string | undefined;
 }
 
-/**
- * 获取平台上的用户级模型配置文件位置
- * @param env 与当前启动配置一致的环境变量
- */
-export function userModelProfilesPath(env: NodeJS.ProcessEnv): string {
-	if (process.platform === "win32") {
-		return join(homedir(), ".nano-cli-agent", "config.json");
-	}
-
-	const configured: string | undefined = env["XDG_CONFIG_HOME"];
-	const directory: string = configured !== undefined && isAbsolute(configured)
-		? configured : join(homedir(), ".config");
-	return join(directory, "nano-cli-agent", "config.json");
+export interface IEditableProviderDraft {
+	/** 界面使用的提供商显示名 */
+	readonly name: string;
+	/** 决定官方网关的协议和搜索能力 */
+	readonly type: TModelProvider;
+	/** 网关接受的请求协议 */
+	readonly apiType: TModelApiType;
+	/** 由旗下模型共用的网关地址 */
+	readonly baseURL: string;
 }
 
+export interface IEditableModelDraft {
+	/** 网关识别的模型 ID，可以与 profile 名不同 */
+	readonly id: string;
+	/** 界面显示的模型名 */
+	readonly name: string;
+	/** 输入和输出使用的总 token 数量 */
+	readonly contextWindow?: number | undefined;
+	/** 单次请求的最大输出 token 数量 */
+	readonly maxOutputTokens?: number | undefined;
+	/** 模型支持函数式工具调用 */
+	readonly toolCalling: boolean;
+	/** 模型允许用户选择的推理档位 */
+	readonly reasoningEfforts?: readonly TReasoningEffort[] | undefined;
+	/** 用户默认使用的推理档位 */
+	readonly reasoningEffort?: TReasoningEffort | undefined;
+	/** 网关允许该模型调用原生网页搜索 */
+	readonly webSearch?: boolean | undefined;
+	/** 兼容网关的该模型需要 DeepSeek Chat 推理回传 */
+	readonly deepseekChat?: boolean | undefined;
+}
+
+export interface IEditableModel extends IEditableModelDraft {
+	/** 模型在用户设置和会话中的稳定标识 */
+	readonly profile: string;
+}
+
+export interface IEditableProvider extends IEditableProviderDraft {
+	/** 设置中的稳定提供商标识 */
+	readonly id: string;
+	/** 该提供商下模型共用密钥的状态 */
+	readonly credentialState: TCredentialState;
+	/** 文件里已有非空配置，保存时可以保留 */
+	readonly hasApiKey: boolean;
+	/** 可以在该提供商下编辑的模型 */
+	readonly models: readonly IEditableModel[];
+}
+
+interface ISaveProviderOptions {
+	/** 新增时阻止覆盖同名提供商 */
+	readonly create?: boolean | undefined;
+	/** 省略时保留提供商密钥，空字符串显式清除 */
+	readonly apiKey?: string | undefined;
+}
+
+interface ISaveModelOptions {
+	/** 新增时阻止覆盖同名模型 */
+	readonly create?: boolean | undefined;
+}
+
+interface IModelRecord {
+	/** 用户用于选择该模型的稳定 profile 名 */
+	readonly name: string;
+	/** 配置中的提供商标识 */
+	readonly providerId: string;
+	/** 对应提供商的待校验配置 */
+	readonly provider: unknown;
+	/** 对应模型的待校验配置 */
+	readonly model: unknown;
+}
+
+const deepseekEfforts: readonly TReasoningEffort[] = ["none", "low", "high", "max"];
+
 /**
- * 读取 JSON 配置，区分文件尚未创建和已有配置损坏
- * @param path 本次读取的配置路径
- * @param schema 对应用户或项目配置的结构约束
+ * 枚举具有模型列表的提供商，随后对选中的记录独立校验
+ * @param settings 已通过顶层校验的用户设置
  */
-async function readConfiguration<TValue>(
-	path: string, schema: z.ZodType<TValue>,
-): Promise<IConfigurationFile<TValue>> {
-	let content: string;
-	try {
-		content = await readFile(path, "utf8");
-	} catch (error) {
-		if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-			return { path };
+function modelRecords(settings: TUserSettings | undefined): IModelRecord[] {
+	const records: IModelRecord[] = [];
+	for (const [providerId, provider] of Object.entries(settings?.providers ?? {})) {
+		const models: unknown = settingsObject(provider)?.["models"];
+		for (const [name, model] of Object.entries(settingsObject(models) ?? {})) {
+			records.push({ name, providerId, provider, model });
 		}
-
-		return { path, error: `无法读取配置文件 ${path}。` };
 	}
 
-	try {
-		const raw: unknown = JSON.parse(content);
-		const parsed: z.ZodSafeParseResult<TValue> = schema.safeParse(raw);
-		return parsed.success ? { path, data: parsed.data } : { path, error: `配置文件 ${path} 的字段无效。` };
-	} catch {
-		return { path, error: `配置文件 ${path} 不是有效的 JSON。` };
+	return records;
+}
+
+/**
+ * 确定指定模型能否使用该网关的网页搜索
+ * @param provider 网关协议与类型
+ * @param model 模型声明的搜索支持状态
+ */
+function supportsSearch(provider: TProviderSettings, model: TModelSettings): boolean {
+	if (provider.type === "openai-compatible") {
+		return provider.apiType === "responses" && model.webSearch === true;
+	}
+
+	return model.webSearch !== false;
+}
+
+/**
+ * 校验网关协议并返回 SDK 构建所需的基地址
+ * @param provider 已通过结构校验的提供商
+ */
+function resolveEndpoint(provider: IEditableProviderDraft): string {
+	if (provider.type === "openai" && provider.apiType !== "responses") {
+		throw new Error("OpenAI 官方网关的 apiType 必须为 responses。");
+	}
+
+	if (provider.type === "deepseek" && provider.apiType !== "chat-completions") {
+		throw new Error("DeepSeek 网关的 apiType 必须为 chat-completions。");
+	}
+
+	return normalizeOpenAIEndpoint(provider.baseURL, "baseURL");
+}
+
+/**
+ * 按协议和模型能力核对推理与上下文设置
+ * @param provider 已通过结构校验的提供商
+ * @param model 包含模型能力和 token 上限
+ */
+function checkModelOptions(provider: IEditableProviderDraft, model: TModelSettings): void {
+	if (model.deepseekChat === true && provider.apiType !== "chat-completions") {
+		throw new Error("deepseekChat 需要使用 chat-completions。");
+	}
+
+	if (model.contextWindow !== undefined && model.maxOutputTokens !== undefined
+		&& model.maxOutputTokens >= model.contextWindow) {
+		throw new Error("maxOutputTokens 必须小于 contextWindow。");
+	}
+
+	const levels: readonly TReasoningEffort[] = model.reasoningEfforts ?? [];
+	if (provider.type === "deepseek") {
+		for (const level of levels) {
+			if (!deepseekEfforts.includes(level)) {
+				throw new Error("DeepSeek 的 reasoningEfforts 只能包含 none、low、high 或 max。");
+			}
+		}
+	}
+
+	if (model.reasoningEffort !== undefined && !levels.includes(model.reasoningEffort)) {
+		throw new Error("reasoningEffort 必须是模型支持的档位。");
 	}
 }
 
 /**
- * 根据来源选择首个 profile 并按本次进程环境核验配置
- * @param name 已选中的命名 profile
- * @param raw 用户配置中的 profile 字段
- * @param env 启动时已加载 dotenv 的环境
+ * 生成不含密钥的运行参数，模型选择和请求准备共用同一套校验
+ * @param provider 包含协议和端点
+ * @param model 包含模型能力和 token 上限
+ * @param requested 本会话指定的推理档位
+ * @param webSearch 用户允许且该模型支持网页搜索
  */
-function resolveNamedProfile(name: string, raw: unknown, env: NodeJS.ProcessEnv): IOpenAIConfig {
-	const parsed: ReturnType<typeof profileDefinition.safeParse> = profileDefinition.safeParse(raw);
-	if (!parsed.success) {
-		const field: string = parsed.error.issues[0]?.path.join(".") ?? "";
-		const subject: string = field === "" ? "字段" : `字段 ${field}`;
-		throw new Error(`profile ${JSON.stringify(name)} 的${subject}无效。`);
+function resolveModel(
+	provider: TProviderSettings, model: TModelSettings, requested: TReasoningEffort | undefined, webSearch: boolean,
+): Omit<IOpenAIConfig, "apiKey"> {
+	const baseURL: string = resolveEndpoint(provider);
+	checkModelOptions(provider, model);
+	if (!model.toolCalling) {
+		throw new Error("模型需要支持工具调用。");
 	}
 
-	const {
-		apiKeyEnv, baseURL, contextWindow, modelName, reasoningEffort, capabilities,
-	}: typeof parsed.data = parsed.data;
-	if (!capabilities.toolCalling) {
-		throw new Error(`profile ${JSON.stringify(name)} 需要支持工具调用。`);
-	}
-
-	const endpoint: string = normalizeOpenAIEndpoint(baseURL, "baseURL");
-	const effort: TReasoningEffort = parseReasoningEffort(reasoningEffort, "reasoningEffort");
-	const apiKey: string = env[apiKeyEnv]?.trim() ?? "";
-	if (apiKey === "" || /^\$\{input:[^}]+\}$/u.test(apiKey)) {
-		throw new Error(`请在环境变量 ${apiKeyEnv} 中配置 profile ${JSON.stringify(name)} 的网关凭据。`);
+	const levels: readonly TReasoningEffort[] = model.reasoningEfforts ?? [];
+	const reasoningEffort: TReasoningEffort | undefined = requested ?? model.reasoningEffort ?? levels[0];
+	if (reasoningEffort !== undefined && !levels.includes(reasoningEffort)) {
+		throw new Error("reasoningEffort 必须是模型支持的档位。");
 	}
 
 	return {
-		baseURL: endpoint, apiKey, modelName, contextWindow, searchApiKey: readSearchApiKey(env),
-		reasoningEffort: capabilities.reasoningEffort === false ? undefined : effort,
+		provider: provider.type, apiType: provider.apiType, modelName: model.id, webSearch, baseURL,
+		...(model.deepseekChat === undefined ? {} : { deepseekChat: model.deepseekChat }),
+		...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+		...(model.maxOutputTokens === undefined ? {} : { maxOutputTokens: model.maxOutputTokens }),
+		...(reasoningEffort === undefined ? {} : { reasoningEffort }),
 	};
 }
 
+/** 固定工作区可见的模型与设置来源，并承载面板的读写操作 */
 export class ModelProfiles {
-	readonly #user: IConfigurationFile<TUserConfiguration>;
-	readonly #project: IConfigurationFile<TProjectConfiguration>;
+	#user: ISettingsFile<TUserSettings>;
+	#project: ISettingsFile<TWorkspaceSettings>;
 	readonly #startProfile: string | undefined;
 	readonly #env: NodeJS.ProcessEnv;
+	#records: readonly IModelRecord[];
 
 	/**
-	 * 固定工作区可见的配置来源和启动选择
-	 * @param user 已读取的用户配置文件
-	 * @param project 已读取的项目配置文件
+	 * 接收已加载的用户和工作区设置
+	 * @param user 用户级配置
+	 * @param project 项目级配置
 	 * @param startProfile CLI 参数指定的 profile
-	 * @param env 启动时加载的环境变量
+	 * @param env 当前启动环境
 	 */
 	public constructor(
-		user: IConfigurationFile<TUserConfiguration>, project: IConfigurationFile<TProjectConfiguration>,
+		user: ISettingsFile<TUserSettings>, project: ISettingsFile<TWorkspaceSettings>,
 		startProfile: string | undefined, env: NodeJS.ProcessEnv,
 	) {
 		this.#user = user;
 		this.#project = project;
 		this.#startProfile = startProfile;
 		this.#env = env;
+		this.#records = modelRecords(user.data);
 	}
 
-	/** 展示网页搜索是否已配置，独立于模型选择是否有效 */
-	public get hasSearch(): boolean {
-		return readSearchApiKey(this.#env) !== undefined;
+	/** 用户级文件的实际加载路径 */
+	public get userPath(): string {
+		return this.#user.path;
 	}
 
-	/** 获取键盘选择器可展示的命名 profile */
+	/** 当前项目默认配置文件的加载路径 */
+	public get projectPath(): string {
+		return this.#project.path;
+	}
+
+	/** 网页搜索设置未保存时按开启处理 */
+	public get webSearchEnabled(): boolean {
+		return this.#user.data?.webSearch !== false;
+	}
+
+	/** 解析追踪密钥，空设置和未定义的引用保留为可显示的状态 */
+	public laminarCredential(): TSettingsCredential {
+		return resolveSettingsCredential(this.#user.data?.laminar?.apiKey, this.#env);
+	}
+
+	/** 返回可供设置界面编辑的目录，只包含凭据配置状态 */
+	public providerEntries(): readonly IEditableProvider[] {
+		const providers: IEditableProvider[] = [];
+		for (const [id, raw] of Object.entries(this.#user.data?.providers ?? {})) {
+			const parsed: ReturnType<typeof providerSettings.safeParse> = providerSettings.safeParse(raw);
+			if (!parsed.success) {
+				continue;
+			}
+
+			const { models, apiKey, ...provider }: TProviderSettings = parsed.data;
+			const editable: IEditableModel[] = [];
+			for (const [profile, record] of Object.entries(models)) {
+				const model: ReturnType<typeof modelSettings.safeParse> = modelSettings.safeParse(record);
+				if (model.success) {
+					editable.push({ ...model.data, profile });
+				}
+			}
+
+			const credential: TSettingsCredential = resolveSettingsCredential(apiKey, this.#env);
+			const address: URL | undefined = URL.parse(provider.baseURL) ?? undefined;
+			// 地址中的用户信息或查询参数可能含密钥，仅在安全时返回原始地址供编辑
+			const baseURL: string = address?.username === "" && address.password === ""
+				&& address.search === "" && address.hash === "" ? provider.baseURL : "";
+			providers.push({ ...provider, baseURL, id, models: editable, credentialState: credential.state,
+				hasApiKey: (apiKey?.trim() ?? "") !== "" });
+		}
+
+		return providers;
+	}
+
+	/** 提供键盘选择器使用的稳定 profile 名称 */
 	public list(): readonly string[] {
-		return Object.keys(this.#user.data?.profiles ?? {}).sort();
+		const names: Set<string> = new Set();
+		for (const record of this.#records) {
+			names.add(record.name);
+		}
+
+		return [...names].sort();
 	}
 
 	/**
-	 * 显式选择会话接下来的模型 profile
-	 * @param name 键盘选择或手工输入的 profile 名称
+	 * 校验一个指定的模型及其本会话推理档位
+	 * @param name 用户或模型选择器指定的 profile
+	 * @param effort 本会话指定的档位，省略时使用模型默认值
 	 */
-	public select(name: string): IModelSelection {
-		return this.resolve(name);
+	public select(name: string, effort?: TReasoningEffort): IModelSelection {
+		return this.#resolveNamed({ source: "session", name }, name, effort, this.#user, this.#records);
 	}
 
 	/**
-	 * 按会话、参数、环境、项目、用户和 dotenv 的顺序解析模型
-	 * @param sessionProfile 会话日志或当前会话显式选择的 profile
+	 * 按会话、启动参数、环境、项目、用户顺序解析模型
+	 * @param sessionProfile 会话记录中显式选择的 profile
+	 * @param sessionEffort 与会话选中模型匹配的档位
 	 */
-	public resolve(sessionProfile?: string): IModelSelection {
+	public resolve(sessionProfile?: string, sessionEffort?: TReasoningEffort): IModelSelection {
 		const environment: string | undefined = this.#env["NCA_PROFILE"]?.trim();
 		const candidates: readonly IModelSelection[] = [
 			{ source: "session", name: sessionProfile },
 			{ source: "argument", name: this.#startProfile },
 			{ source: "environment", name: environment === "" ? undefined : environment },
-			{ source: "project", name: this.#project.data?.defaultProfile, sourcePath: this.#project.path,
+			{ source: "project", name: this.#project.data?.defaultProfile, sourcePath: this.projectPath,
 				error: this.#project.error },
-			{ source: "user", name: this.#user.data?.defaultProfile, sourcePath: this.#user.path, error: this.#user.error },
+			{ source: "user", name: this.#user.data?.defaultProfile, sourcePath: this.userPath, error: this.#user.error },
 		];
 		for (const candidate of candidates) {
 			if (candidate.error !== undefined) {
@@ -197,71 +335,272 @@ export class ModelProfiles {
 			}
 
 			if (candidate.name !== undefined) {
-				return this.#resolveNamed(candidate, candidate.name);
+				const effort: TReasoningEffort | undefined = candidate.source === "session" ? sessionEffort : undefined;
+				return this.#resolveNamed(candidate, candidate.name, effort, this.#user, this.#records);
 			}
 		}
 
-		const selected: IModelSelection = {
-			source: "dotenv", sourcePath: this.#env["DOTENV_CONFIG_PATH"] ?? ".env", apiKeyEnv: "OPENAI_API_KEY",
-		};
-		try {
-			return { ...selected, config: readOpenAIConfig(this.#env) };
-		} catch (error) {
-			return { ...selected, error: error instanceof Error ? error.message : "无法读取 dotenv 网关配置。" };
+		return { source: "user", sourcePath: this.userPath, error: this.#missingDefault() };
+	}
+
+	/** 用随程序附带的示例初始化缺少的模型目录 */
+	public async createExample(): Promise<void> {
+		await initializeUserSettings(this.userPath);
+		await this.#refresh();
+	}
+
+	/** 重新加载当前工作区和用户文件，诊断后更新界面可见配置 */
+	public async reload(): Promise<void> {
+		await this.#refresh();
+		const error: string | undefined = this.#user.error ?? this.#project.error
+			?? (this.#user.data === undefined ? this.#missingDefault() : undefined);
+		if (error !== undefined) {
+			throw new Error(error);
 		}
 	}
 
 	/**
-	 * 核验选中的 profile，保留来源供设置面板展示
-	 * @param selection 选中名称及其来源
-	 * @param name 用户配置中对应的 profile 名称
+	 * 修改用户默认模型与模型默认推理档位
+	 * @param name 用户确认设为默认的 profile
+	 * @param effort 选中的档位
 	 */
-	#resolveNamed(selection: IModelSelection, name: string): IModelSelection {
-		if (this.#user.error !== undefined) {
-			return { ...selection, error: this.#user.error };
+	public async saveDefault(name: string, effort?: TReasoningEffort): Promise<void> {
+		const path: string = this.userPath;
+		/**
+		 * 重新加载后校验将保存的选择，避免覆盖其他终端已保存的字段
+		 * @param settings 写入锁内重新读取的用户设置
+		 */
+		const saveProfile: (settings: TUserSettings) => void = (settings: TUserSettings): void => {
+			const records: readonly IModelRecord[] = modelRecords(settings);
+			const selection: IModelSelection = this.#resolveNamed(
+				{ source: "user", name }, name, effort, { path, data: settings }, records,
+			);
+			if (selection.selectable !== true) {
+				throw new Error(selection.error ?? "当前模型无法设为用户默认。");
+			}
+
+			/**
+			 * 找到用户刚才选择的模型对应的原始配置
+			 * @param candidate 一条模型记录
+			 */
+			function matchesName(candidate: IModelRecord): boolean {
+				return candidate.name === name;
+			}
+
+			const record: IModelRecord | undefined = records.find(matchesName);
+			const model: Record<string, unknown> | undefined = settingsObject(record?.model);
+			if (model !== undefined && effort !== undefined) {
+				model["reasoningEffort"] = effort;
+			}
+
+			settings.defaultProfile = name;
+		};
+
+		await updateUserSettings(path, saveProfile);
+		await this.#refresh();
+	}
+
+	/**
+	 * 新增或更新提供商的网关设置，保留下属模型和凭据
+	 * @param id 已有或新建提供商的稳定标识
+	 * @param draft 用户确认的网关和协议
+	 * @param options 区分新增和编辑，并携带明确修改的密钥
+	 */
+	public async saveProvider(id: string, draft: IEditableProviderDraft, options?: ISaveProviderOptions): Promise<void> {
+		const providerId: string = settingsLabel.parse(id);
+		const apiKey: string | undefined = options?.apiKey?.trim();
+		if (apiKey !== undefined) {
+			const edited: TSettingsCredential = resolveSettingsCredential(apiKey, this.#env);
+			if (edited.state === "invalid") {
+				throw new Error(edited.message);
+			}
 		}
 
-		const profiles: TUserConfiguration["profiles"] = this.#user.data?.profiles;
-		if (profiles === undefined || !Object.hasOwn(profiles, name)) {
-			return { ...selection, error: `用户配置中没有 profile ${JSON.stringify(name)}。` };
+		/**
+		 * 按最新目录校验重复键和协议变化
+		 * @param settings 在文件写入锁内读取的最新值
+		 */
+		function save(settings: TUserSettings): void {
+			const providers: Record<string, unknown> = settings.providers ?? {};
+			const previous: unknown = Object.hasOwn(providers, providerId) ? providers[providerId] : undefined;
+			if (options?.create === true ? previous !== undefined : previous === undefined) {
+				throw new Error(options?.create === true ? "该提供商标识已存在。" : "该提供商已不存在，请重新载入设置。");
+			}
+
+			const stored: Record<string, unknown> | undefined = settingsObject(previous);
+			const models: unknown = stored?.["models"] ?? {};
+			const provider: TProviderSettings = providerSettings.parse({
+				...draft, models, apiKey: apiKey ?? stored?.["apiKey"] ?? "",
+			});
+			resolveEndpoint(provider);
+			for (const record of Object.values(provider.models)) {
+				checkModelOptions(provider, modelSettings.parse(record));
+			}
+
+			settings.providers = { ...providers, [providerId]: provider };
 		}
 
-		const raw: unknown = profiles[name];
-		const reference: ReturnType<typeof credentialReference.safeParse> = credentialReference.safeParse(raw);
+		await updateUserSettings(this.userPath, save);
+		await this.#refresh();
+	}
+
+	/**
+	 * 新增或编辑一个模型，沿用提供商的凭据配置
+	 * @param providerId 关联的网关标识
+	 * @param profile 会话使用的持久化模型名
+	 * @param draft 模型的最新参数
+	 * @param options 区分新增和编辑
+	 */
+	public async saveModel(
+		providerId: string, profile: string, draft: IEditableModelDraft, options?: ISaveModelOptions,
+	): Promise<void> {
+		const name: string = settingsLabel.parse(profile);
+		/**
+		 * 在最新目录查找旧记录并仅更新模型参数
+		 * @param settings 在文件写入锁内读取的最新值
+		 */
+		function save(settings: TUserSettings): void {
+			const providers: Record<string, unknown> | undefined = settings.providers;
+			if (providers === undefined || !Object.hasOwn(providers, providerId)) {
+				throw new Error("该提供商已不存在，请重新载入设置。");
+			}
+
+			const provider: TProviderSettings = providerSettings.parse(providers[providerId]);
+			const previous: unknown = Object.hasOwn(provider.models, name) ? provider.models[name] : undefined;
+			if (options?.create === true) {
+				for (const record of modelRecords(settings)) {
+					if (record.name === name) {
+						throw new Error("该 profile 标识已存在。");
+					}
+				}
+			} else if (previous === undefined) {
+				throw new Error("该模型已不存在，请重新载入设置。");
+			}
+
+			const model: TModelSettings = modelSettings.parse(draft);
+			checkModelOptions(provider, model);
+			providers[providerId] = { ...provider, models: { ...provider.models, [name]: model } };
+		}
+
+		await updateUserSettings(this.userPath, save);
+		await this.#refresh();
+	}
+
+	/**
+	 * 在用户级设置网页搜索开关
+	 * @param enabled 后续轮次允许模型调用网页搜索
+	 */
+	public async setWebSearch(enabled: boolean): Promise<void> {
+		/**
+		 * 更新开关并保留模型和其他偏好
+		 * @param settings 写入锁内重新读取的用户设置
+		 */
+		function save(settings: TUserSettings): void {
+			settings.webSearch = enabled;
+		}
+
+		await updateUserSettings(this.userPath, save);
+		await this.#refresh();
+	}
+
+	/** 一次替换解析使用的文件快照和菜单模型列表 */
+	async #refresh(): Promise<void> {
+		const documents: [ISettingsFile<TUserSettings>, ISettingsFile<TWorkspaceSettings>] = await Promise.all([
+			readUserSettings(this.userPath), readSettingsFile(this.projectPath, workspaceSettings),
+		]);
+		[this.#user, this.#project] = documents;
+		this.#records = modelRecords(this.#user.data);
+	}
+
+	/** 确定当前需要创建文件还是在已有文件中选择默认模型 */
+	#missingDefault(): string {
+		return this.#user.data === undefined ? `请创建用户配置 ${this.userPath}，并设置默认模型。`
+			: `请在配置文件 ${this.userPath} 中设置 defaultProfile，或使用 /model 选模型。`;
+	}
+
+	/**
+	 * 校验一条命名配置，保留即使缺凭据也能展示的模型信息
+	 * @param selection 已确定的选择来源
+	 * @param name 所选模型的稳定 profile 名
+	 * @param effort 可覆盖模型默认值的档位
+	 * @param user 本次使用的用户设置快照
+	 * @param records 与用户快照对应的模型目录
+	 */
+	#resolveNamed(
+		selection: IModelSelection, name: string, effort: TReasoningEffort | undefined,
+		user: ISettingsFile<TUserSettings>, records: readonly IModelRecord[],
+	): IModelSelection {
+		if (user.error !== undefined) {
+			return { ...selection, error: user.error };
+		}
+
+		/**
+		 * 过滤本次选择的 profile
+		 * @param record 用户声明的一条模型记录
+		 */
+		function isNamed(record: IModelRecord): boolean {
+			return record.name === name;
+		}
+
+		const matches: readonly IModelRecord[] = records.filter(isNamed);
+		const record: IModelRecord | undefined = matches[0];
+		if (record === undefined) {
+			return { ...selection, error: `配置文件 ${user.path} 中没有 profile ${JSON.stringify(name)}。` };
+		}
+
+		if (matches.length > 1) {
+			return { ...selection, error: `配置文件 ${user.path} 中的 profile ${JSON.stringify(name)} 重复。` };
+		}
+
+		const provider: ReturnType<typeof providerSettings.safeParse> = providerSettings.safeParse(record.provider);
+		const model: ReturnType<typeof modelSettings.safeParse> = modelSettings.safeParse(record.model);
+		const location: string = `${user.path} 中的 providers.${record.providerId}`;
+		if (!provider.success) {
+			return { ...selection, error: `${location} 的${invalidSettingsField(provider.error)}无效。` };
+		}
+
+		if (!model.success) {
+			return { ...selection, provider: provider.data.name,
+				error: `${location}.models.${name} 的${invalidSettingsField(model.error)}无效。` };
+		}
+
+		const searchSupported: boolean = supportsSearch(provider.data, model.data);
 		const details: IModelSelection = {
-			...selection, apiKeyEnv: reference.success ? reference.data.apiKeyEnv : undefined,
+			...selection, label: model.data.name, provider: provider.data.name,
+			modelName: model.data.id, reasoningEfforts: model.data.reasoningEfforts, searchSupported,
 		};
 		try {
-			return { ...details, config: resolveNamedProfile(name, raw, this.#env) };
+			const config: Omit<IOpenAIConfig, "apiKey"> = resolveModel(
+				provider.data, model.data, effort, user.data?.webSearch !== false && searchSupported,
+			);
+			const credential: TSettingsCredential = resolveSettingsCredential(provider.data.apiKey, this.#env);
+			const available: IModelSelection = { ...details, selectable: true,
+				reasoningEffort: config.reasoningEffort, credentialState: credential.state };
+			return credential.state === "ready" ? { ...available, config: { ...config, apiKey: credential.apiKey } } :
+					{ ...available, error: `${location} · ${credential.message}` };
 		} catch (error) {
-			return { ...details, error: error instanceof Error ? error.message : "无法读取选中的 profile。" };
+			const message: string = error instanceof Error ? error.message : "模型字段无效。";
+			return { ...details, error: `${location}.models.${name} · ${message}` };
 		}
 	}
 }
 
 /**
- * 加载用户 profile 和工作区默认配置，先登记凭据再查询 Git 根目录
- * @param workspace 执行根或已经解析的工作区信息
+ * 加载每个工作区的设置和用户模型目录，先登记凭据再查 Git
+ * @param workspace 执行根或已查询的工作区元数据
  * @param startProfile CLI 参数指定的 profile
- * @param env 含 dotenv 值的启动环境
- * @param userPath 用户配置路径，默认按平台确定
+ * @param env 提供模型选择和凭据变量的环境
+ * @param userPath 可覆盖用户文件位置以隔离测试
  */
 export async function readModelProfiles(
 	workspace: ISessionWorkspace | string, startProfile?: string, env: NodeJS.ProcessEnv = process.env,
-	userPath: string = userModelProfilesPath(env),
+	userPath: string = userSettingsPath(env),
 ): Promise<ModelProfiles> {
-	const user: IConfigurationFile<TUserConfiguration> = await readConfiguration(userPath, userConfiguration);
-	// 无效 profile 的凭据也不应被 Git、编辑器或诊断子进程继承
-	for (const raw of Object.values(user.data?.profiles ?? {})) {
-		const reference: ReturnType<typeof credentialReference.safeParse> = credentialReference.safeParse(raw);
-		if (reference.success) {
-			registerModelCredentialVariable(reference.data.apiKeyEnv);
-		}
-	}
-
+	const user: ISettingsFile<TUserSettings> = await readUserSettings(userPath);
 	const metadata: ISessionWorkspace = typeof workspace === "string"
 		? await readSessionWorkspace(workspace) : workspace;
-	const project: IConfigurationFile<TProjectConfiguration> =
-		await readConfiguration(join(metadata.gitRoot ?? metadata.executionRoot, ".nca.json"), projectConfiguration);
+	const project: ISettingsFile<TWorkspaceSettings> = await readSettingsFile(
+		join(metadata.gitRoot ?? metadata.executionRoot, ".nca", "settings.json"), workspaceSettings,
+	);
 	return new ModelProfiles(user, project, startProfile, env);
 }

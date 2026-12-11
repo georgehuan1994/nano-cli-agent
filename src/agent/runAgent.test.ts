@@ -7,24 +7,30 @@ import type { ModelMessage } from "ai";
 import { traceTurn } from "../laminar.js";
 import type { IOpenAIConfig } from "../types.js";
 import { type HistoryTurn, SessionHistory } from "./context/sessionHistory.js";
-import { type IRunResult, runAgent, type TToolEvent } from "./runAgent.js";
+import { type IRunResult, runAgent, runAgentOutcome, type TRunOutcome, type TToolEvent } from "./runAgent.js";
 import type { IProjectInstructions } from "./system/projectInstructions.js";
 import { TurnBudget, TurnBudgetError } from "./turnBudget.js";
 
-const searchKey: string = "test-search-key";
 const config: IOpenAIConfig = {
 	baseURL: "https://gateway.example.com/v1",
 	apiKey: "test-gateway-key",
-	searchApiKey: searchKey,
 	modelName: "test-model",
 	reasoningEffort: "medium",
 };
+const searchConfig: IOpenAIConfig = {
+	...config, baseURL: "https://api.deepseek.com", modelName: "deepseek-flash", provider: "deepseek", webSearch: true,
+};
+const searchReasoning: string = "先核对版本来源";
 const query: string = "示例 CLI 最新版本";
 const messages: ModelMessage[] = [{ role: "user", content: query }];
 const searchURL: string = "https://api.deepseek.com/v1/tools/search";
 const releaseURL: string = "https://example.com/releases/8.7.6";
 
 interface IChatRequest {
+	/** 请求使用的网关模型 ID */
+	model: string;
+	/** 原样发送给 Chat Completions 网关的推理档位 */
+	reasoning_effort?: string;
 	/** 暴露给模型的工具声明 */
 	tools?: unknown[];
 	/** 本步骤指定的工具选择策略 */
@@ -49,9 +55,36 @@ interface IChatRequest {
 				arguments: string;
 			};
 		}[];
+		/** DeepSeek 思考模式要求回传的同模型推理片段 */
+		reasoning_content?: string;
 		/** 工具消息中序列化的结果或错误 */
 		content: unknown;
 	}[];
+}
+
+/**
+ * 构造单个 Chat Completions SSE 分片
+ * @param delta 工具调用或最终回答的增量
+ * @param finishReason 模型结束生成的原因
+ */
+function chatChunk(delta: object, finishReason?: string): string {
+	const chunk: object = {
+		id: "test-completion",
+		model: config.modelName,
+		created: 1,
+		choices: [{ index: 0, delta, finish_reason: finishReason }],
+	};
+	return `data: ${JSON.stringify(chunk)}\n\n`;
+}
+
+/**
+ * 构造包含多个增量及结束标记的 SSE 响应
+ * @param chunks 已编码的 Chat Completions 分片
+ */
+function chatStream(...chunks: readonly string[]): Response {
+	return new Response(`${chunks.join("")}data: [DONE]\n\n`, {
+		headers: { "Content-Type": "text/event-stream" },
+	});
 }
 
 /**
@@ -60,22 +93,38 @@ interface IChatRequest {
  * @param finishReason 模型结束生成的原因
  */
 function streamCompletion(delta: object, finishReason: string): Response {
-	const chunk: object = {
-		id: "test-completion",
-		model: config.modelName,
-		created: 1,
-		choices: [{ index: 0, delta, finish_reason: finishReason }],
-	};
-	return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
-		headers: { "Content-Type": "text/event-stream" },
-	});
+	return chatStream(chatChunk(delta, finishReason));
+}
+
+/**
+ * 验证正常正文之后的网关协议错误会返回脱敏结果而不提交历史
+ * @param context 拦截网关与提交历史的测试上下文
+ */
+async function unexpectedStreamShape(context: TestContext): Promise<void> {
+	/** 返回包含正常正文和一个无效增量的 SSE */
+	function mockFetch(): Promise<Response> {
+		return Promise.resolve(chatStream(chatChunk({ content: "先检查一下" }),
+			chatChunk({ content: { discarded: config.apiKey } }, "stop")));
+	}
+
+	const tokens: string[] = [];
+	/** 失败时绝不能调用提交回调 */
+	function unexpectedCommit(): never {
+		return assert.fail("失败的轮次不能提交历史");
+	}
+
+	context.mock.method(globalThis, "fetch", mockFetch);
+	const outcome: TRunOutcome = await runAgentOutcome(config, messages,
+		{ onToken: tokens.push.bind(tokens), beforeCommit: unexpectedCommit });
+	assert.deepEqual(outcome, { gatewayFailure: "网关响应格式无效。" });
+	assert.deepEqual(tokens, ["先检查一下"]);
 }
 
 /**
  * 验证未配置搜索时模型仍可回答，请求中也没有搜索声明
  * @param context 拦截所有网络请求的测试上下文
  */
-async function runWithoutSearchCredential(context: TestContext): Promise<void> {
+async function runWithoutSearchCapability(context: TestContext): Promise<void> {
 	/**
 	 * 检查网关请求，并返回无需网络搜索的答复
 	 * @param input 请求目标
@@ -94,7 +143,7 @@ async function runWithoutSearchCredential(context: TestContext): Promise<void> {
 	function onToken(): void {}
 
 	const mocked: Mock<typeof fetch> = context.mock.method(globalThis, "fetch", mockFetch);
-	const response: IRunResult = await runAgent({ ...config, searchApiKey: undefined }, messages, { onToken });
+	const response: IRunResult = await runAgent({ ...config, webSearch: true }, messages, { onToken });
 	assert.equal(response.text, "可以回答本地问题");
 	assert.equal(mocked.mock.callCount(), 1);
 }
@@ -199,7 +248,7 @@ function mockTurn(
 		function: { name: "webSearch", arguments: JSON.stringify({ query }) },
 	};
 	const replies: (Response | ((request: Request) => Response))[] = [
-		streamCompletion({ role: "assistant", tool_calls: [call] }, "tool_calls"),
+		streamCompletion({ role: "assistant", reasoning_content: searchReasoning, tool_calls: [call] }, "tool_calls"),
 		searchReply,
 		streamCompletion({ role: "assistant", content: finalText }, "stop"),
 	];
@@ -232,8 +281,8 @@ async function readToolMessage(requests: Request[]): Promise<string> {
 	assert.equal(requests.length, 3);
 	const [first, search, second]: Request[] = requests;
 	assert.ok(first && search && second);
-	assert.equal(first.url, `${config.baseURL}/chat/completions`);
-	assert.equal(first.headers.get("Authorization"), `Bearer ${config.apiKey}`);
+	assert.equal(first.url, `${searchConfig.baseURL}/chat/completions`);
+	assert.equal(first.headers.get("Authorization"), `Bearer ${searchConfig.apiKey}`);
 	const firstBody: IChatRequest = await first.json() as IChatRequest;
 	assert.partialDeepStrictEqual(firstBody.tools, [{
 		type: "function",
@@ -243,10 +292,11 @@ async function readToolMessage(requests: Request[]): Promise<string> {
 		},
 	}]);
 	assert.equal(search.url, searchURL);
-	assert.equal(search.headers.get("Authorization"), `Bearer ${searchKey}`);
+	assert.equal(search.headers.get("Authorization"), `Bearer ${searchConfig.apiKey}`);
 	assert.equal(second.url, first.url);
 	const body: IChatRequest = await second.json() as IChatRequest;
 	assert.notEqual(body.tool_choice, "none");
+	assert.equal(body.messages.at(-2)?.reasoning_content, searchReasoning);
 	const message: IChatRequest["messages"][number] | undefined = body.messages.at(-1);
 	assert.equal(message?.role, "tool");
 	assert.equal(message.tool_call_id, "search-1");
@@ -264,7 +314,7 @@ async function searchAndAnswer(context: TestContext): Promise<void> {
 	const requests: Request[] = mockTurn(context, Response.json({ results: [result] }), answer);
 	const events: TToolEvent[] = [];
 	const tokens: string[] = [];
-	const response: IRunResult = await runAgent(config, messages, {
+	const response: IRunResult = await runAgent(searchConfig, messages, {
 		onToolEvent: events.push.bind(events),
 		onToken: tokens.push.bind(tokens),
 	});
@@ -299,24 +349,25 @@ async function followUpOnSearch(context: TestContext): Promise<void> {
 		role: "assistant", content: secondURL,
 	}, "stop"));
 	const tokens: string[] = [];
-	const first: IRunResult = await runAgent(config, session, query, { onToken: tokens.push.bind(tokens) });
+	const first: IRunResult = await runAgent(searchConfig, session, query, { onToken: tokens.push.bind(tokens) });
 	assert.equal(first.text, firstAnswer);
-	const second: IRunResult = await runAgent(config, session, followUp, { onToken: tokens.push.bind(tokens) });
+	const second: IRunResult = await runAgent(searchConfig, session, followUp, { onToken: tokens.push.bind(tokens) });
 	assert.equal(second.text, secondURL);
 	assert.equal(requests.length, 4);
 	const request: Request | undefined = requests.at(-1);
-	assert.equal(request?.url, `${config.baseURL}/chat/completions`);
+	assert.equal(request?.url, `${searchConfig.baseURL}/chat/completions`);
 	const body: IChatRequest = await request.json() as IChatRequest;
 	const [user, call, result, answer, question]: IChatRequest["messages"] = body.messages.slice(-5);
 	assert.deepEqual(user, { role: "user", content: query });
 	assert.equal(call?.role, "assistant");
+	assert.equal(call.reasoning_content, searchReasoning);
 	assert.deepEqual(call.tool_calls, [{
 		id: "search-1", type: "function", function: { name: "webSearch", arguments: JSON.stringify({ query }) },
 	}]);
 	assert.equal(result?.role, "tool");
 	assert.equal(result.tool_call_id, "search-1");
 	assert.ok(typeof result.content === "string" && result.content.includes(secondURL));
-	assert.deepEqual(answer, { role: "assistant", content: firstAnswer });
+	assert.partialDeepStrictEqual(answer, { role: "assistant", content: firstAnswer });
 	assert.deepEqual(question, { role: "user", content: followUp });
 }
 
@@ -329,7 +380,7 @@ async function explainUnauthorizedSearch(context: TestContext): Promise<void> {
 	const requests: Request[] = mockTurn(context, new Response("unauthorized", { status: 401 }), answer);
 	const events: TToolEvent[] = [];
 	const tokens: string[] = [];
-	const response: IRunResult = await runAgent(config, messages, {
+	const response: IRunResult = await runAgent(searchConfig, messages, {
 		onToolEvent: events.push.bind(events),
 		onToken: tokens.push.bind(tokens),
 	});
@@ -337,7 +388,7 @@ async function explainUnauthorizedSearch(context: TestContext): Promise<void> {
 	const content: string = await readToolMessage(requests);
 	assert.match(content, /401/);
 	assert.match(content, /DeepSeek/i);
-	assert.match(content, /DEEPSEEK_SEARCH_API_KEY/);
+	assert.match(content, /API Key/);
 	assert.ok(!content.includes(config.apiKey));
 	assert.equal(events[0]?.type, "tool-call");
 	assert.equal(events[1]?.type, "tool-error");
@@ -365,7 +416,7 @@ async function cancelDuringSearch(context: TestContext): Promise<void> {
 
 	const requests: Request[] = mockTurn(context, abortSearch, "取消后不应生成答复");
 	const tokens: string[] = [];
-	await assert.rejects(runAgent(config, session, query, {
+	await assert.rejects(runAgent(searchConfig, session, query, {
 		abortSignal: controller.signal,
 		onToken: tokens.push.bind(tokens),
 	}), /取消/);
@@ -409,6 +460,67 @@ interface IHistoryToolResult {
 function toolCall(index: number, id: string, name: string, args: object): object {
 	return { index, id, type: "function", function: { name, arguments: JSON.stringify(args) } };
 }
+
+/**
+ * 验证兼容 DeepSeek 模型回传推理并在切到另一模型时只保留可移植历史
+ * @param context 用于拦截兼容网关请求
+ */
+async function runCompatibleDeepSeekTurns(context: TestContext): Promise<void> {
+	const compatibleDeepSeek: IOpenAIConfig = {
+		...config, provider: "openai-compatible", apiType: "chat-completions", deepseekChat: true, webSearch: true,
+		baseURL: "https://custom-provider.example.invalid/gateway/v1",
+		modelName: "deepseek-v4.1-flash", reasoningEffort: "xhigh",
+	};
+	const switched: IOpenAIConfig = { ...compatibleDeepSeek, modelName: "gpt-6.2-sol", deepseekChat: false };
+	const reasoning: string = "同一模型专用推理";
+	const requests: IChatRequest[] = [];
+	/**
+	 * 让首步调用本地时间工具，并记录供后续步骤验证的请求体
+	 * @param input SDK 请求的网关地址
+	 * @param init SDK 使用的请求选项
+	 */
+	async function respond(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+		const request: Request = new Request(input, init);
+		assert.equal(request.url, `${compatibleDeepSeek.baseURL}/chat/completions`);
+		requests.push(await request.json() as IChatRequest);
+		if (requests.length === 1) {
+			return chatStream(
+				chatChunk({ role: "assistant", reasoning_content: reasoning, content: "我会查询当前时间" }),
+				chatChunk({ tool_calls: [{ index: 0, id: "call-time", type: "function",
+					function: { name: "getCurrentDateTime", arguments: "{" } }] }),
+				chatChunk({ tool_calls: [{ index: 0, id: "call-time", type: "", function: { arguments: "}" } }] },
+					"tool_calls"),
+			);
+		}
+
+		return streamCompletion({ role: "assistant", content: "已完成" }, "stop");
+	}
+
+	/** 丢弃本测试中的流式正文 */
+	function ignoreText(): void {}
+
+	context.mock.method(globalThis, "fetch", respond);
+	const session: SessionHistory = new SessionHistory();
+	await runAgent(compatibleDeepSeek, session, "查询当前时间", { onToken: ignoreText });
+	await runAgent(compatibleDeepSeek, session, "在同一模型继续", { onToken: ignoreText });
+	await runAgent(switched, session, "切换到 GPT 继续", { onToken: ignoreText });
+	assert.equal(requests.length, 4);
+	const [initial, afterTool, sameModel, otherModel]: IChatRequest[] = requests;
+	assert.ok(initial && afterTool && sameModel && otherModel);
+	assert.equal(initial.model, compatibleDeepSeek.modelName);
+	assert.equal(initial.reasoning_effort, "xhigh");
+	assert.doesNotMatch(JSON.stringify(initial.tools), /webSearch/);
+	assert.match(String(initial.messages[0]?.content), /Web search is unavailable/);
+	assert.equal(afterTool.messages.at(-2)?.reasoning_content, reasoning);
+	assert.equal(afterTool.messages.at(-2)?.tool_calls?.[0]?.function.arguments, "{}");
+	assert.equal(afterTool.messages.at(-1)?.tool_call_id, "call-time");
+	assert.equal(sameModel.messages[2]?.reasoning_content, reasoning);
+	assert.equal(otherModel.model, switched.modelName);
+	assert.doesNotMatch(JSON.stringify(otherModel.messages), /同一模型专用推理|deepSeekReasoningOrigin/);
+	assert.match(JSON.stringify(otherModel.messages), /call-time/);
+}
+
+void test("兼容网关的 DeepSeek 拼接空 type 的工具参数增量并按模型回传推理和结果", runCompatibleDeepSeekTurns);
 
 /**
  * 从实际发给网关的消息中获取指定工具结果
@@ -660,7 +772,7 @@ async function traceWithoutPayloads(context: TestContext): Promise<void> {
 
 	/** 开启一次真实模型和工具流，网络由 fetch 夹具隔离 */
 	function run(): Promise<IRunResult> {
-		return runAgent(config, messages, { onToken: start });
+		return runAgent(searchConfig, messages, { onToken: start });
 	}
 
 	/** 将未脱敏的本地错误交给调用方 */
@@ -673,6 +785,19 @@ async function traceWithoutPayloads(context: TestContext): Promise<void> {
 		return traceTurn("trace-session", fail);
 	}
 
+	/** 返回脱敏的网关故障结果，避免通过异常标记追踪 */
+	function gatewayFailure(): Promise<TRunOutcome> {
+		return Promise.resolve({ gatewayFailure: "网关响应格式无效。" });
+	}
+
+	/**
+	 * 确定追踪中的轮次是否因网关失败而结束
+	 * @param outcome 已脱敏的轮次结果
+	 */
+	function failedGateway(outcome: TRunOutcome): boolean {
+		return "gatewayFailure" in outcome;
+	}
+
 	Laminar.initialize({
 		projectApiKey: "local-trace-fixture", instrumentModules: {},
 		spanProcessor: { onStart: start, onEnd: end, forceFlush: flush, shutdown: flush },
@@ -682,13 +807,15 @@ async function traceWithoutPayloads(context: TestContext): Promise<void> {
 		assert.equal(result.text, answer);
 		assert.ok((await readToolMessage(requests)).includes(payload));
 		await assert.rejects(traceFailure, failure);
+		assert.deepEqual(await traceTurn("trace-session", gatewayFailure, failedGateway),
+			{ gatewayFailure: "网关响应格式无效。" });
 	} finally {
 		await Laminar.shutdown();
 	}
 
 	const model: IObservedSpan | undefined = spans.find(isModelSpan);
-	assert.equal(model?.attributes[LaminarAttributes.REQUEST_MODEL], config.modelName);
-	assert.ok(spans.some(isFailedTurn));
+	assert.equal(model?.attributes[LaminarAttributes.REQUEST_MODEL], searchConfig.modelName);
+	assert.equal(spans.filter(isFailedTurn).length, 2);
 	const exported: string = JSON.stringify(spans);
 	for (const text of [payload, answer, failure.message, config.apiKey, query]) {
 		assert.ok(!exported.includes(text), "追踪包含会话原文");
@@ -696,9 +823,10 @@ async function traceWithoutPayloads(context: TestContext): Promise<void> {
 }
 
 void test("runAgent 将 webSearch 的版本和 URL 交回模型生成流式答复", searchAndAnswer);
-void test("runAgent 未配置 DeepSeek Search 凭据时仅保留聊天与现有工具", runWithoutSearchCredential);
+void test("runAgentOutcome 在 SSE 响应中断时返回脱敏错误并跳过历史提交", unexpectedStreamShape);
+void test("runAgent 的 OpenAI 兼容网关保留聊天工具且不调用其他网关的搜索", runWithoutSearchCapability);
 void test("runAgent 触发 activity_limit 时取消在途 Chat Completions 并返回预算原因", cancelAtActivityLimit);
-void test("runAgent 保留 webSearch 调用顺序和第二条 URL 供下一轮直接追问", followUpOnSearch);
+void test("runAgent 保留 DeepSeek 推理和 webSearch 结果供同一模型的下一轮追问", followUpOnSearch);
 void test("runAgent 在 webSearch 返回 HTTP 401 后转发鉴权错误并继续答复", explainUnauthorizedSearch);
 void test("runAgent 在 webSearch 期间取消时中止本轮请求", cancelDuringSearch);
 void test("runAgent 压缩后保留 AGENTS.md 并可通过 readHistoryItem 找回旧日志", recoverAfterCompaction);

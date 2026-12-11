@@ -1,15 +1,25 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const repo = realpathSync.native(fileURLToPath(new URL("../", import.meta.url)));
 
+/**
+ * 将公开配置示例复制到归档根目录下的配置目录
+ * @param bundle 发布包内容的暂存目录
+ */
+export function stageSettingsExample(bundle) {
+	const directory = join(bundle, ".nca");
+	mkdirSync(directory);
+	copyFileSync(join(repo, ".nca", "settings.example.json"), join(directory, "settings.example.json"));
+}
+
 /** 从包管理器子进程环境中移除运行时配置和常见加载器变量 */
 export function releaseEnvironment() {
 	const env = { ...process.env };
 	for (const name of Object.keys(env)) {
-		if (/^(OPENAI_|DEEPSEEK_SEARCH_API_KEY$|LMNR_|DOTENV_|NODE_OPTIONS$|LD_)/iu.test(name)) {
+		if (/^(OPENAI_|DEEPSEEK_|LMNR_|DOTENV_|NODE_OPTIONS$|LD_)/iu.test(name)) {
 			delete env[name];
 		}
 	}

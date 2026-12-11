@@ -151,7 +151,7 @@ export class TerminalGuide {
 				`Permissions: ${state.scope}${state.executionAvailable ? "" : " (local execution unavailable)"}`,
 				`Context:     ${state.contextWindow === undefined ? "not configured" : String(state.contextWindow)}`,
 				...(state.searchAvailable === undefined ? [] : [
-					`Web search:  ${state.searchAvailable ? "available" : "unavailable (DEEPSEEK_SEARCH_API_KEY)"}`,
+					`Web search:  ${state.searchAvailable ? "available" : "unavailable"}`,
 				]),
 				...(usage === "" ? [] : [usage]),
 				...(state.permissionStatus === undefined ? [] : [state.permissionStatus]),

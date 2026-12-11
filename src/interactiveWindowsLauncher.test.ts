@@ -17,14 +17,21 @@ async function windowsLauncher(): Promise<void> {
 		const app: string = join(bin, "..", "versions", "fixture");
 		const dist: string = join(app, "node_modules", "nano-cli-agent", "dist");
 		const workspace: string = join(root, "test worktree");
-		await Promise.all([mkdir(bin, { recursive: true }), mkdir(dist, { recursive: true }), mkdir(workspace)]);
+		const userConfig: string = join(root, ".nano-cli-agent");
+		await Promise.all([
+			mkdir(bin, { recursive: true }), mkdir(dist, { recursive: true }), mkdir(workspace), mkdir(userConfig),
+		]);
 		const shim: string = join(bin, "nca.cmd");
 		const captureSpawn: string = join(app, "capture-spawn.mjs");
 		const cli: string = [
 			"import { readFileSync } from 'node:fs';",
+			"import { homedir } from 'node:os';",
+			"import { join } from 'node:path';",
 			"const input = readFileSync(0, 'utf8');",
-			"const config = readFileSync(process.env.DOTENV_CONFIG_PATH, 'utf8');",
-			"process.stdout.write(JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2), config, input }));",
+			"const config = JSON.parse(readFileSync(join(homedir(), '.nano-cli-agent', 'settings.json'), 'utf8'));",
+			"const dotenv = process.env.DOTENV_CONFIG_PATH;",
+			"const result = { cwd: process.cwd(), args: process.argv.slice(2), config, input, dotenv };",
+			"process.stdout.write(JSON.stringify(result));",
 			"process.stderr.write('fixture-stderr');",
 			"process.exitCode = process.argv.includes('--help') ? 0 : 47;",
 		].join("\n");
@@ -58,11 +65,12 @@ async function windowsLauncher(): Promise<void> {
 			"childProcess.spawn = recordSpawn;",
 			"syncBuiltinESMExports();",
 		].join("\n");
+		const config: Record<string, string> = { defaultProfile: "zip-inline" };
 		await Promise.all([
 			copyFile(new URL("nca.cmd", templates), shim),
 			copyFile(new URL("launch.mjs", templates), join(app, "launch.mjs")),
 			copyFile(process.execPath, join(app, "node.exe")), writeFile(join(bin, "..", "current.txt"), "fixture\r\n"),
-			writeFile(join(app, ".env"), "NCA_FIXTURE=zip-inline\n"), writeFile(join(dist, "cli.js"), cli),
+			writeFile(join(userConfig, "settings.json"), JSON.stringify(config)), writeFile(join(dist, "cli.js"), cli),
 			writeFile(join(dist, "..", "package.json"), "{\"type\":\"module\"}\n"),
 			writeFile(join(dist, "terminalWindowSettings.js"), settings), writeFile(captureSpawn, capture),
 		]);
@@ -70,7 +78,7 @@ async function windowsLauncher(): Promise<void> {
 		const system: string = process.env["SystemRoot"] ?? "C:\\Windows";
 		const command: string = join(system, "System32", "cmd.exe");
 		const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: undefined,
-			DOTENV_CONFIG_PATH: join(workspace, "wrong.env"), LOCALAPPDATA: root, NCA_LAUNCH_TEST_SHIM: shim };
+			DOTENV_CONFIG_PATH: undefined, LOCALAPPDATA: root, USERPROFILE: root, NCA_LAUNCH_TEST_SHIM: shim };
 		const input: string = "cli stdin 中文\n";
 		/**
 		 * 通过已安装的 cmd shim 调用启动器，项目路径始终独立传递
@@ -91,13 +99,13 @@ async function windowsLauncher(): Promise<void> {
 		const help: SpawnSyncReturns<string> = launch("--inline --help", { NCA_LAUNCH_TEST_WINDOW: "read-error" });
 		assert.equal(help.status, 0, help.stderr);
 		assert.deepEqual(JSON.parse(help.stdout), {
-			cwd: workspace, args: ["--help"], config: "NCA_FIXTURE=zip-inline\n", input,
+			cwd: workspace, args: ["--help"], config, input,
 		});
 		assert.equal(help.stderr, "fixture-stderr");
 		const resume: SpawnSyncReturns<string> = launch("--inline resume \"id with spaces\"");
 		assert.equal(resume.status, 47, resume.stderr);
 		assert.deepEqual(JSON.parse(resume.stdout), {
-			cwd: workspace, args: ["resume", "id with spaces"], config: "NCA_FIXTURE=zip-inline\n", input,
+			cwd: workspace, args: ["resume", "id with spaces"], config, input,
 		});
 		assert.equal(resume.stderr, "fixture-stderr");
 		const normal: SpawnSyncReturns<string> = launch("--help");

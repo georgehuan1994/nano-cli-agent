@@ -4,7 +4,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-import { pnpm, releaseEnvironment, repo, run, stageDependencies } from "./release-common.mjs";
+import { pnpm, releaseEnvironment, repo, run, stageDependencies, stageSettingsExample } from "./release-common.mjs";
 
 const templates = join(repo, "scripts", "linux-release");
 
@@ -61,9 +61,9 @@ export function buildRelease(runtime, installAfterBuild) {
 		}
 
 		copyFileSync(join(templates, "launch.mjs"), join(app, "launch.mjs"));
-		copyFileSync(join(repo, ".env.example"), join(bundle, ".env.example"));
+		stageSettingsExample(bundle);
 		for (const entry of readdirSync(bundle, { recursive: true, withFileTypes: true })) {
-			if (entry.isSymbolicLink() || (entry.name.startsWith(".env") && entry.name !== ".env.example")) {
+			if (entry.isSymbolicLink() || entry.name.startsWith(".env")) {
 				throw new Error(`发布包包含不受支持的文件 ${join(entry.parentPath, entry.name)}`);
 			}
 		}
@@ -81,7 +81,7 @@ export function buildRelease(runtime, installAfterBuild) {
 		}
 
 		const archive = join(stage, name);
-		run("tar", ["-czf", archive, "-C", bundle, "install.sh", "install.mjs", "nca", ".env.example", "app"], stage, env);
+		run("tar", ["-czf", archive, "-C", bundle, "install.sh", "install.mjs", "nca", ".nca", "app"], stage, env);
 		renameSync(archive, join(output, name));
 		console.log(`发布包已生成 ${join(output, name)}`);
 	} finally {

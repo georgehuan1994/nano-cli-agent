@@ -5,8 +5,8 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { basename, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, dirname, join, relative } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const updatePathCommand = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -118,9 +118,12 @@ function removeLegacyShim(bin) {
  * @param root 当前用户的独立安装目录
  * @param updatePath 注册命令目录的函数
  */
-export function install(bundle, root, updatePath = registerUserPath) {
+export async function install(bundle, root, updatePath = registerUserPath) {
 	const app = join(bundle, "app");
-	for (const file of ["node.exe", ".env", "launch.mjs", "node_modules/nano-cli-agent/dist/cli.js"]) {
+	for (const file of [
+		"node.exe", "launch.mjs", "node_modules/nano-cli-agent/dist/cli.js",
+		"node_modules/nano-cli-agent/dist/installUserSettings.js",
+	]) {
 		if (!lstatSync(join(app, file), { throwIfNoEntry: false })?.isFile()) {
 			throw new Error(`发布包缺少文件 ${file}，请先解压完整发布包`);
 		}
@@ -131,20 +134,38 @@ export function install(bundle, root, updatePath = registerUserPath) {
 	const bin = prepareDirectory(join(root, "bin"));
 	const versions = prepareDirectory(join(root, "versions"));
 	const version = mkdtempSync(join(versions, "install-"));
+	let activated = false;
 	try {
 		cpSync(app, version, { recursive: true });
-		const shim = join(bin, "nca.cmd");
-		if (!existsSync(shim) || !readFileSync(shim).equals(command)) {
-			replaceFile(shim, command);
+		const result = spawnSync(join(version, "node.exe"), [join(version, "launch.mjs"), "--inline", "--help"], {
+			cwd: version, stdio: "pipe", windowsHide: true,
+		});
+		if (result.error !== undefined || result.status !== 0) {
+			throw new Error("无法启动安装候选版本，请检查系统和发布包。", { cause: result.error });
 		}
 
-		updatePath(bin);
-		// 旧会话可能仍持有 Node 和原生 DLL，保留已安装的旧版本
-		replaceFile(join(root, "current.txt"), `${basename(version)}\r\n`);
+		const helper = join(version, "node_modules", "nano-cli-agent", "dist", "installUserSettings.js");
+		const { installUserSettings } = await import(pathToFileURL(helper).href);
+		/** 配置提交后切换版本，锁内的激活失败会触发配置回滚 */
+		function activate() {
+			updatePath(bin);
+			const shim = join(bin, "nca.cmd");
+			if (!existsSync(shim) || !readFileSync(shim).equals(command)) {
+				replaceFile(shim, command);
+			}
+
+			// 旧会话可能仍持有 Node 和原生 DLL，保留已安装的旧版本
+			replaceFile(join(root, "current.txt"), `${basename(version)}\r\n`);
+			activated = true;
+		}
+
+		await installUserSettings(join(dirname(root), "settings.json"), activate);
 	} catch (error) {
-		const actual = realpathSync.native(version);
-		if (relative(versions, actual) === basename(version)) {
-			rmSync(actual, { recursive: true, force: true, maxRetries: 3 });
+		if (!activated) {
+			const actual = realpathSync.native(version);
+			if (relative(versions, actual) === basename(version)) {
+				rmSync(actual, { recursive: true, force: true, maxRetries: 3 });
+			}
 		}
 
 		throw error;
@@ -156,7 +177,7 @@ export function install(bundle, root, updatePath = registerUserPath) {
 }
 
 /** 安装当前发布包并说明调用方式 */
-function main() {
+async function main() {
 	if (process.platform !== "win32" || process.arch !== "x64") {
 		throw new Error("Nano CLI Agent 安装包需要 Windows x64");
 	}
@@ -164,7 +185,7 @@ function main() {
 	const bundle = fileURLToPath(new URL("./", import.meta.url));
 	const profile = realpathSync.native(userInfo().homedir);
 	const root = join(profile, ".nano-cli-agent", "install");
-	install(bundle, root);
+	await install(bundle, root);
 	console.log(`Nano CLI Agent 已安装到 ${root}`);
 	console.log("打开新终端，在目标目录输入 nca");
 }
@@ -172,7 +193,7 @@ function main() {
 const entry = process.argv[1];
 if (entry !== undefined && existsSync(entry) && relative(realpathSync.native(entry), fileURLToPath(import.meta.url)) === "") {
 	try {
-		main();
+		await main();
 	} catch (error) {
 		console.error(error instanceof Error ? error.message : String(error));
 		process.exitCode = 1;

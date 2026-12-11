@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative } from "node:path";
 import { type Mock, test, type TestContext } from "node:test";
@@ -9,13 +9,14 @@ import type { evaluate } from "@lmnr-ai/lmnr";
 import type { LanguageModel } from "ai";
 import { MockLanguageModelV2 } from "ai/test";
 
-import { readOpenAIConfig } from "../src/agent/config.js";
+import { normalizeOpenAIEndpoint } from "../src/agent/config.js";
 import type { TEvalSuite } from "../src/eval/dataset.js";
 import { shouldOpenReport } from "../src/eval/openReport.js";
 import { ReportedEvaluationError, runLocalEvaluation } from "../src/eval/runLocalSuite.js";
 import { loadSingleCases, parseEvalCases, type TEvalCase, type TEvalTarget } from "../src/eval/single/cases.js";
 import { scoreSelection } from "../src/eval/single/scoring.js";
 import { readLaminarConfig } from "../src/laminar.js";
+import type { IOpenAIConfig } from "../src/types.js";
 
 type TEvaluate = typeof evaluate<TEvalCase["data"], TEvalTarget, string[]>;
 type TModelReply = Awaited<ReturnType<MockLanguageModelV2["doGenerate"]>>;
@@ -161,6 +162,18 @@ void test("模型请求失败时，runLocalEvaluation 保留首条用例的中�
  */
 async function runCliScenarios(context: TestContext): Promise<void> {
 	const directory: string = createReportDirectory(context);
+	const home: string = createReportDirectory(context);
+	const settings: string = join(home, process.platform === "win32" ? ".nano-cli-agent" : "nano-cli-agent");
+	mkdirSync(settings);
+	writeFileSync(join(settings, "settings.json"), JSON.stringify({
+		defaultProfile: "fixture-profile",
+		providers: { fixture: {
+			name: "Fixture", type: "openai-compatible", apiType: "chat-completions",
+			baseURL: "http://127.0.0.1:1", apiKey: "test-key",
+			models: { "fixture-profile": { id: "test-model", name: "Fixture Model", toolCalling: true } },
+		} },
+		laminar: { apiKey: "test-project-key" },
+	}), "utf8");
 	const reports: string[] = [];
 	const viewedReports: string[] = [];
 	const laminarCalls: TEvalSuite[] = [];
@@ -168,8 +181,12 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 	let failModel: boolean = false;
 	let failViewer: boolean = false;
 
-	/** 创建同时支持任务回复和裁判评分的本地模型 */
-	function createModel(): MockLanguageModelV2 {
+	/**
+	 * 创建同时支持任务回复和裁判评分的本地模型
+	 * @param config 评估与交互入口共用的模型设置
+	 */
+	function createModel(config: IOpenAIConfig): MockLanguageModelV2 {
+		assert.equal(config.modelName, "test-model");
 		/**
 		 * 根据请求的响应格式区分 Agent 和裁判
 		 * @param request 模型请求及其输出格式
@@ -249,7 +266,7 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 	}
 
 	context.mock.module(new URL("../src/agent/config.ts", import.meta.url), {
-		namedExports: { createOpenAIModel: createModel, readOpenAIConfig },
+		namedExports: { createOpenAIModel: createModel, normalizeOpenAIEndpoint },
 	});
 	context.mock.module(new URL("../src/eval/runLocalSuite.ts", import.meta.url), {
 		namedExports: { runLocalEvaluation: runInDirectory, ReportedEvaluationError },
@@ -266,18 +283,20 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 	context.mock.method(process.stderr, "write", recordError);
 	const standardOutput: Mock<typeof process.stdout.write> = context.mock.method(process.stdout, "write");
 	const { argv, env, exitCode }: NodeJS.Process = process;
+	const originalProfile: string | undefined = env["USERPROFILE"];
 	try {
+		// Windows 的 os.homedir 读取原生环境，需在替换 JS 环境对象之前设置
+		process.env["USERPROFILE"] = home;
 		process.env = {
 			...env,
 			CI: "true",
 			DISPLAY: ":99",
-			OPENAI_BASE_URL: "http://127.0.0.1:1",
-			OPENAI_API_KEY: "test-key",
-			OPENAI_MODEL: "test-model",
-			LMNR_PROJECT_API_KEY: "test-project-key",
+			USERPROFILE: home,
+			XDG_CONFIG_HOME: home,
+			NCA_PROFILE: "fixture-profile",
 		};
 		await invoke([], "default");
-		assert.equal(process.exitCode, exitCode);
+		assert.equal(process.exitCode, exitCode, terminal);
 		assert.equal(reports.length, 1);
 		assert.ok(reports[0]);
 		const fullReport: string = readFileSync(reports[0], "utf8");
@@ -353,6 +372,12 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 	} finally {
 		process.argv = argv;
 		process.env = env;
+		if (originalProfile === undefined) {
+			delete process.env["USERPROFILE"];
+		} else {
+			process.env["USERPROFILE"] = originalProfile;
+		}
+
 		process.exitCode = exitCode;
 	}
 }
@@ -386,7 +411,7 @@ function createMockModel(): MockLanguageModelV2 {
  */
 async function compareRoutingScores(context: TestContext): Promise<void> {
 	const cases: TEvalCase[] = loadSingleCases("shell-tools");
-	const laminarConfig = readLaminarConfig({ LMNR_PROJECT_API_KEY: " test-project-key " });
+	const laminarConfig = readLaminarConfig("test-project-key");
 	assert.ok(laminarConfig);
 	const runOptions = { modelName: "mock-model", laminarConfig };
 	const sdkResult = { averageScores: {}, projectId: "test-project", evaluationId: "test-evaluation", url: "test-url" };

@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
-import { access, stat } from "node:fs/promises";
-import { delimiter, isAbsolute, join } from "node:path";
+import { access, realpath, stat } from "node:fs/promises";
+import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 
 /**
  * 判断环境变量名是否指向可执行文件搜索路径
@@ -13,8 +13,9 @@ function isPathKey(key: string): boolean {
 /**
  * 获取 PATH 上 VS Code 的直接启动入口
  * @param env 当前进程的系统环境
+ * @param excludedRoot 打开私有配置时必须跳过的真实工作树根
  */
-export async function findVSCode(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+export async function findVSCode(env: NodeJS.ProcessEnv, excludedRoot?: string): Promise<string | undefined> {
 	const pathKey: string | undefined = Object.keys(env).find(isPathKey);
 	const path: string = pathKey === undefined ? "" : env[pathKey] ?? "";
 	for (const entry of path.split(delimiter)) {
@@ -36,9 +37,17 @@ export async function findVSCode(env: NodeJS.ProcessEnv): Promise<string | undef
 
 		for (const candidate of candidates) {
 			try {
-				if ((await stat(candidate)).isFile()) {
-					await access(candidate, constants.X_OK);
-					return candidate;
+				const resolved: string = await realpath(candidate);
+				if (excludedRoot !== undefined) {
+					const fromRoot: string = relative(excludedRoot, resolved);
+					if (!isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`)) {
+						continue;
+					}
+				}
+
+				if ((await stat(resolved)).isFile()) {
+					await access(resolved, constants.X_OK);
+					return excludedRoot === undefined ? candidate : resolved;
 				}
 			} catch {
 				// 此处没有直接可启动的 VS Code，继续检查 PATH 上的安装

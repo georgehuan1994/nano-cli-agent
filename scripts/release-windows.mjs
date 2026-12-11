@@ -4,7 +4,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-import { pnpm, releaseEnvironment, repo, run, stageDependencies } from "./release-common.mjs";
+import { pnpm, releaseEnvironment, repo, run, stageDependencies, stageSettingsExample } from "./release-common.mjs";
 const templates = join(repo, "scripts", "windows-release");
 const tar = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
 
@@ -46,11 +46,6 @@ function checkBundle(app, cli) {
  */
 export function buildRelease(runtime, installAfterBuild) {
 	checkRuntime(runtime.version);
-	const envFile = join(repo, ".env");
-	if (!statSync(envFile, { throwIfNoEntry: false })?.isFile()) {
-		throw new Error("请先在项目目录准备 .env");
-	}
-
 	const manifest = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
 	const output = join(repo, "release");
 	mkdirSync(output, { recursive: true });
@@ -87,9 +82,9 @@ export function buildRelease(runtime, installAfterBuild) {
 		}
 
 		copyFileSync(join(templates, "launch.mjs"), join(app, "launch.mjs"));
+		stageSettingsExample(bundle);
 		process.stdout.write(`正在验证随包 Node.js v${runtime.version}、原生依赖和 CLI 入口\n`);
 		checkBundle(app, cli);
-		copyFileSync(envFile, join(app, ".env"));
 		if (installAfterBuild) {
 			// 安装继承启动 pnpm 的权限，避免仓库内的 Node 带 Low 完整性标签时无法写入用户目录
 			run(process.execPath, [join(bundle, "install.mjs")], bundle, process.env, "inherit");
@@ -99,7 +94,7 @@ export function buildRelease(runtime, installAfterBuild) {
 		process.stdout.write("正在生成 ZIP 安装包\n");
 		const archive = join(stage, name);
 		// 显式列出根条目，避免带 ./ 前缀的 ZIP 在 Windows 资源管理器中显示为空
-		run(tar, ["-a", "-cf", archive, "-C", bundle, ...installerFiles, "app"], stage);
+		run(tar, ["-a", "-cf", archive, "-C", bundle, ...installerFiles, ".nca", "app"], stage);
 		renameSync(archive, artifact);
 	} finally {
 		// 回收由本次发布创建且仍位于真实发布目录下的暂存区

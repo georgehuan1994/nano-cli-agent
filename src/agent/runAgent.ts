@@ -1,6 +1,5 @@
 import { Laminar, LaminarAttributes } from "@lmnr-ai/lmnr";
 import {
-	APICallError,
 	type LanguageModel,
 	type LanguageModelUsage,
 	type ModelMessage,
@@ -11,16 +10,17 @@ import {
 } from "ai";
 
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
-import { createOpenAIModel } from "./config.js";
+import { createOpenAIModel, gatewayFailureMessage } from "./config.js";
 import { checkInputFits, ContextWindow, ContextWindowError } from "./context/contextWindow.js";
 import { type HistoryTurn, type IHistoryCommit, SessionHistory } from "./context/sessionHistory.js";
 import type { ExecutionSession } from "./execution/session.js";
 import type { TPlanOutcome } from "./sessions/plan.js";
-import { filterCompatibleMessages } from "./system/filterMessages.js";
+import { deepSeekReasoningOrigin, filterCompatibleMessages, tagDeepSeekReasoning } from "./system/filterMessages.js";
 import type { IProjectInstructions } from "./system/projectInstructions.js";
 import { buildInteractiveSystemPrompt } from "./system/prompt.js";
 import { createPlanTools, type IPlanTools } from "./tools/plan.js";
 import { createTools } from "./tools/registry.js";
+import { canSearchWeb, createWebSearchTool, type IWebSearchTool } from "./tools/webSearch.js";
 import { type TurnBudget, TurnBudgetError } from "./turnBudget.js";
 
 /** 工具调用及其执行结果或错误 */
@@ -54,6 +54,13 @@ export interface IRunResult {
 	planOutcome?: TPlanOutcome;
 }
 
+export interface IGatewayFailure {
+	/** 已脱敏、可以直接写入终端和会话日志的失败信息 */
+	readonly gatewayFailure: string;
+}
+
+export type TRunOutcome = IRunResult | IGatewayFailure;
+
 const PLAN_INSTRUCTIONS: string = [
 	"Plan mode is read-only. Explore the workspace using the available tools and do not execute or edit files.",
 	"Search for the relevant entry points and read only what is needed to resolve the design and its risks.",
@@ -71,7 +78,7 @@ const PLAN_INSTRUCTIONS: string = [
 function systemPromptForRound(
 	config: IOpenAIConfig, instructions: IProjectInstructions | undefined, planning: boolean,
 ): string {
-	const base: string = buildInteractiveSystemPrompt(instructions, !planning && config.searchApiKey !== undefined);
+	const base: string = buildInteractiveSystemPrompt(instructions, !planning && canSearchWeb(config));
 	return planning ? `${base}\n\n${PLAN_INSTRUCTIONS}` : base;
 }
 
@@ -90,7 +97,8 @@ export function checkInteractiveInput(
 ): Promise<void> {
 	const turn: HistoryTurn = new SessionHistory().begin(prompt);
 	const planTools: ToolSet | undefined = planRoot === undefined ? undefined : createPlanTools(planRoot).tools;
-	const tools: ToolSet = createTools(config.searchApiKey, turn, undefined, executionSession, planTools);
+	const webSearch: IWebSearchTool | undefined = planTools === undefined ? createWebSearchTool(config) : undefined;
+	const tools: ToolSet = createTools(webSearch, turn, undefined, executionSession, planTools);
 	const systemPrompt: string = systemPromptForRound(config, projectInstructions, planTools !== undefined);
 	return checkInputFits(config, tools, systemPrompt, prompt);
 }
@@ -124,12 +132,12 @@ function handleStreamError(): void {}
  * 一轮可以包含多个模型步骤，只有整轮成功才把原始消息和摘要写回会话
  * @param config OpenAI 配置
  * @param args 会话与本轮输入或独立消息数组，以及流式回调与取消信号
- * @returns 最终答复及本轮用量
+ * @returns 最终答复及本轮用量，或可直接展示的网关失败
  */
-export async function runAgent(
+export async function runAgentOutcome(
 	config: IOpenAIConfig,
 	...args: TTurnArguments
-): Promise<IRunResult> {
+): Promise<TRunOutcome> {
 	let turn: HistoryTurn;
 	let options: IRunOptions;
 
@@ -172,6 +180,7 @@ export async function runAgent(
 
 	try {
 		const model: LanguageModel = createOpenAIModel(config);
+		const reasoningOrigin: string | undefined = deepSeekReasoningOrigin(config);
 		let readLimit: number;
 
 		/** 历史工具执行时才读取本步骤的最大页长，因为每一步的剩余空间都可能不同 */
@@ -181,7 +190,9 @@ export async function runAgent(
 
 		// 历史工具从 turn 回查原始记录；ContextWindow 只决定这一次请求要发哪些消息
 		const plan: IPlanTools | undefined = options.planRoot === undefined ? undefined : createPlanTools(options.planRoot);
-		const tools: ToolSet = createTools(config.searchApiKey, turn, pageLimit, options.executionSession, plan?.tools);
+		const webSearch: IWebSearchTool | undefined = plan === undefined
+			? createWebSearchTool(config, budget, recordUsage) : undefined;
+		const tools: ToolSet = createTools(webSearch, turn, pageLimit, options.executionSession, plan?.tools);
 		const systemPrompt: string = systemPromptForRound(config, options.projectInstructions, plan !== undefined);
 		const context: ContextWindow = new ContextWindow(config, tools, model, turn,
 			abortSignal, recordUsage, systemPrompt, budget);
@@ -212,6 +223,11 @@ export async function runAgent(
 					} else if (part.type === "tool-call" || part.type === "tool-result" || part.type === "tool-error") {
 						options.onToolEvent?.(part);
 					} else if (part.type === "error") {
+						const gatewayFailure: string | undefined = gatewayFailureMessage(part.error);
+						if (gatewayFailure !== undefined && !abortSignal.aborted) {
+							return { gatewayFailure };
+						}
+
 						throw part.error;
 					} else if (part.type === "abort") {
 						throw new Error("模型请求已取消。");
@@ -235,7 +251,7 @@ export async function runAgent(
 			abortSignal.throwIfAborted();
 
 			// SDK 已执行本地工具，并把调用和结果放在消息里，先存入本轮供下一步使用
-			turn.stage(responseMessages);
+			turn.stage(tagDeepSeekReasoning(responseMessages, reasoningOrigin));
 			const planOutcome: TPlanOutcome | undefined = plan?.outcome();
 
 			// 最后一条是工具结果时，模型还没看过它，回到 prepare 再组装一次输入
@@ -280,9 +296,9 @@ export async function runAgent(
 			throw error;
 		}
 
-		const statusCode: number | undefined = APICallError.isInstance(error) ? error.statusCode : undefined;
-		if (statusCode !== undefined && statusCode > 0) {
-			throw new Error(`网关请求失败（HTTP ${String(statusCode)}）。`, { cause: error });
+		const gatewayFailure: string | undefined = gatewayFailureMessage(error);
+		if (gatewayFailure !== undefined) {
+			return { gatewayFailure };
 		}
 
 		throw new Error("模型请求失败，请检查网关地址、连接和模型配置。", { cause: error });
@@ -291,5 +307,19 @@ export async function runAgent(
 		turnLifetime.abort();
 	}
 
-	throw new Error("网关返回了空回复。");
+	return { gatewayFailure: "网关返回了空回复。" };
+}
+
+/**
+ * 保留给需要直接获取成功结果或异常的调用者使用的接口
+ * @param config 已校验的网关和模型配置
+ * @param args 会话、输入及流式回调
+ */
+export async function runAgent(config: IOpenAIConfig, ...args: TTurnArguments): Promise<IRunResult> {
+	const outcome: TRunOutcome = await runAgentOutcome(config, ...args);
+	if ("gatewayFailure" in outcome) {
+		throw new Error(outcome.gatewayFailure);
+	}
+
+	return outcome;
 }

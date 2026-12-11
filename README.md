@@ -1,6 +1,6 @@
 # Nano CLI Agent
 
-Nano CLI Agent（`nca`）是一个全屏终端助手。它通过 OpenAI 兼容网关与你对话，可以读取项目文件、应用补丁、运行命令，并保留会话与验证记录供审阅和续接。
+Nano CLI Agent（`nca`）是一个全屏终端助手。它支持 OpenAI、DeepSeek 和自定义兼容网关，可以读取项目文件、应用补丁、运行命令，并保留会话与验证记录供审阅和续接。
 
 <a href="screenshots/nca-default-window.png"><img src="screenshots/nca-default-window.png" width="640" alt="Nano CLI Agent 的 Windows 默认独立窗口（80 列 × 23 行）"></a>
 
@@ -17,21 +17,13 @@ Nano CLI Agent（`nca`）是一个全屏终端助手。它通过 OpenAI 兼容�
 
 ### 配置并启动
 
-选择支持 Chat Completions 和工具调用的模型，并准备三个网关变量。
-
-| 变量 | 填写内容 |
-| --- | --- |
-| `OPENAI_BASE_URL` | OpenAI 兼容网关地址，例如 `https://gateway.example.com/v1` |
-| `OPENAI_API_KEY` | 网关发放的 API Key |
-| `OPENAI_MODEL` | 网关识别的模型 ID |
-
-可以在启动终端设置这些环境变量。使用配置文件时，Windows ZIP 可读取随包 `.env`，Linux 默认读取 `~/.config/nano-cli-agent/.env`，源码入口默认读取启动目录的 `.env`。[配置示例](.env.example) · [各入口的配置方法](docs/usage.md#安装与配置)
+安装程序会创建用户配置，并在升级时自动更新兼容的旧版 `settings.json`。启动后在 `/settings` 的「提供商与模型」中为所选网关填写 API Key 或 `${变量名}`，然后在「默认模型」中选定日常使用的模型。从源码运行时可在 `/settings` 生成示例配置。 [配置示例](.nca/settings.example.json) · [网关配置和文件位置](docs/usage.md#配置模型网关)
 
 进入要处理的项目目录后运行 `nca`。Windows ZIP 打开的独立窗口默认为 80 列 × 23 行，可在 `/settings` 中修改或恢复默认尺寸。要留在当前终端，运行 `nca --inline`。[Windows 启动与窗口设置](docs/usage.md#windows-x64)
 
 用源码体验时，在仓库根目录按开发指南安装依赖后运行 `pnpm start`。[从源码启动](docs/development.md#本地开发与调试)
 
-也可以用 `nca -C <path>` 选择工作区。用 `--profile <name>` 指定已配置的模型，进入会话后用 `/model` 切换下一轮模型，用 `/settings` 核对配置来源。[模型 profile](docs/usage.md#在多个模型之间切换)
+也可以用 `nca -C <path>` 选择工作区。用 `--profile <name>` 指定已配置的模型，进入会话后用 `/model` 切换下一轮模型，用 `/settings` 管理默认模型、推理档位、网页搜索和窗口尺寸。 [模型 profile](docs/usage.md#在多个模型之间切换)
 
 ### 试一条任务
 

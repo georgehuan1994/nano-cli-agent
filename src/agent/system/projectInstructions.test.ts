@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -72,11 +72,21 @@ async function discoverLinkedMetadata(context: TestContext): Promise<void> {
 	const worktree: string = join(root, "worktree");
 	const child: string = join(worktree, "src");
 	const rules: string = join(worktree, "AGENTS.md");
+	const marker: string = join(worktree, ".git");
 	await mkdir(metadata);
 	await mkdir(child, { recursive: true });
-	await symlink(metadata, join(worktree, ".git"), process.platform === "win32" ? "junction" : "dir");
-	await writeFile(rules, "独立 Git 元数据目录对应的规则\n");
-	assert.equal(await findProjectInstructionsPath(child), rules);
+	await symlink(metadata, marker, process.platform === "win32" ? "junction" : "dir");
+	try {
+		await writeFile(rules, "独立 Git 元数据目录对应的规则\n");
+		assert.equal(await findProjectInstructionsPath(child), rules);
+	} finally {
+		// 先断开链接，避免 Windows 先删除目标后无法通过递归清理移除链接
+		if (process.platform === "win32") {
+			await rmdir(marker);
+		} else {
+			await unlink(marker);
+		}
+	}
 }
 
 /**

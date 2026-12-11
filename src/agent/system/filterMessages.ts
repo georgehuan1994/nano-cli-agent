@@ -1,5 +1,49 @@
 import type { AssistantContent, ModelMessage } from "ai";
 
+import type { IOpenAIConfig } from "../../types.js";
+import { usesDeepSeekChat } from "../config.js";
+
+/**
+ * 识别需要回传明文推理的 DeepSeek 网关和模型
+ * @param config 本轮已校验的选中模型
+ */
+export function deepSeekReasoningOrigin(config: IOpenAIConfig): string | undefined {
+	return usesDeepSeekChat(config) ? JSON.stringify([config.baseURL, config.modelName]) : undefined;
+}
+
+/**
+ * 标记生成推理的网关和模型，供同模型的后续请求复用
+ * @param messages 本次生成返回的 SDK 消息
+ * @param origin 本轮的 DeepSeek 网关和模型标识，其他提供方省略
+ */
+export function tagDeepSeekReasoning(messages: ModelMessage[], origin: string | undefined): ModelMessage[] {
+	if (origin === undefined) {
+		return messages;
+	}
+
+	const reasoningOrigin: string = origin;
+	/**
+	 * 仅在含推理的助手消息上保存本地标识
+	 * @param message SDK 返回的单条消息
+	 */
+	function tagAssistant(message: ModelMessage): ModelMessage {
+		if (message.role === "assistant" && typeof message.content !== "string") {
+			for (const part of message.content) {
+				if (part.type === "reasoning") {
+					return {
+						...message,
+						providerOptions: { ...message.providerOptions, nca: { deepSeekReasoningOrigin: reasoningOrigin } },
+					};
+				}
+			}
+		}
+
+		return message;
+	}
+
+	return messages.map(tagAssistant);
+}
+
 /**
  * 去除 SDK 保留的网关选项，同时继续使用正常的对话内容
  * @param source 消息或消息分段，可能带有网关专用字段

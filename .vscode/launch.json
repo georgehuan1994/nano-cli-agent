@@ -24,9 +24,6 @@
 			"runtimeExecutable": "node",
 			"program": "${workspaceFolder}/scripts/debug-local.mjs",
 			"cwd": "${workspaceFolder}",
-			"env": {
-				"DOTENV_CONFIG_PATH": "${workspaceFolder}/.env"
-			},
 			"console": "integratedTerminal",
 			"internalConsoleOptions": "neverOpen",
 			"autoAttachChildProcesses": true,

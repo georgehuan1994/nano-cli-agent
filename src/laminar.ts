@@ -2,10 +2,12 @@ import type * as laminarSdk from "@lmnr-ai/lmnr";
 
 export type TLaminarConfig = Required<Pick<laminarSdk.LaminarInitializeProps, "projectApiKey" | "instrumentModules">>;
 
-export function readLaminarConfig(env: NodeJS.ProcessEnv): TLaminarConfig | undefined {
-	const { LMNR_PROJECT_API_KEY: rawProjectApiKey }: NodeJS.ProcessEnv = env;
-	const projectApiKey: string = rawProjectApiKey?.trim() ?? "";
-	return projectApiKey === "" ? undefined : { projectApiKey, instrumentModules: {} };
+/**
+ * 构造已通过用户设置解析的追踪配置
+ * @param apiKey 从用户设置读取的密钥
+ */
+export function readLaminarConfig(apiKey: string): TLaminarConfig {
+	return { projectApiKey: apiKey, instrumentModules: {} };
 }
 
 export async function initializeLaminar(config: TLaminarConfig | undefined): Promise<void> {
@@ -21,8 +23,11 @@ export async function initializeLaminar(config: TLaminarConfig | undefined): Pro
  * 关联本轮追踪，避免 SDK 把工具结果或异常原文附到 span
  * @param sessionId 同一次交互启动的会话编号
  * @param run 当前用户轮次的实际处理函数
+ * @param isFailure 判定正常返回的结果是否代表已处理的失败
  */
-export async function traceTurn<TResult>(sessionId: string, run: () => Promise<TResult>): Promise<TResult> {
+export async function traceTurn<TResult>(
+	sessionId: string, run: () => Promise<TResult>, isFailure?: (result: TResult) => boolean,
+): Promise<TResult> {
 	const { Laminar, observe }: typeof laminarSdk = await import("@lmnr-ai/lmnr");
 	if (!Laminar.initialized()) {
 		return run();
@@ -38,7 +43,12 @@ export async function traceTurn<TResult>(sessionId: string, run: () => Promise<T
 	/** 在追踪范围内仅记录失败状态，离开该范围后再抛异常 */
 	async function captureOutcome(): Promise<TOutcome> {
 		try {
-			return { value: await run() };
+			const value: TResult = await run();
+			if (isFailure?.(value) === true) {
+				Laminar.setSpanAttributes({ "nano.turn.outcome": "failed" });
+			}
+
+			return { value };
 		} catch (error) {
 			Laminar.setSpanAttributes({ "nano.turn.outcome": "failed" });
 			return { error };
