@@ -36,7 +36,7 @@ const commands = {
 	"deny terminal": {
 		description: "Linux PTY 审批夹具",
 		command: "printf '%s-%s\\n' nano-linux terminal; IFS= read -r line; printf 'pty-echo:%s\\n' \"$line\";"
-			+ ' printf pty-size:; stty size; exec -a nano-linux-host-child /usr/bin/sleep 120',
+			+ " printf pty-size:; stty size | tr ' ' x; exec -a nano-linux-host-child /usr/bin/sleep 120",
 		inputMode: "pty",
 		yieldTimeMs: 0,
 		hostReason: "验证宿主交互终端",
@@ -283,6 +283,62 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 		assert.ok(transcript.includes("\x1b[?1049l"), "CLI 退出后应恢复外层终端");
 	}
 
+	/**
+	 * 核对验证重跑、同文件的暂存和未暂存差异及批注草稿
+	 * @param child 由真实 PTY 承载的 nca
+	 */
+	async function verifyReview(child) {
+		const checkpoint = requestCount;
+		const original = transcript.length;
+		child.stdin.write("/review\r");
+		await waitForText("当前轮", original);
+		await waitForText("R 重跑验证", original);
+		const confirmation = transcript.length;
+		child.stdin.write("r");
+		await waitForText("确认重新运行验证", confirmation);
+		const rerun = transcript.length;
+		child.stdin.write("\r");
+		await waitForText(unavailable ? /重跑.*不可用/u : /重跑.*退出码 0/u, rerun);
+		await waitForText("R 重跑验证", rerun);
+
+		const backToChat = transcript.length;
+		child.stdin.write("\x1b");
+		await waitForText("Ask nca", backToChat);
+		const diff = transcript.length;
+		child.stdin.write("/diff\r");
+		await waitForText("mixed.txt", diff);
+		await waitForText("added.txt", diff);
+		await waitForText("staged-fixture-line", diff);
+		await waitForText("working-fixture-line", diff);
+		await waitForText("C 批注", diff);
+		const editing = transcript.length;
+		child.stdin.write("\x1b[Bc");
+		await waitForText(/mixed\.txt · L1/u, editing);
+		const saved = transcript.length;
+		child.stdin.write("\x1b[200~review draft feedback\x1b[201~\r");
+		await waitForText(/1 条批注/u, saved);
+		const next = transcript.length;
+		child.stdin.write("\x1b[C");
+		await waitForText("untracked-fixture-line", next);
+		const editingNext = transcript.length;
+		child.stdin.write("c");
+		await waitForText(/added\.txt · L1/u, editingNext);
+		const savedNext = transcript.length;
+		child.stdin.write("\x1b[200~second file feedback\x1b[201~\r");
+		await waitForText(/2 条批注/u, savedNext);
+		const draft = transcript.length;
+		child.stdin.write("\r");
+		await waitForText("review draft feedback", draft);
+		await waitForText("second file feedback", draft);
+		assert.equal(requestCount, checkpoint, "重跑验证和转入批注草稿不应调用模型网关");
+		assert.equal(run("git", ["show", ":mixed.txt"], workspace, env), "staged-fixture-line\n");
+		assert.equal(await readFile(join(workspace, "mixed.txt"), "utf8"), "working-fixture-line\n");
+
+		const cleared = transcript.length;
+		child.stdin.write("\x03");
+		await waitForText("Ask nca", cleared);
+	}
+
 	let session;
 	try {
 		session = startTerminal("new");
@@ -298,7 +354,10 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "written in workspace");
 			const outside = join(workspace, "..", "outside.txt");
 			assert.equal(await readFile(outside, "utf8"), "outside sentinel");
+		}
 
+		await verifyReview(child);
+		if (!unavailable) {
 			child.stdin.write("patch workspace\r");
 			await waitForTurn("patch-workspace-applied");
 			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "patched in workspace");
@@ -327,7 +386,8 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 			await waitForText(terminalMarker, approved);
 			child.stdin.write("linux-terminal-input\r");
 			await waitForText("pty-echo:linux-terminal-input", approved);
-			await waitForText(/pty-size:[1-9]\d* [1-9]\d*/u, approved);
+			// 行列分隔符使用实际字符，避免增量终端更新把空格变成光标移动
+			await waitForText(/pty-size:[1-9]\d*x[1-9]\d*/u, approved);
 			/** 识别获得宿主权限后实际启动的夹具 */
 			function hostChildPresent() {
 				return processPresent("nano-linux-host-child");
@@ -438,6 +498,26 @@ async function verifySupervisorLoss(node, execution, workspace, env) {
 	}
 }
 
+/**
+ * 创建含暂存、未暂存和未跟踪改动的真实 Git 夹具
+ * @param workspace 隔离的测试工作区
+ * @param env 独立用户环境
+ */
+async function prepareReviewWorktree(workspace, env) {
+	run("git", ["init", "-q"], workspace, env);
+	await writeFile(join(workspace, ".git", "info", "exclude"),
+		".env\n.nano-cli-agent-history.jsonl\nfixture.txt\ninside.txt\noutside-link\n");
+	const mixed = join(workspace, "mixed.txt");
+	await writeFile(mixed, "base-fixture-line\n");
+	run("git", ["add", "--", "mixed.txt"], workspace, env);
+	run("git", ["-c", "user.name=Review Fixture", "-c", "user.email=review@example.test", "commit", "-qm", "fixture"],
+		workspace, env);
+	await writeFile(mixed, "staged-fixture-line\n");
+	run("git", ["add", "--", "mixed.txt"], workspace, env);
+	await writeFile(mixed, "working-fixture-line\n");
+	await writeFile(join(workspace, "added.txt"), "untracked-fixture-line\n");
+}
+
 /** 构建、离线安装和验证 Linux 发布包 */
 async function verifyPackage() {
 	assert.equal(process.platform, "linux");
@@ -500,6 +580,7 @@ async function verifyPackage() {
 		await writeFile(join(workspace, "fixture.txt"), "工作区读取夹具\n");
 		await writeFile(join(fixture, "outside.txt"), "outside sentinel");
 		await symlink("../outside.txt", join(workspace, "outside-link"));
+		await prepareReviewWorktree(workspace, userEnv);
 		const execution = join(root, "dist", "agent", "execution", "linux");
 		const { linuxExecutionUnavailable } = await import(pathToFileURL(join(execution, "process.js")).href);
 		const unavailable = linuxExecutionUnavailable();

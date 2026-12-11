@@ -112,7 +112,7 @@ export async function copyReviewPath(renderer: CliRenderer, path: string): Promi
 			return "已复制路径。";
 		}
 
-		return result.terminal.status === "attempted" ? "已向终端发出路径复制请求。" : "剪贴板不可用，可展开详情查看路径。";
+		return result.terminal.status === "attempted" ? "已向终端发出路径复制请求。" : `剪贴板不可用 · ${path}`;
 	} finally {
 		await clipboard.dispose();
 	}

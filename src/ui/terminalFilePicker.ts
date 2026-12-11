@@ -14,10 +14,12 @@ export interface IFilePickerSource {
 interface IFilePreview {
 	/** 当前正在预览的相对路径 */
 	readonly path: string;
-	/** 返回列表时及时中止该次文件读取 */
+	/** 选中项改变或关闭时中止文件读取 */
 	readonly lifetime: AbortController;
 	/** 文件读取成功后，供渲染和插入使用的预览 */
 	content?: IFileReferencePreview;
+	/** 读取失败时显示在选中路径下方的诊断 */
+	error?: string;
 }
 
 const maxRows: number = 8;
@@ -47,8 +49,8 @@ export class TerminalFilePicker {
 	private selected: number = 0;
 	private first: number = 0;
 	private capacity: number = maxRows;
-	private working: boolean = false;
-	private error: string | undefined;
+	private loadingPaths: boolean = false;
+	private pathsError: string | undefined;
 	private preview: IFilePreview | undefined;
 
 	/**
@@ -82,7 +84,7 @@ export class TerminalFilePicker {
 		const lifetime: AbortController = new AbortController();
 		this.lifetime = lifetime;
 		this.view.visible = true;
-		this.working = true;
+		this.loadingPaths = true;
 		this.draw();
 		void this.loadPaths(lifetime.signal);
 	}
@@ -98,8 +100,8 @@ export class TerminalFilePicker {
 		this.matches = [];
 		this.selected = 0;
 		this.first = 0;
-		this.working = false;
-		this.error = undefined;
+		this.loadingPaths = false;
+		this.pathsError = undefined;
 		this.preview = undefined;
 	}
 
@@ -117,50 +119,30 @@ export class TerminalFilePicker {
 	}
 
 	/**
-	 * 消费选择器按键，确认预览时返回待插入的引用
+	 * 移动选中项、修改查询或返回待插入的引用
 	 * @param key 当前真实按键
 	 */
 	public handleKey(key: KeyEvent): string | undefined {
-		if (key.ctrl || key.meta || key.option || key.super === true || key.hyper === true) {
+		if (key.eventType === "release" || key.ctrl || key.meta || key.option || key.super === true || key.hyper === true) {
 			return undefined;
 		}
 
 		if (key.name === "return" || key.name === "tab") {
-			if (key.eventType !== "press" || key.repeated === true || this.working) {
-				return undefined;
-			}
+			return key.eventType === "press" && key.repeated !== true ? this.preview?.content?.reference : undefined;
+		}
 
-			if (this.preview?.content !== undefined) {
-				return this.preview.content.reference;
-			}
-
-			const path: string | undefined = this.matches[this.selected];
-			const signal: AbortSignal | undefined = this.lifetime?.signal;
-			if (path !== undefined && signal !== undefined) {
-				void this.loadPreview(path, signal);
-			}
-		} else if (key.name === "left" || key.name === "backspace") {
-			if (this.preview !== undefined) {
-				this.preview.lifetime.abort();
-				this.preview = undefined;
-				this.working = false;
-				this.error = undefined;
-				this.draw();
-			} else if (key.name === "backspace" && this.query !== "") {
-				const end: number = Array.from(queryGraphemes.segment(this.query)).at(-1)?.index ?? 0;
-				this.query = this.query.slice(0, end);
-				this.filter();
-			}
-		} else if (this.preview === undefined) {
-			if (key.name === "up" || key.name === "down" || key.name === "pageup" || key.name === "pagedown") {
-				const page: number = key.name.startsWith("page") ? Math.max(1, this.capacity) : 1;
-				const step: number = key.name === "up" || key.name === "pageup" ? -page : page;
-				this.selected = Math.max(0, Math.min(this.selected + step, this.matches.length - 1));
-				this.error = undefined;
-				this.draw();
-			} else if (/^[^\p{Cc}]+$/u.test(key.sequence)) {
-				this.appendQuery(key.sequence);
-			}
+		if (key.name === "backspace") {
+			const end: number = Array.from(queryGraphemes.segment(this.query)).at(-1)?.index ?? 0;
+			this.query = this.query.slice(0, end);
+			this.filter();
+		} else if (key.name === "up" || key.name === "down" || key.name === "pageup" || key.name === "pagedown") {
+			const page: number = key.name.startsWith("page") ? Math.max(1, this.matchCapacity) : 1;
+			const step: number = key.name === "up" || key.name === "pageup" ? -page : page;
+			this.selected = Math.max(0, Math.min(this.selected + step, this.matches.length - 1));
+			this.previewSelected();
+			this.draw();
+		} else if (/^[^\p{Cc}]+$/u.test(key.sequence)) {
+			this.appendQuery(key.sequence);
 		}
 
 		return undefined;
@@ -171,10 +153,8 @@ export class TerminalFilePicker {
 	 * @param text 来自真实输入的片段
 	 */
 	public appendQuery(text: string): void {
-		if (this.preview === undefined) {
-			this.query = (this.query + text.replace(/\p{Cc}/gu, "")).slice(0, 512).replace(/[\uD800-\uDBFF]$/u, "");
-			this.filter();
-		}
+		this.query = (this.query + text.replace(/\p{Cc}/gu, "")).slice(0, 512).replace(/[\uD800-\uDBFF]$/u, "");
+		this.filter();
 	}
 
 	/**
@@ -186,43 +166,51 @@ export class TerminalFilePicker {
 			const paths: readonly string[] = await this.source.fileReferencePaths(signal);
 			if (!signal.aborted) {
 				this.paths = paths;
-				this.working = false;
+				this.loadingPaths = false;
 				this.filter();
 			}
 		} catch (error) {
 			if (!signal.aborted) {
-				this.working = false;
-				this.error = error instanceof Error ? error.message : "无法列出文件。";
+				this.loadingPaths = false;
+				this.pathsError = error instanceof Error ? error.message : "无法列出文件";
 				this.draw();
 			}
 		}
 	}
 
+	/** 确保只有当前选中项的预览可见或可插入 */
+	private previewSelected(): void {
+		const path: string | undefined = this.matches[this.selected];
+		if (path === this.preview?.path) {
+			return;
+		}
+
+		this.preview?.lifetime.abort();
+		this.preview = undefined;
+		if (path !== undefined && this.lifetime !== undefined) {
+			const preview: IFilePreview = { path, lifetime: new AbortController() };
+			this.preview = preview;
+			void this.loadPreview(preview);
+		}
+	}
+
 	/**
-	 * 在列表确认后读取选中项，识别退回或关闭后的迟到值
-	 * @param path 选中的相对路径
-	 * @param signal 当前选择器的关闭信号
+	 * 读取选中项并忽略切换选中项或关闭后的迟到值
+	 * @param preview 与单次文件读取绑定的预览
 	 */
-	private async loadPreview(path: string, signal: AbortSignal): Promise<void> {
-		const lifetime: AbortController = new AbortController();
-		const preview: IFilePreview = { path, lifetime };
-		const previewSignal: AbortSignal = AbortSignal.any([signal, lifetime.signal]);
-		this.preview = preview;
-		this.error = undefined;
-		this.working = true;
-		this.draw();
+	private async loadPreview(preview: IFilePreview): Promise<void> {
+		const signal: AbortSignal = preview.lifetime.signal;
 		try {
-			const content: IFileReferencePreview = await this.source.previewFileReference(path, previewSignal);
-			if (!previewSignal.aborted) {
+			const content: IFileReferencePreview = await this.source.previewFileReference(preview.path, signal);
+			if (!signal.aborted) {
 				preview.content = content;
 			}
 		} catch (error) {
-			if (!previewSignal.aborted) {
-				this.error = error instanceof Error ? error.message : "无法预览文件。";
+			if (!signal.aborted) {
+				preview.error = error instanceof Error ? error.message : "无法预览文件";
 			}
 		} finally {
-			if (!previewSignal.aborted) {
-				this.working = false;
+			if (!signal.aborted) {
 				this.draw();
 			}
 		}
@@ -239,36 +227,59 @@ export class TerminalFilePicker {
 		this.matches = query === "" ? this.paths : this.paths.filter(matchesQuery);
 		this.selected = 0;
 		this.first = 0;
+		this.previewSelected();
 		this.draw();
 	}
 
-	/** 绘制当前查询、有限结果或已加载的文本预览 */
+	/** 至少为预览留一行，其余空间用于导航文件时保持路径窗口稳定 */
+	private get matchCapacity(): number {
+		return this.matches.length === 0 ? this.capacity : Math.ceil(this.capacity / 2);
+	}
+
+	/** 在同一面板保持当前查询、文件结果、预览和操作提示可见 */
 	private draw(): void {
 		const preview: IFilePreview | undefined = this.preview;
-		this.heading.content = `@ ${pickerLine(preview === undefined ? `查找文件 ${this.query}` : preview.path)}`;
-		if (preview === undefined) {
-			this.first = Math.max(0, Math.min(this.selected, Math.max(this.first, this.selected - this.capacity + 1)));
-		}
+		const content: IFileReferencePreview | undefined = preview?.content;
+		const previewStatus: string | undefined = preview !== undefined && content === undefined
+			? preview.error ?? "正在读取预览…" : undefined;
+		const count: string = this.matches.length === 0 ? ""
+			: ` ${String(this.selected + 1)}/${String(this.matches.length)}`;
+		const query: string = this.query === "" ? "" : ` · ${this.query}`;
+		const matchRows: number = Math.min(Math.max(1, this.matches.length), this.matchCapacity);
+		const empty: string = this.pathsError ?? (this.loadingPaths ? "正在读取文件列表…" : "没有匹配文件");
+		const compact: string = this.capacity === 0 ? ` · ${preview?.path ?? empty}` : "";
+		this.heading.content = pickerLine(`@ 查找文件${count}${query}${compact}`);
+		this.first = Math.max(0, Math.min(this.selected, this.matches.length - matchRows,
+			Math.max(this.first, this.selected - matchRows + 1)));
 
 		for (const [index, row] of this.rows.entries()) {
-			const text: string | undefined = preview === undefined ? this.matches[this.first + index]
-				: preview.content?.lines[index];
+			const isMatch: boolean = index < matchRows;
+			const path: string | undefined = isMatch ? this.matches[this.first + index] : undefined;
+			const previewLine: number = index - matchRows;
+			const text: string | undefined = isMatch ? path ?? empty
+				: content?.lines[previewLine] ?? (previewLine === 0 ? previewStatus : undefined);
+			const selected: boolean = path !== undefined && this.selected === this.first + index;
 			row.visible = index < this.capacity && text !== undefined;
 			if (row.visible && text !== undefined) {
-				const selected: boolean = preview === undefined && this.selected === this.first + index;
-				row.content = `${selected ? "› " : "  "}${pickerLine(text)}`;
-				row.fg = selected ? this.theme.selectionText : this.theme.text;
+				const prefix: string = selected ? "› " : previewLine === 0 ? "预览 · " : "  ";
+				const error: boolean = isMatch ? this.pathsError !== undefined : preview?.error !== undefined;
+				row.content = `${prefix}${pickerLine(text)}`;
+				row.fg = selected ? this.theme.selectionText : error ? this.theme.error : this.theme.text;
 				row.bg = selected ? this.theme.selection : this.theme.background;
 				row.attributes = selected ? this.theme.selectionAttributes : 0;
 			}
 		}
 
-		const total: string = String(this.matches.length);
-		const count: string = this.matches.length === 0 ? "没有匹配文件" : `${String(this.selected + 1)}/${total}`;
-		const content: IFileReferencePreview | undefined = preview?.content;
-		const lineRange: string = content === undefined ? "" : ` L1–L${String(content.lines.length)}`;
-		const hint: string = preview === undefined ? `${count} · ↑↓/PgUp/PgDn · Enter 预览 · Esc 关闭`
-			: `Enter 插入${lineRange} · ← 返回 · Esc 关闭${content?.truncated === true ? " · 部分预览" : ""}`;
-		this.hint.content = pickerLine(this.error ?? (this.working ? "正在读取…" : hint));
+		const insert: string = content === undefined ? "" : `Enter 插入 L1–L${String(content.lines.length)} · `;
+		const navigation: string = this.matches.length > 1 ? " · ↑↓/PgUp/PgDn 选择" : "";
+		const previewRows: number = this.capacity - matchRows;
+		let status: string = "";
+		if (previewRows === 0 && previewStatus !== undefined) {
+			status = ` · ${previewStatus}`;
+		} else if (content !== undefined && (content.truncated || content.lines.length > previewRows)) {
+			status = " · 部分预览";
+		}
+
+		this.hint.content = pickerLine(`${insert}Esc 取消${navigation}${status}`);
 	}
 }

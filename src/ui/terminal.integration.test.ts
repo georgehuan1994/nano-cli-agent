@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -293,19 +293,139 @@ async function exitConpty(terminal: IConpty): Promise<void> {
 }
 
 /**
- * 从真实控制台操作 CLI 的宿主审批、键盘输入与撤销
- * @param bin 安装生成的命令，省略时从源码启动
+ * 准备安装版专用的实际 Git 工作树，一个文件同时有暂存和未暂存差异
+ * @param workspace Windows 发布包启动使用的独立工作目录
  */
-async function interactiveConpty(bin?: string): Promise<void> {
+async function prepareInstalledReview(workspace: string): Promise<void> {
+	/**
+	 * 使用夹具身份和配置写入历史，避开本机的 Git 签名和钩子
+	 * @param args 本次 Git 操作的独立参数
+	 */
+	function git(...args: string[]): void {
+		execFileSync("git", [
+			"-c", "core.autocrlf=false", "-c", "core.hooksPath=NUL", "-c", "commit.gpgSign=false",
+			"-c", "user.name=Nano Fixture", "-c", "user.email=noreply@example.invalid", ...args,
+		], { cwd: workspace, windowsHide: true });
+	}
+
+	const mixed: string = join(workspace, "A-mixed.txt");
+	git("init", "--quiet");
+	await writeFile(join(workspace, ".git", "info", "exclude"), "/.nano-cli-agent-history.jsonl\n", "utf8");
+	await writeFile(mixed, "BASE-LINE\n", "utf8");
+	git("add", "--", "A-mixed.txt");
+	git("commit", "--quiet", "-m", "fixture");
+	await writeFile(mixed, "STAGED-LINE\n", "utf8");
+	git("add", "--", "A-mixed.txt");
+	await writeFile(mixed, "WORKTREE-LINE\n", "utf8");
+	await writeFile(join(workspace, "B-untracked.txt"), "UNTRACKED-LINE\n", "utf8");
+}
+
+/**
+ * 在终端保存选中差异行的批注并核对累计数量
+ * @param terminal 当前处于改动页的安装版终端
+ * @param path 当前选择的 Git 相对路径
+ * @param text 要保存的批注内容
+ * @param count 保存后应带回对话的批注数量
+ */
+async function addInstalledReviewComment(terminal: IConpty, path: string, text: string, count: number): Promise<void> {
+	const { press, waitFor, offset }: IConpty = terminal;
+	const editStart: number = offset();
+	await press("c");
+	await waitFor(`批注 · ${path} · L1`, editStart);
+	await press(text);
+	const saveStart: number = offset();
+	await press("\r");
+	await waitFor(`${String(count)} 条批注带回草稿`, saveStart);
+}
+
+/**
+ * 通过已安装 CLI 核对阅读差异、就地批注和实际重跑
+ * @param terminal 已通过回环模型实际运行首条验证的终端
+ * @param workspace Windows 发布包启动使用的独立工作目录
+ */
+async function verifyInstalledReview(terminal: IConpty, workspace: string): Promise<void> {
+	const { press, waitFor, offset, job }: IConpty = terminal;
+	assert.ok(job.resizeTerminal !== undefined);
+	await job.resizeTerminal(132, 34, AbortSignal.timeout(2_000));
+	const index: string = join(workspace, ".git", "index");
+	const before: Buffer = await readFile(index);
+	const mixedStart: number = offset();
+	await press("/diff\r");
+	const mixed: string = await waitFor("+WORKTREE-LINE", mixedStart);
+	assert.match(mixed, /暂存 · HEAD → 索引/u);
+	assert.match(mixed, /未暂存 · 索引 → 工作树/u);
+	assert.match(mixed, /\+STAGED-LINE/u);
+	const firstComment: string = "NCA-MIXED-COMMENT";
+	await addInstalledReviewComment(terminal, "A-mixed.txt", firstComment, 1);
+
+	const untrackedStart: number = offset();
+	await press("\u001b[C");
+	const untracked: string = await waitFor("+UNTRACKED-LINE", untrackedStart);
+	assert.match(untracked, /未跟踪 · 新增文件/u);
+	const secondComment: string = "NCA-UNTRACKED-COMMENT";
+	await addInstalledReviewComment(terminal, "B-untracked.txt", secondComment, 2);
+	const draftStart: number = offset();
+	await press("\r");
+	const draft: string = await waitFor(secondComment, draftStart);
+	assert.ok(draft.includes(firstComment));
+	assert.match(draft, /摘录.*-BASE-LINE/u);
+	assert.match(draft, /摘录.*\+UNTRACKED-LINE/u);
+	const clearStart: number = offset();
+	await press("\u0003");
+	await waitFor("Ask nca", clearStart);
+	assert.deepEqual(await readFile(index), before);
+	assert.equal(await readFile(join(workspace, "A-mixed.txt"), "utf8"), "WORKTREE-LINE\n");
+
+	// 清除首次验证产生的哨兵，只有真正执行原命令才能把它恢复
+	const sentinel: string = join(workspace, "inside.txt");
+	await unlink(sentinel);
+	const reviewStart: number = offset();
+	await press("/review\r");
+	await waitFor("R 重跑验证", reviewStart);
+	const confirmStart: number = offset();
+	await press("r");
+	await waitFor("确认重新运行验证", confirmStart);
+	assert.equal(existsSync(sentinel), false);
+	const rerunStart: number = offset();
+	await press("\r");
+	// ConPTY 可能只重绘由「运行中」变为退出码的单元格
+	await waitFor(/重跑 · (?:运行中[\s\S]*?)?通过 ·\s*退出码 0/u, rerunStart);
+	assert.equal(await readFile(sentinel, "utf8"), "written in workspace");
+	const closeStart: number = offset();
+	await press("\u001b");
+	await waitFor("Ask nca", closeStart);
+}
+
+/**
+ * 从真实控制台运行独立的宿主审批或终端审阅用例
+ * @param bin 安装生成的命令，省略时从源码启动
+ * @param scenario 待验收的交互流程
+ */
+async function interactiveConpty(bin?: string, scenario: "host" | "review" = "host"): Promise<void> {
 	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nano-conpty-"));
 	const workspace: string = join(scratch, "workspace");
-	const server: Server = createServer(handleRequest);
+	let requests: number = 0;
+	/**
+	 * 记下实际模型请求以区分只读审阅和对话提交
+	 * @param request 回环测试请求
+	 * @param response 测试服务响应
+	 */
+	function countRequest(request: IncomingMessage, response: ServerResponse): void {
+		requests++;
+		handleRequest(request, response);
+	}
+
+	const server: Server = createServer(countRequest);
 	let active: IConpty | undefined;
 
 	try {
 		server.listen(0, "127.0.0.1");
 		await once(server, "listening");
 		await mkdir(workspace);
+		if (scenario === "review") {
+			await prepareInstalledReview(workspace);
+		}
+
 		const address: ReturnType<Server["address"]> = server.address();
 		const port: number | undefined = typeof address === "object" ? address?.port : undefined;
 		assert.ok(port !== undefined);
@@ -328,6 +448,14 @@ async function interactiveConpty(bin?: string): Promise<void> {
 			await waitFor("-job-exited-0", workspaceStart);
 			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "written in workspace");
 			assert.equal(await readFile(sentinel, "utf8"), "workspace fixture");
+			if (scenario === "review") {
+				const beforeReview: number = requests;
+				await verifyInstalledReview(active, workspace);
+				assert.equal(requests, beforeReview);
+				await exitConpty(active);
+				return;
+			}
+
 			const denyStart: number = offset();
 			await press("deny terminal\r");
 			await waitFor("› 3. No, and tell nca", denyStart);
@@ -406,11 +534,14 @@ async function interactiveSourceConpty(): Promise<void> {
 	await interactiveConpty();
 }
 
-/** 安装场景是发布检查，缺少前置条件应失败 */
-async function interactiveInstalledConpty(): Promise<void> {
+/**
+ * 安装场景是发布检查，缺少前置条件应失败
+ * @param scenario 本次验收的独立终端流程
+ */
+async function interactiveInstalledConpty(scenario: "host" | "review"): Promise<void> {
 	assert.ok(hasConpty, "安装包 E2E 需要 Windows x64 和测试启动器");
 	assert.ok(installedBin !== undefined && installedBin.endsWith(".cmd"), "需要安装生成的 nano-cli-agent.cmd");
-	await interactiveConpty(await realpath(installedBin));
+	await interactiveConpty(await realpath(installedBin), scenario);
 }
 
 /**
@@ -995,5 +1126,7 @@ if (installedBin === undefined) {
 		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "after-result"));
 } else {
 	void test("Windows 安装命令验证 workspace 边界、宿主审批与 ConPTY 回收",
-		{ timeout: 60_000 }, interactiveInstalledConpty);
+		{ timeout: 60_000 }, interactiveInstalledConpty.bind(undefined, "host"));
+	void test("Windows 安装命令在 ConPTY 内查看 Git 差异、回填批注与确认重跑验证",
+		{ timeout: 60_000 }, interactiveInstalledConpty.bind(undefined, "review"));
 }

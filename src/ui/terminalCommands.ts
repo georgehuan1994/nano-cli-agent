@@ -2,7 +2,7 @@ interface ICommandDefinition {
 	/** 菜单与帮助显示的简要用途 */
 	readonly description: string;
 	/** 负责处理此命令的入口 */
-	readonly action: "help" | "status" | "permissions" | "home" | "new" | "resume" | "review" | "exit";
+	readonly action: "help" | "status" | "permissions" | "home" | "new" | "resume" | "diff" | "review" | "exit";
 	/** 是否将命令名后的内容交给处理器解释 */
 	readonly acceptsArguments: boolean;
 }
@@ -19,7 +19,8 @@ export const terminalCommands = {
 	"/resume": {
 		action: "resume", description: "open the session list or resume a session by ID", acceptsArguments: true,
 	},
-	"/review": { action: "review", description: "review changes and verification results", acceptsArguments: false },
+	"/diff": { action: "diff", description: "inspect current Git changes", acceptsArguments: false },
+	"/review": { action: "review", description: "inspect verification and turn evidence", acceptsArguments: false },
 	"/exit": { action: "exit", description: "exit nca", acceptsArguments: false },
 } satisfies Readonly<Record<string, ICommandDefinition>>;
 

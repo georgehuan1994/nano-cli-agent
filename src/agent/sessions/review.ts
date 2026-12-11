@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import type { ILaunchRequest, TInputMode, TWriteScope } from "../execution/types.js";
+import type { TTurnBudgetReason } from "../turnBudget.js";
 import { type IRecordedEffect, type IRecordedTurn, type ISessionRecovery, unsettledEffect } from "./recovery.js";
 
 export type TVerificationStatus = "running" | "passed" | "failed" | "spawn_failed" | "timed_out" |
@@ -64,6 +65,10 @@ export interface IReviewTurn {
 	readonly id: string;
 	/** 发送时保存的用户原文 */
 	readonly prompt: string;
+	/** 终态用于提示当前轮是否已经完成 */
+	readonly status?: "completed" | "failed" | "cancelled";
+	/** 已耗尽的轮次预算种类，旧会话可能省略 */
+	readonly budgetReason?: TTurnBudgetReason;
 	/** 可确认已写入的路径与冲突 */
 	readonly changes: readonly IReviewChange[];
 	/** 原命令及附在本轮的重新验证记录 */
@@ -293,7 +298,11 @@ function reviewTurn(
 		}
 	}
 
-	return { id: turn.id, prompt: turn.prompt, changes, verifications, uncertain };
+	return {
+		id: turn.id, prompt: turn.prompt, changes, verifications, uncertain,
+		...(turn.finish === undefined ? {} : { status: turn.finish.status }),
+		...(turn.finish?.budget?.reason === undefined ? {} : { budgetReason: turn.finish.budget.reason }),
+	};
 }
 
 /**

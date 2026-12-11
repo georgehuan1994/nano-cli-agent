@@ -523,6 +523,7 @@ export class TerminalController {
 					return;
 				case "help":
 				case "home":
+				case "diff":
 				case "review":
 					return;
 			}

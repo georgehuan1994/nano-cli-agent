@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 
@@ -923,11 +927,15 @@ async function reviewAndRerun(): Promise<void> {
 	const fixture: TestRendererSetup = await createTestRenderer({ width: 90, height: 28, kittyKeyboard: true });
 	const app: LocalController = new LocalController();
 	const current: IReviewTurn = {
-		id: "current", prompt: "复核当前修改", changes: [], uncertain: [], verifications: [{
+		id: "current", prompt: "复核当前修改", changes: [], uncertain: [], status: "failed",
+		budgetReason: "request_limit", verifications: [{
 			operationId: "check", turnId: "current", label: "pnpm check", cwd: "E:\\专案", inputMode: "none",
 			scope: "workspace",
 			status: "failed", previousRun: true, exitCode: 1, output: "fixture-check-output", truncated: true,
 			canRerun: true,
+		}, {
+			operationId: "passed", turnId: "current", label: "pnpm lint", cwd: "E:\\专案", inputMode: "none",
+			status: "passed", previousRun: true, exitCode: 0, output: "", truncated: false, canRerun: true,
 		}],
 	};
 	app.update({ review: {
@@ -936,18 +944,25 @@ async function reviewAndRerun(): Promise<void> {
 	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
 	try {
 		await fixture.flush();
-		assert.match(fixture.captureCharFrame(), /已恢复 · 复核当前修改/u);
+		assert.match(fixture.captureCharFrame(), /已恢复 · 已达到 30 次模型请求上限/u);
+		assert.match(fixture.captureCharFrame(), /复核当前修改/u);
+		assert.match(fixture.captureCharFrame(), /\/diff 改动.*\/review 验证/u);
 		await fixture.mockInput.pasteBracketedText("/review");
 		fixture.mockInput.pressEnter();
 		await fixture.flush();
 		assert.match(fixture.captureCharFrame(), /上次运行 · 失败 · 退出码 1/u);
 		assert.deepEqual(app.submissions, []);
-		fixture.mockInput.pressKey("\t");
+		assert.match(fixture.captureCharFrame(), /fixture-check-output/u);
+		assert.match(fixture.captureCharFrame(), /输出记录已截断/u);
+		assert.match(fixture.captureCharFrame(), /pnpm lint/u);
+		fixture.mockInput.pressKey("f");
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /未通过/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /pnpm lint/u);
+		fixture.mockInput.pressKey("t");
 		await fixture.flush();
 		assert.match(fixture.captureCharFrame(), /复核上一轮/u);
-		fixture.mockInput.pressKey("\u001b[Z");
-		fixture.mockInput.pressArrow("down");
-		fixture.mockInput.pressEnter();
+		fixture.mockInput.pressKey("t");
 		await fixture.flush();
 		assert.match(fixture.captureCharFrame(), /fixture-check-output/u);
 		assert.match(fixture.captureCharFrame(), /输出记录已截断/u);
@@ -963,16 +978,141 @@ async function reviewAndRerun(): Promise<void> {
 
 		app.update({ approval: approval("review-priority") });
 		await fixture.flush();
-		assert.doesNotMatch(fixture.captureCharFrame(), /审阅 +\[当前轮\]/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /审阅 +改动 +\[验证\]/u);
 		fixture.mockInput.pressEscape();
 		await fixture.flush();
-		assert.match(fixture.captureCharFrame(), /审阅 +\[当前轮\]/u);
+		assert.match(fixture.captureCharFrame(), /审阅 +改动 +\[验证\]/u);
+		assert.match(fixture.captureCharFrame(), /fixture-check-output/u);
 		fixture.mockInput.pressEscape();
 		await fixture.flush();
-		assert.doesNotMatch(fixture.captureCharFrame(), /审阅 +\[当前轮\]/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /审阅 +改动 +\[验证\]/u);
+
+		const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		const link: Renderable | undefined = fixture.renderer.root.findDescendantById("review-link-evidence");
+		assert.ok(editor instanceof TextareaRenderable && link !== undefined);
+		await fixture.mockInput.pasteBracketedText("请保留光标🙂");
+		editor.gotoBufferHome();
+		editor.moveCursorRight();
+		const cursor: number = editor.cursorOffset;
+		await fixture.mockMouse.click(link.x + 1, link.y);
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /审阅 +改动 +\[验证\]/u);
+		fixture.mockInput.pressEscape();
+		await fixture.flush();
+		assert.equal(editor.plainText, "请保留光标🙂");
+		assert.equal(editor.cursorOffset, cursor);
 	} finally {
 		dispose();
 		await fixture.dispose();
+	}
+}
+
+/**
+ * 等待异步 Git 差异绘制到 OpenTUI
+ * @param fixture 捕获真实终端网格的测试夹具
+ * @param expected 当前可见的内容标记
+ */
+async function waitForReviewFrame(fixture: TestRendererSetup, expected: RegExp): Promise<void> {
+	const deadline: number = Date.now() + 5_000;
+	for (;;) {
+		await fixture.flush();
+		const frame: string = fixture.captureCharFrame();
+		if (expected.test(frame)) {
+			return;
+		}
+
+		if (Date.now() >= deadline) {
+			assert.match(frame, expected);
+		}
+
+		await setTimeout(15);
+	}
+}
+
+/**
+ * 在临时 Git 目录写入可区分暂存和未暂存的测试状态
+ * @param root 测试的独占目录
+ */
+async function prepareReviewFixture(root: string): Promise<void> {
+	/**
+	 * 建立临时目录的 Git 索引
+	 * @param args 要运行的子命令和参数
+	 */
+	function git(...args: readonly string[]): void {
+		execFileSync("git", args, { cwd: root, stdio: "ignore" });
+	}
+
+	git("init", "-q");
+	const path: string = join(root, "first 文件.txt");
+	await writeFile(path, "original-anchor\n", "utf8");
+	git("add", "--", ".");
+	git("-c", "user.name=Review Fixture", "-c", "user.email=review@example.test",
+		"commit", "-qm", "baseline", "--no-gpg-sign");
+	await writeFile(path, "staged-anchor\n", "utf8");
+	git("add", "--", ".");
+	await writeFile(path, "working-anchor\n", "utf8");
+	await writeFile(join(root, "second.txt"), "untracked-anchor\n", "utf8");
+}
+
+/** 通过真实 Git 差异在两处记录批注，确认草稿仍由用户发送 */
+async function inspectDiffAndDraft(): Promise<void> {
+	const root: string = await mkdtemp(join(tmpdir(), "nca-review-tui-"));
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 24, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	app.update({ workspaceRoot: root });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		await prepareReviewFixture(root);
+		await fixture.mockInput.pasteBracketedText("/diff");
+		fixture.mockInput.pressEnter();
+		await waitForReviewFrame(fixture, /\+working-anchor/u);
+		const compact: string = fixture.captureCharFrame();
+		assert.match(compact, /当前 Git 工作树 · 文件 1\/2/u);
+		assert.match(compact, /暂存 · HEAD → 索引/u);
+		assert.match(compact, /未暂存 · 索引 → 工作树/u);
+		assert.match(compact, /1 │ \+staged-anchor/u);
+		assert.match(compact, /Esc 对话/u);
+		assert.deepEqual(app.submissions, []);
+
+		fixture.mockInput.pressArrow("down");
+		fixture.mockInput.pressKey("c");
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /批注 · first 文件\.txt/u);
+		await fixture.mockInput.pasteBracketedText("检查暂存版本 @");
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /Enter 将 1 条批注带回草稿/u);
+		fixture.mockInput.pressKey("g");
+		await waitForReviewFrame(fixture, /\+staged-anchor/u);
+
+		fixture.resize(124, 32);
+		fixture.mockInput.pressArrow("right");
+		await waitForReviewFrame(fixture, /\+untracked-anchor/u);
+		assert.match(fixture.captureCharFrame(), /文件 2\/2/u);
+		fixture.mockInput.pressKey("c");
+		await fixture.mockInput.pasteBracketedText("核对新增文件");
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /Enter 将 2 条批注带回草稿/u);
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.doesNotMatch(fixture.captureCharFrame(), /审阅 +\[改动\]/u);
+		assert.deepEqual(app.submissions, []);
+
+		const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		assert.ok(editor instanceof TextareaRenderable);
+		assert.match(editor.plainText, /first 文件\.txt/u);
+		assert.match(editor.plainText, /摘录 "\+staged-anchor"/u);
+		assert.match(editor.plainText, /检查暂存版本 \\u0040/u);
+		assert.match(editor.plainText, /核对新增文件/u);
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.equal(app.submissions.length, 1);
+		assert.deepEqual(app.referenceInputs, []);
+	} finally {
+		dispose();
+		await fixture.dispose();
+		await rm(root, { recursive: true, force: true });
 	}
 }
 
@@ -996,8 +1136,6 @@ async function selectFileReference(): Promise<void> {
 		await fixture.flush();
 		assert.match(fixture.captureCharFrame(), /中文 路径\.ts/u);
 		assert.doesNotMatch(fixture.captureCharFrame(), /README\.md/u);
-		fixture.mockInput.pressEnter();
-		await fixture.flush();
 		assert.match(fixture.captureCharFrame(), /文件预览/u);
 		fixture.mockInput.pressEnter();
 		await fixture.flush();
@@ -1061,3 +1199,4 @@ void test("OpenTUI 命令菜单保留 Alt 和 Shift 快捷键，关闭面板还�
 void test("OpenTUI 按 Ctrl+C 保留忙碌草稿，空闲退出需要两次独立按键", interruptAndExit);
 void test("OpenTUI 深色、浅色及无颜色布局在 43 至 120 列保留审批选项", checkRailSizes);
 void test("OpenTUI 的 /review 展示恢复证据，重跑必须确认且审批优先", reviewAndRerun);
+void test("OpenTUI 的 /diff 同屏展示 Git 差异并将跨文件批注带回草稿", inspectDiffAndDraft);
