@@ -12,6 +12,7 @@ import type {
 	TBackendExit, TBackendStart, TOutputChannel, TResolvedPath,
 } from "../agent/execution/types.js";
 import { SessionStore } from "../agent/sessions/store.js";
+import { DEFAULT_TERMINAL_WINDOW_SIZE, TerminalWindowSettings } from "../terminalWindowSettings.js";
 import type { IOpenAIConfig } from "../types.js";
 import { ApprovalBroker, type IApprovalView, type TApprovalDecision } from "./approvals.js";
 import { type ITerminalState, TerminalController } from "./controller.js";
@@ -622,6 +623,61 @@ async function switchRecentProject(): Promise<void> {
 	}
 }
 
+/**
+ * 验证设置能为下次启动保存尺寸、拒绝无效输入并恢复默认
+ * @param context 模拟窗口设置文件无法读取
+ */
+async function configureStandaloneWindow(context: TestContext): Promise<void> {
+	const directory: string = mkdtempSync(join(tmpdir(), "nca-window-settings-"));
+	const path: string = join(directory, "user", "window.json");
+	const settings: TerminalWindowSettings = new TerminalWindowSettings(path);
+	const controller: TerminalController = new TerminalController(
+		config, directory, "workspace", undefined, undefined, undefined, settings,
+	);
+	/** 模拟只在读取用户尺寸时遇到文件系统错误 */
+	function failRead(): Promise<never> {
+		return Promise.reject(new Error("模拟尺寸文件无法读取"));
+	}
+
+	try {
+		await controller.submit("/settings");
+		const initial: ITerminalState["choice"] = controller.snapshot().choice;
+		assert.ok(initial);
+		assert.match(initial.text ?? "", /独立窗口 80 列 × 23 行/u);
+		assert.match(initial.text ?? "", /生效配置/u);
+		assert.equal(initial.freeTextIndex, initial.options.indexOf("修改独立窗口尺寸"));
+		await controller.choose(initial.id, initial.freeTextIndex, "100×30");
+		assert.deepEqual(await new TerminalWindowSettings(path).read(), { columns: 100, rows: 30 });
+
+		const saved: ITerminalState["choice"] = controller.snapshot().choice;
+		assert.ok(saved?.freeTextIndex !== undefined);
+		assert.match(saved.text ?? "", /独立窗口 100 列 × 30 行/u);
+		await controller.choose(saved.id, saved.freeTextIndex, "0x42");
+		assert.deepEqual(await settings.read(), { columns: 100, rows: 30 });
+
+		const invalid: ITerminalState["choice"] = controller.snapshot().choice;
+		assert.ok(invalid);
+		assert.match(invalid.text ?? "", /请输入列数 × 行数/u);
+		const reset: number = invalid.options.indexOf("恢复默认尺寸");
+		assert.notEqual(reset, -1);
+		await controller.choose(invalid.id, reset);
+		assert.deepEqual(await settings.read(), DEFAULT_TERMINAL_WINDOW_SIZE);
+		assert.match(controller.snapshot().choice?.text ?? "", /独立窗口 80 列 × 23 行/u);
+
+		context.mock.method(settings, "read", failRead, { times: 1 });
+		await controller.submit("/settings");
+		const unreadable: ITerminalState["choice"] = controller.snapshot().choice;
+		assert.ok(unreadable);
+		assert.match(unreadable.text ?? "", /无法读取独立窗口尺寸/u);
+		assert.match(unreadable.text ?? "", /独立窗口 80 列 × 23 行/u);
+		assert.match(unreadable.text ?? "", /生效配置/u);
+		assert.ok(unreadable.options.includes("恢复默认尺寸"));
+	} finally {
+		await controller.close();
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
 void test("ApprovalBroker 展示完整补丁并拒绝已取消或用过的审批 ID", approvalsAreBoundToCurrentRequest);
 void test("TerminalController 只执行获准的 host 工具，取消审批后恢复且不补发 PTY 输入", approveRealToolTurn);
 void test("TerminalController 按 execCommand 的退出码显示通过或失败", commandOutcomes);
@@ -630,6 +686,7 @@ void test("TerminalController 的无参 /permissions 报告当前写入范围且
 void test("TerminalController 打开后只使用 /new 和其他本地命令时不创建会话日志", leaveBlankSessionsUnwritten);
 void test("TerminalController 用 /new 与 /resume 切换持久化会话并保护双开时的只读状态", switchPersistentSessions);
 void test("TerminalController 从 /projects 切换执行根并恢复归档会话，旧 host 权限不随会话移动", switchRecentProject);
+void test("/settings 保存有效独立窗口尺寸，拒绝无效输入并恢复默认值", configureStandaloneWindow);
 void test("TerminalController 启动即读取 Git branch，并在 /new 后刷新分支和分离 HEAD", {
 	skip: !gitAvailable,
 }, refreshWelcomeRevision);

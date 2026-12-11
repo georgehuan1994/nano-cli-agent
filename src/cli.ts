@@ -20,6 +20,7 @@ import {
 } from "./interactiveOptions.js";
 import { restartInteractiveRuntime } from "./interactiveRuntime.js";
 import { initializeLaminar, readLaminarConfig, shutdownLaminar, type TLaminarConfig } from "./laminar.js";
+import { TerminalWindowSettings } from "./terminalWindowSettings.js";
 import type { IOpenAIConfig } from "./types.js";
 import type * as controller from "./ui/controller.js";
 import type * as terminal from "./ui/terminal.js";
@@ -143,8 +144,11 @@ async function runInteractive(options: IInteractiveOptions, args: readonly strin
 			import("./ui/terminal.js"),
 			import("./agent/sessions/store.js"),
 		]);
-		const session: InstanceType<typeof TerminalController> =
-			new TerminalController(profiles, workspaceRoot, options.writeScope, backend, new SessionStore(), loadProfiles);
+		const windowSettings: TerminalWindowSettings | undefined =
+			process.platform === "win32" && process.arch === "x64" ? new TerminalWindowSettings() : undefined;
+		const session: InstanceType<typeof TerminalController> = new TerminalController(
+			profiles, workspaceRoot, options.writeScope, backend, new SessionStore(), loadProfiles, windowSettings,
+		);
 		const lifecycle: AbortController = new AbortController();
 		/** 终端断开或系统要求退出时关闭渲染与作业 */
 		function closeTerminal(): void {

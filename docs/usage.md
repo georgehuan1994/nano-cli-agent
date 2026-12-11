@@ -19,6 +19,10 @@ nca --inline
 
 `--inline` 是 Windows ZIP 启动器的首个参数。后面可以接 `resume`、`--write-scope` 或 `--help` 等参数。内联方式将输入、输出、错误和退出码交给调用终端。从旧版 `agi` 升级后，使用 `nca` 启动。安装包中的 `.env` 来自构建时的配置，含有效密钥的安装包应私下保存和传递。
 
+独立窗口默认以 80 列 × 23 行打开。在 `/settings` 中选择「修改独立窗口尺寸」，输入新尺寸（例如 `100×30`）并按 Enter 保存。选择「恢复默认尺寸」可回到 80 列 × 23 行。设置从下一次打开独立窗口起生效。`nca --inline` 的尺寸由当前终端控制。
+
+自定义尺寸保存在 `%USERPROFILE%\.nano-cli-agent\window.json`，由当前 Windows 用户的各个工作区共用。列数和行数用终端字符格表示，例如 `{ "columns": 100, "rows": 30 }`。
+
 ### Linux x64
 
 1. 解压 `nano-cli-agent-<版本>-linux-x64.tar.gz`，用普通账户在解压目录运行 `./install.sh`。
@@ -225,7 +229,7 @@ fi
 | `/permissions workspace` | 收回宿主授权并停止该会话的宿主作业。 |
 | `/plan`、`/plan exit` | 进入或离开 Plan，重新打开已保存的提问或计划。 |
 | `/model [name]` | 选择下一轮要使用的命名 profile。 |
-| `/settings` | 查看当前及待生效的模型配置和来源。 |
+| `/settings` | 查看当前及待生效的模型配置和来源。在 Windows ZIP 版中可修改或恢复独立窗口尺寸。 |
 | `/projects` | 选择最近使用的执行目录。 |
 | `/home` | 跳到对话开头。 |
 | `/new` | 在当前目录打开新会话，从 `workspace` 权限开始。 |

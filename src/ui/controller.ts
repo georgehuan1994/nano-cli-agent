@@ -21,6 +21,10 @@ import {
 } from "../agent/sessions/store.js";
 import { formatDoctorResult, runDoctor } from "../doctor.js";
 import type { TResumeRequest } from "../interactiveOptions.js";
+import {
+	DEFAULT_TERMINAL_WINDOW_SIZE, type ITerminalWindowSize, MAX_TERMINAL_WINDOW_DIMENSION, parseTerminalWindowSize,
+	type TerminalWindowSettings,
+} from "../terminalWindowSettings.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { ApprovalBroker, displayText, type IApprovalView, type TApprovalDecision } from "./approvals.js";
 import { appendInputHistory, deduplicateInputHistory, readInputHistory } from "./inputHistory.js";
@@ -157,8 +161,8 @@ type TCollaborationAction = Extract<TTerminalAction, "plan" | "model" | "setting
 	"archive" | "doctor">;
 
 interface ILocalChoice extends ITerminalChoice {
-	/** 用户确认所选索引时执行的本地操作 */
-	readonly pick?: (index: number) => void | Promise<void>;
+	/** 用户确认选项或提交编辑内容时执行的本地操作 */
+	readonly pick?: (index: number, answer?: string) => void | Promise<void>;
 }
 
 interface IActiveView {
@@ -363,6 +367,7 @@ export class TerminalController {
 	readonly #initialScope: TWriteScope;
 	readonly #backend: IExecutionBackend | undefined;
 	readonly #store: SessionStore | undefined;
+	readonly #windowSettings: TerminalWindowSettings | undefined;
 	#approvals: ApprovalBroker;
 	readonly #listeners: Set<() => void> = new Set();
 	readonly #effectIds: Map<string, number> = new Map();
@@ -402,6 +407,7 @@ export class TerminalController {
 	 * @param backend 当前平台提供的本地执行后端
 	 * @param store 交互入口使用的持久化会话仓库
 	 * @param loadProfiles 切换执行根时重新解析项目默认配置
+	 * @param windowSettings Windows 独立窗口使用的用户级尺寸设置
 	 */
 	public constructor(
 		config: IOpenAIConfig | ModelProfiles,
@@ -410,6 +416,7 @@ export class TerminalController {
 		backend?: IExecutionBackend,
 		store?: SessionStore,
 		loadProfiles?: TProfileLoader,
+		windowSettings?: TerminalWindowSettings,
 	) {
 		this.#fixedConfig = "resolve" in config ? undefined : config;
 		this.#profiles = "resolve" in config ? config : undefined;
@@ -419,6 +426,7 @@ export class TerminalController {
 		this.#initialScope = initialScope;
 		this.#backend = backend;
 		this.#store = store;
+		this.#windowSettings = windowSettings;
 		this.#approvals = new ApprovalBroker(workspaceRoot, this.#approvalChanged.bind(this));
 		this.#runtime = this.#createRuntime(initialScope);
 		this.#unsubscribe = this.#runtime.subscribe(this.#receive.bind(this));
@@ -480,7 +488,7 @@ export class TerminalController {
 			} else {
 				this.#choice = undefined;
 				this.#notify();
-				await local.pick?.(index);
+				await local.pick?.(index, answer);
 			}
 		} catch (error) {
 			this.#reportSessionError(error);
@@ -1018,7 +1026,7 @@ export class TerminalController {
 
 					break;
 				case "settings":
-					this.#showSettings();
+					await this.#showSettings();
 					break;
 				case "projects":
 					await this.#openProjects();
@@ -1126,8 +1134,30 @@ export class TerminalController {
 		this.#notify();
 	}
 
-	/** 显示当前或待生效模型及独立搜索配置状态 */
-	#showSettings(): void {
+	/**
+	 * 展示模型与搜索配置，并提供独立窗口尺寸设置
+	 * @param validation 用户上次尝试提交无效尺寸时的提示
+	 */
+	async #showSettings(validation?: string): Promise<void> {
+		const runtime: SessionRuntime = this.#runtime;
+		const previous: ILocalChoice | undefined = this.#choice;
+		const windowSettings: TerminalWindowSettings | undefined = this.#windowSettings;
+		const defaults: ITerminalWindowSize = DEFAULT_TERMINAL_WINDOW_SIZE;
+		let size: ITerminalWindowSize = defaults;
+		let readFailed: boolean = false;
+		if (windowSettings !== undefined) {
+			try {
+				size = await windowSettings.read();
+			} catch {
+				// 启动器读取失败时使用默认值，其他配置仍可浏览
+				readFailed = true;
+			}
+		}
+
+		if (runtime !== this.#runtime || previous !== this.#choice || this.#transition !== undefined || this.#isExiting()) {
+			return;
+		}
+
 		const next: IModelSelection = this.#modelSelection();
 		const active: IModelSelection | undefined = this.#activeModel;
 		const details: string[] = ["生效配置", describeModel(active ?? next)];
@@ -1137,7 +1167,60 @@ export class TerminalController {
 
 		const search: boolean = this.#profiles?.hasSearch ?? next.config?.searchApiKey !== undefined;
 		details.push("", `网页搜索 ${search ? "已配置" : "未配置（DEEPSEEK_SEARCH_API_KEY）"}`);
-		this.#showInformation("设置", details.join("\n"));
+		if (windowSettings === undefined) {
+			this.#showInformation("设置", details.join("\n"));
+			return;
+		}
+
+		details.unshift(
+			`独立窗口 ${String(size.columns)} 列 × ${String(size.rows)} 行` +
+			`（默认 ${String(defaults.columns)} × ${String(defaults.rows)}）`,
+			"修改后从下次打开的独立窗口生效", "",
+		);
+		if (readFailed) {
+			details.unshift("无法读取独立窗口尺寸，开窗时使用默认值", "");
+		}
+
+		if (validation !== undefined) {
+			details.unshift(validation, "");
+		}
+
+		/**
+		 * 应用尺寸设置并刷新面板，返回选项仅关闭面板
+		 * @param settings 本次操作写入的用户级窗口设置
+		 * @param index 用户选中的设置操作
+		 * @param answer 用户提交的列数和行数
+		 */
+		async function pick(
+			this: TerminalController, settings: TerminalWindowSettings, index: number, answer?: string,
+		): Promise<void> {
+			if (index === 0) {
+				const entered: ITerminalWindowSize | undefined = parseTerminalWindowSize(answer ?? "");
+				if (entered === undefined) {
+					await this.#showSettings(`请输入列数 × 行数，两项均为 1–${String(MAX_TERMINAL_WINDOW_DIMENSION)} ` +
+						"的整数，例如 100x30");
+					return;
+				}
+
+				await settings.save(entered);
+			} else if (index === 1) {
+				await settings.reset();
+			} else {
+				return;
+			}
+
+			// 写入期间可能已打开其他面板，保留用户后续的选择
+			if (runtime === this.#runtime && this.#choice === undefined) {
+				await this.#showSettings();
+			}
+		}
+
+		this.#choice = {
+			id: `local-${String(this.#nextChoice++)}`, title: "设置", text: details.join("\n"),
+			options: ["修改独立窗口尺寸", "恢复默认尺寸", "返回"], freeTextIndex: 0,
+			freeTextPlaceholder: "列数 × 行数，例如 100x30", pick: pick.bind(this, windowSettings),
+		};
+		this.#notify();
 	}
 
 	/** 从会话存储汇总最近执行根并打开选择器 */
