@@ -1,14 +1,11 @@
 #!/usr/bin/env node
-import "dotenv/config";
-
 import type { LanguageModel } from "ai";
 
-import { createOpenAIModel, readOpenAIConfig } from "./agent/config.js";
+import { createOpenAIModel } from "./agent/config.js";
 import type * as linuxBackend from "./agent/execution/linux/backend.js";
 import type { IExecutionBackend } from "./agent/execution/types.js";
 import type * as windowsBackend from "./agent/execution/windows/backend.js";
-import type * as modelProfiles from "./agent/profiles.js";
-import type { IModelSelection, ModelProfiles } from "./agent/profiles.js";
+import { type IModelSelection, type ModelProfiles, readModelProfiles } from "./agent/profiles.js";
 import type * as sessions from "./agent/sessions/store.js";
 import type * as doctor from "./doctor.js";
 import { EVAL_SUITES, type TEvalSuite } from "./eval/dataset.js";
@@ -20,8 +17,8 @@ import {
 } from "./interactiveOptions.js";
 import { restartInteractiveRuntime } from "./interactiveRuntime.js";
 import { initializeLaminar, readLaminarConfig, shutdownLaminar, type TLaminarConfig } from "./laminar.js";
+import type { TSettingsCredential } from "./settings.js";
 import { TerminalWindowSettings } from "./terminalWindowSettings.js";
-import type { IOpenAIConfig } from "./types.js";
 import type * as controller from "./ui/controller.js";
 import type * as terminal from "./ui/terminal.js";
 
@@ -47,23 +44,37 @@ async function runEvaluation(args: readonly string[]): Promise<void> {
 		throw new Error(`用法：pnpm ${useLaminar ? "eval:lmnr" : "eval"} ${SUITE_USAGE}`);
 	}
 
-	const laminarConfig: TLaminarConfig | undefined = useLaminar ? readLaminarConfig(process.env) : undefined;
-	if (useLaminar && laminarConfig === undefined) {
-		throw new Error("Laminar 评估需要配置 LMNR_PROJECT_API_KEY。");
+	const profiles: ModelProfiles = await readModelProfiles(process.cwd());
+	const selection: IModelSelection = profiles.resolve();
+	if (selection.config === undefined) {
+		process.stderr.write(`${selection.error ?? "请先配置评估使用的模型。"}\n`);
+		process.exitCode = 1;
+		return;
 	}
 
-	const config: IOpenAIConfig = readOpenAIConfig(process.env);
-	const model: LanguageModel = createOpenAIModel(config);
+	let laminarConfig: TLaminarConfig | undefined;
+	if (useLaminar) {
+		const credential: TSettingsCredential = profiles.laminarCredential();
+		if (credential.state !== "ready") {
+			process.stderr.write(`Laminar 评估需要在 ${profiles.userPath} 中配置 laminar.apiKey。 ${credential.message}\n`);
+			process.exitCode = 1;
+			return;
+		}
+
+		laminarConfig = readLaminarConfig(credential.apiKey);
+	}
+
+	const model: LanguageModel = createOpenAIModel(selection.config);
 	if (useLaminar && laminarConfig !== undefined) {
 		const laminar: typeof laminarRunner = await import("./eval/runLaminarSuite.js");
 		for (const name of suites) {
-			await laminar.runLaminarSuite(name, model, { modelName: config.modelName, laminarConfig });
+			await laminar.runLaminarSuite(name, model, { modelName: selection.config.modelName, laminarConfig });
 		}
 
 		return;
 	}
 
-	const reportPath: string = await runLocalEvaluation(suites, model, { modelName: config.modelName });
+	const reportPath: string = await runLocalEvaluation(suites, model, { modelName: selection.config.modelName });
 	if (shouldOpenReport()) {
 		try {
 			await openReportInViewer(reportPath);
@@ -121,22 +132,22 @@ async function runInteractive(options: IInteractiveOptions, args: readonly strin
 	}
 
 	const workspaceRoot: string = resolveWorkspaceRoot(options.directory ?? process.cwd());
+	/**
+	 * 为启动目录及后来打开的项目解析设置
+	 * @param root 当前选择的真实执行根
+	 */
+	function loadProfiles(root: string): Promise<ModelProfiles> {
+		return readModelProfiles(root, options.profile);
+	}
+
+	const profiles: ModelProfiles = await loadProfiles(workspaceRoot);
 	const backend: IExecutionBackend | undefined = await loadExecutionBackend();
-	const laminarConfig: TLaminarConfig | undefined = readLaminarConfig(process.env);
+	const credential: TSettingsCredential = profiles.laminarCredential();
+	const laminarConfig: TLaminarConfig | undefined =
+		credential.state === "ready" ? readLaminarConfig(credential.apiKey) : undefined;
+
 	try {
 		await initializeLaminar(laminarConfig);
-		const { readModelProfiles }: typeof modelProfiles = await import("./agent/profiles.js");
-
-		/**
-		 * 为启动目录及后来打开的项目解析模型配置
-		 * @param root 当前选择的真实执行根
-		 */
-		function loadProfiles(root: string): Promise<ModelProfiles> {
-			return readModelProfiles(root, options.profile);
-		}
-
-		const profiles: ModelProfiles = await loadProfiles(workspaceRoot);
-
 		const [{ TerminalController }, { runTerminal }, { SessionStore }]: [
 			typeof controller, typeof terminal, typeof sessions,
 		] = await Promise.all([
@@ -185,10 +196,10 @@ async function runInteractive(options: IInteractiveOptions, args: readonly strin
  */
 async function runStartupDoctor(options: IInteractiveOptions): Promise<void> {
 	const workspaceRoot: string = resolveWorkspaceRoot(options.directory ?? process.cwd());
-	const [{ SessionStore }, { readModelProfiles }, { runDoctor, formatDoctorResult }]: [
-		typeof sessions, typeof modelProfiles, typeof doctor,
+	const [{ SessionStore }, { runDoctor, formatDoctorResult }]: [
+		typeof sessions, typeof doctor,
 	] = await Promise.all([
-		import("./agent/sessions/store.js"), import("./agent/profiles.js"), import("./doctor.js"),
+		import("./agent/sessions/store.js"), import("./doctor.js"),
 	]);
 	const profiles: ModelProfiles = await readModelProfiles(workspaceRoot, options.profile);
 	const selection: IModelSelection = profiles.resolve();
@@ -226,7 +237,7 @@ async function main(): Promise<void> {
 				`Laminar 评估：pnpm eval:lmnr ${SUITE_USAGE}`,
 				"省略套件名时运行全部套件。",
 				"",
-				"网关配置见 .env.example。",
+				"网关配置示例见 .nca/settings.example.json，在 /settings 中可创建或重新加载用户配置。",
 				"",
 			].join("\n"),
 		);

@@ -770,3 +770,80 @@ async function reportContextExceeded(context: TestContext): Promise<void> {
 }
 
 void test("SessionRuntime 的 ContextWindow 超限将提交轮次编号交回界面恢复草稿", reportContextExceeded);
+
+/**
+ * 验证网关返回 HTTP 401 时保存失败并可恢复此前成功的历史
+ * @param context 用于模拟网关响应和隔离本地会话
+ */
+async function recoverAfterGatewayFailure(context: TestContext): Promise<void> {
+	const root: string = await realpath(await mkdtemp(join(tmpdir(), "nca-gateway-failed-turn-")));
+	const workspace: ISessionWorkspace = { executionRoot: root };
+	const store: SessionStore = new SessionStore(join(root, "state"));
+	const journal: ISessionJournal = await store.create(workspace);
+	let runtime: SessionRuntime = new SessionRuntime({ config, workspaceRoot: root, journal });
+	const bodies: string[] = [];
+	const privateReply: string = "fixture-private-gateway-response";
+	let finished: Extract<TRuntimeEvent, { type: "turn.finished" }> | undefined;
+
+	/**
+	 * 第一次答复成功，第二次拒绝认证，重新打开后返回普通答复
+	 * @param input SDK 生成的请求地址
+	 * @param init SDK 传入的请求数据
+	 */
+	async function gateway(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+		const request: Request = new Request(input, init);
+		assert.equal(request.url, `${config.baseURL}/chat/completions`);
+		bodies.push(await request.text());
+		if (bodies.length === 2) {
+			return Response.json({ error: { message: privateReply, code: "invalid_api_key" } }, { status: 401 });
+		}
+
+		const content: string = bodies.length === 1 ? "首次成功回复" : "恢复后成功回复";
+		return sse({ role: "assistant", content }, "stop");
+	}
+
+	/**
+	 * 保存交给终端渲染的轮次终态
+	 * @param event 运行时事件
+	 */
+	function observe(event: TRuntimeEvent): void {
+		if (event.type === "turn.finished") {
+			finished = event;
+		}
+	}
+
+	context.mock.method(globalThis, "fetch", gateway);
+	runtime.subscribe(observe);
+	try {
+		await runtime.startTurn("首次成功请求");
+		await runtime.startTurn("认证失败请求");
+		assert.equal(runtime.busy, false);
+		assert.equal(runtime.readOnly, false);
+		const failed: TSessionEventData | undefined = journal.events.at(-1)?.data;
+		assert.equal(failed?.type, "turn.finished");
+		assert.equal(failed.status, "failed");
+		assert.match(failed.text, /HTTP 401/u);
+		assert.equal(failed.history, undefined);
+		assert.equal(failed.budget?.requests, 1);
+		assert.partialDeepStrictEqual(finished, { id: failed.turnId, status: "failed", text: failed.text });
+		assert.ok(!JSON.stringify(journal.events).includes(privateReply));
+		assert.ok(!JSON.stringify(journal.events).includes(config.apiKey));
+		await runtime.close();
+
+		const reopened: ISessionJournal = await store.open(workspace, journal.id);
+		runtime = new SessionRuntime({ config, workspaceRoot: root, journal: reopened });
+		await runtime.startTurn("请继续处理");
+		const completed: TSessionEventData | undefined = reopened.events.at(-1)?.data;
+		assert.equal(completed?.type, "turn.finished");
+		assert.equal(completed.status, "completed");
+		assert.equal(completed.text, "恢复后成功回复");
+		assert.match(bodies[2] ?? "", /首次成功回复/u);
+		assert.match(bodies[2] ?? "", /上次未完成的用户请求：认证失败请求/u);
+		assert.ok(!(bodies[2] ?? "").includes(privateReply));
+	} finally {
+		await runtime.close();
+		await rm(root, { recursive: true, force: true });
+	}
+}
+
+void test("SessionRuntime 保存 HTTP 401 失败终态，重开会话后可用原有历史继续", recoverAfterGatewayFailure);

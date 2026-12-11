@@ -2,6 +2,7 @@ import {
 	BoxRenderable, type RenderContext, ScrollBoxRenderable, TextareaRenderable, TextAttributes, TextRenderable,
 } from "@opentui/core";
 
+import type { ISettingsScreen } from "./terminalSettings.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
 import { safeTerminalText } from "./terminalTranscript.js";
 
@@ -18,6 +19,8 @@ export interface ITerminalChoice {
 	readonly freeTextIndex?: number;
 	/** 未输入内容时显示的编辑器提示 */
 	readonly freeTextPlaceholder?: string;
+	/** 设置和模型选择的交互页面，使用独占终端的渲染器 */
+	readonly menu?: ISettingsScreen;
 }
 
 /** 供规划、模型选择和本地诊断共用的键盘面板 */

@@ -4,7 +4,7 @@ Nano CLI Agent（nca）在终端里协助你阅读项目、修改文件和运行
 
 ## 安装与配置
 
-选择与平台对应的发布包并完整解压。发布包已包含 Node.js 和运行依赖，安装时可以离线。升级时运行新版安装程序，已经启动的进程可继续使用原版本。
+选择与平台对应的发布包并完整解压。发布包包含 Node.js、运行依赖和 `.nca/settings.example.json`，安装时可以离线。安装程序会创建初始用户设置，并在升级时自动更新兼容的旧版 `settings.json`。如果同一网关下原有模型使用不同的密钥，安装程序会报告发生冲突的网关，并保留已有设置和当前版本。
 
 ### Windows x64
 
@@ -17,11 +17,9 @@ Set-Location 'C:\work\project'
 nca --inline
 ```
 
-`--inline` 是 Windows ZIP 启动器的首个参数。后面可以接 `resume`、`--write-scope` 或 `--help` 等参数。内联方式将输入、输出、错误和退出码交给调用终端。从旧版 `agi` 升级后，使用 `nca` 启动。安装包中的 `.env` 来自构建时的配置，含有效密钥的安装包应私下保存和传递。
+`--inline` 是 Windows ZIP 启动器的首个参数。后面可以接 `resume`、`--write-scope` 或 `--help` 等参数。内联方式将输入、输出、错误和退出码交给调用终端。从旧版 `agi` 升级后，使用 `nca` 启动。
 
-独立窗口默认以 80 列 × 23 行打开。在 `/settings` 中选择「修改独立窗口尺寸」，输入新尺寸（例如 `100×30`）并按 Enter 保存。选择「恢复默认尺寸」可回到 80 列 × 23 行。设置从下一次打开独立窗口起生效。`nca --inline` 的尺寸由当前终端控制。
-
-自定义尺寸保存在 `%USERPROFILE%\.nano-cli-agent\window.json`，由当前 Windows 用户的各个工作区共用。列数和行数用终端字符格表示，例如 `{ "columns": 100, "rows": 30 }`。
+独立窗口默认以 80 列 × 23 行打开。在 `/settings` 的窗口设置中输入新尺寸（例如 `100×30`）并按 Enter 保存，也可以恢复默认尺寸。下次打开独立窗口时会读取用户配置中的 `window`，其中 `columns` 和 `rows` 用终端字符格表示。`nca --inline` 的尺寸由当前终端控制。
 
 ### Linux x64
 
@@ -29,45 +27,38 @@ nca --inline
 2. 命令安装到 `~/.local/bin/nca`，程序保存在 `~/.local/share/nano-cli-agent`。如果当前终端找不到 `nca`，先执行 `export PATH="$HOME/.local/bin:$PATH"`。
 3. 准备网关配置，然后进入目标目录运行 `nca`。程序沿用当前终端。
 
-安装包已在 Debian 13 x64（glibc 2.41）验证。Linux 安装包随附 `.env.example`。若未在终端设置网关变量，可在解压目录用以下命令创建用户配置，再填入实际值。
-
-```sh
-config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nano-cli-agent"
-mkdir -p "$config_dir"
-if [ ! -f "$config_dir/.env" ]; then
-  (umask 077; cp .env.example "$config_dir/.env")
-fi
-```
-
-自定义 `XDG_CONFIG_HOME` 时请使用绝对路径。受限本地执行需要非 setuid 的 `/usr/bin/bwrap` 0.12 或更新版本，并要求普通用户可以创建用户命名空间。隔离后端不可用时仍可聊天和使用只读文件工具。
+Linux 发布环境为 Debian 13 x64（glibc 2.41）。受限本地执行需要非 setuid 的 `/usr/bin/bwrap` 0.12 或更新版本，并要求普通用户可以创建用户命名空间。隔离后端不可用时仍可聊天和使用只读文件工具。
 
 ### 从源码进入
 
-在检出目录准备依赖和网关配置，运行 `pnpm start`。源码入口默认读取启动目录的 `.env`，也可通过 `DOTENV_CONFIG_PATH` 指定配置文件。 [本地开发与调试](development.md#本地开发与调试)
+在检出目录准备依赖和用户网关配置，运行 `pnpm start`。源码入口和安装版读取同一个用户配置文件。 [本地开发与调试](development.md#本地开发与调试)
 
 ### 配置模型网关
 
-使用支持 Chat Completions 和工具调用的 OpenAI 兼容网关。先填写前三项，按需启用其余功能。Windows ZIP 和 Linux 安装版都优先使用进程环境变量，其次读取各自的配置文件。 [配置示例](../.env.example)
+在 `/settings` 中进入「提供商与模型」，选择「新增网关」，或打开现有网关并选择「编辑网关」。打开「API Key」，选择「输入或替换 API Key」，然后选择「保存网关」。可以输入实际密钥，也可以填入 `${OPENAI_API_KEY}` 这样的环境变量引用。输入框会遮盖密钥。
 
-| 环境变量 | 用途 |
+在「配置文件」中可以打开用户配置、重新载入设置或生成示例配置。安装后的用户设置位于下表所示路径。从源码启动时，可以生成示例配置，或把 `.nca/settings.example.json` 复制到用户配置位置。示例包含 OpenAI 和 DeepSeek 官方网关及常用模型。 [配置示例](../.nca/settings.example.json)
+
+| 平台 | 用户配置文件 |
 | --- | --- |
-| `OPENAI_BASE_URL` | 网关地址。可填写带 `/v1` 的基地址或完整的 `/chat/completions` 地址。 |
-| `OPENAI_API_KEY` | 模型网关发放的 Bearer 密钥。 |
-| `OPENAI_MODEL` | 网关识别的模型 ID。 |
-| `OPENAI_REASONING_EFFORT` | 可选，默认 `medium`。可填 `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`，以模型与网关实际支持为准。 |
-| `OPENAI_CONTEXT_WINDOW` | 可选，填模型的实际上下文窗口 token 数，以启用本地估算和较早对话的滚动摘要。 |
-| `DEEPSEEK_SEARCH_API_KEY` | 可选，启用 DeepSeek 网页搜索。使用搜索服务单独发放的密钥。 |
-| `LMNR_PROJECT_API_KEY` | 可选，启用 Laminar 交互追踪。 |
+| Windows | `%USERPROFILE%\.nano-cli-agent\settings.json` |
+| Linux | `$XDG_CONFIG_HOME/nano-cli-agent/settings.json`。未设置绝对的 `XDG_CONFIG_HOME` 时使用 `~/.config/nano-cli-agent/settings.json`。 |
 
-启动后输入 `/status` 核对模型、推理档位、工作区和写入范围。若配置了网页搜索，状态面板会显示搜索可用，模型使用搜索工具时会给出结果和来源。遇到 HTTP 401 时检查搜索专用密钥。[DeepSeek 搜索文档](https://api-docs.deepseek.com/zh-cn/guides/search/)
+`providers` 按服务商组织模型。官方 OpenAI 使用 `type: "openai"` 和 `apiType: "responses"`，官方 DeepSeek 使用 `type: "deepseek"` 和 `apiType: "chat-completions"`。自定义网关选择 `type: "openai-compatible"`，并按网关支持的接口指定 `apiType`。同一网关下的模型共用 `baseURL` 和 `apiKey`。暂时不用的网关可以将 `apiKey` 留空。使用环境变量引用时，在启动 nca 的终端中设置对应变量。将实际密钥写入 JSON 时，请将文件保存在用户配置目录并限制访问。
+
+`models` 的键是 profile 名称，在用户配置中必须唯一。每个模型用 `id` 指定网关接受的模型 ID，用 `name` 指定显示名称。交互模型要求 `toolCalling: true`。`contextWindow` 与 `maxOutputTokens` 以 token 为单位。模型支持推理档位时，用 `reasoningEfforts` 列出可选档位，用 `reasoningEffort` 指定默认档位。
+
+网页搜索使用当前模型所属网关的地址和凭据。用户级 `webSearch` 默认开启，也可在 `/settings` 关闭。官方服务商默认启用模型搜索能力，可用模型上的 `webSearch: false` 关闭。兼容网关需要支持 Responses API 的网页搜索工具，并给对应模型设置 `webSearch: true`。在 `/status` 检查当前模型和搜索状态。
+
+保存后运行 `nca doctor` 检查本地配置，或用 `nca doctor --check-gateway` 验证网关连通性。
 
 ### 在多个模型之间切换
 
-需要切换网关、模型或上下文窗口时，将 `config.example.json` 复制到用户配置目录并命名为 `config.json`。Windows 使用 `%USERPROFILE%\.nano-cli-agent`，Linux 使用 `${XDG_CONFIG_HOME:-$HOME/.config}/nano-cli-agent`。将 `apiKeyEnv` 指向保存该网关密钥的环境变量，例如 `NCA_PRIMARY_API_KEY`，并在终端环境或入口使用的 `.env` 中设置其值。[命名 profile 示例](../config.example.json)
+项目可以在工作树根目录的 `.nca/settings.json` 指定默认模型，例如 `{"defaultProfile":"primary"}`。普通目录使用执行根。这个文件只接受 `defaultProfile`，名称引用用户配置中的模型。
 
-每个 profile 使用 `baseURL` 指定 Chat Completions 网关，`modelName` 指定模型 ID，`contextWindow` 以 token 为单位。交互模型需要将 `capabilities.toolCalling` 设为 `true`。模型若不接受推理档位参数，将 `capabilities.reasoningEffort` 设为 `false`。项目可以在工作树根目录的 `.nca.json` 指定默认名称，例如 `{"defaultProfile":"primary"}`。普通目录使用执行根。
+模型选择按会话、`nca --profile <name>`、`NCA_PROFILE`、项目默认、用户默认的顺序生效。`/model` 打开选择器，也可直接输入 `/model <name>`。切换从下一轮生效，保留对话和会话中的作业。精确恢复会话会沿用选过的 profile，选择「使用启动配置」可清除会话内的选择。切换到较小窗口后，nca 会按需压缩较早对话，窗口仍不足时保留草稿并提示。
 
-优先顺序为会话中选择的 profile、`nca --profile <name>`、`NCA_PROFILE`、项目默认、用户 `config.json` 的 `defaultProfile`、原有 `OPENAI_*` 配置。`/model` 打开选择器，也可直接输入 `/model <name>`。切换从下一轮生效，保留对话和会话中的作业。精确恢复会话会沿用选过的 profile，选择「使用启动配置」可清除会话内的选择。切换到较小窗口后，nca 会按需压缩较早对话，窗口仍不足时保留草稿并提示。`/settings` 可以检查已生效和待生效的设置、配置来源及网页搜索状态。
+在 `/settings` 中用 ↑、↓ 选择分类，按 Enter 打开或保存，按 Esc 返回。可以选择当前会话的模型和推理档位，也可以保存用户默认值。手动编辑 JSON 后可在此重新加载，并查看当前设置和来源。
 
 ## 完成第一项任务
 
@@ -164,7 +155,7 @@ fi
 
 ## 工作区与宿主授权
 
-默认写入范围是 `workspace`，作用于命令和补丁。会话执行根使用启动目录或 `-C <path>` 的真实路径。相对 `-C` 路径从调用命令的目录解析，`.env` 沿用当前启动方式的配置来源。每轮开始时读取当前 Git 工作树根目录的 `AGENTS.md`，普通目录则读取执行根目录下的同名文件。更新规则后会从下一轮生效。可在 `/status` 查看实际采用的规则路径。
+默认写入范围是 `workspace`，作用于命令和补丁。会话执行根使用启动目录或 `-C <path>` 的真实路径。相对 `-C` 路径从调用命令的目录解析。每轮开始时读取当前 Git 工作树根目录的 `AGENTS.md`，普通目录则读取执行根目录下的同名文件。更新规则后会从下一轮生效。可在 `/status` 查看实际采用的规则路径。
 
 | 平台 | `workspace` 下的本地执行 |
 | --- | --- |
@@ -194,8 +185,8 @@ fi
 | 找不到 `nca` | Windows 安装后重开终端。Linux 检查 `~/.local/bin` 是否在 PATH。 |
 | Windows 提示无法打开 Windows Terminal | 在当前交互终端运行 `nca --inline`，或检查 Windows Terminal 是否安装且启用了 `wt.exe` 应用执行别名。 |
 | 提示需要交互终端 | 在支持交互输入的实际终端中启动 nca。Windows 使用 ZIP 时可选择内联入口。 |
-| 启动提示缺少网关变量 | 核对 `OPENAI_BASE_URL`、`OPENAI_API_KEY` 和 `OPENAI_MODEL` 的值，以及运行方式使用的配置文件。 |
-| 搜索不可用或返回 HTTP 401 | 检查 `DEEPSEEK_SEARCH_API_KEY`，重启后用 `/status` 查看搜索状态。 |
+| 启动提示缺少网关配置 | 在 `/settings` 的「提供商与模型」中打开所选模型所属网关，核对网关地址和 API Key。 |
+| 搜索不可用或返回 HTTP 401 | 核对当前模型的搜索能力、用户搜索开关和对应服务商的 API Key，再用 `/status` 查看搜索状态。 |
 | 「改动」找不到 Git 工作树 | 核对启动目录和 PATH 上的 Git。普通目录可以继续查看「验证」与轮次记录。 |
 | 按 `O` 无法打开 VS Code | 检查 PATH 上的 VS Code 命令。可以继续在终端查看差异。 |
 | 找不到旧会话 | 回到原来启动时的实际目录和 Git worktree，再运行 `nca resume` 或使用完整会话 ID。 |
@@ -229,7 +220,7 @@ fi
 | `/permissions workspace` | 收回宿主授权并停止该会话的宿主作业。 |
 | `/plan`、`/plan exit` | 进入或离开 Plan，重新打开已保存的提问或计划。 |
 | `/model [name]` | 选择下一轮要使用的命名 profile。 |
-| `/settings` | 查看当前及待生效的模型配置和来源。在 Windows ZIP 版中可修改或恢复独立窗口尺寸。 |
+| `/settings` | 管理网关及其凭据、模型、推理档位、网页搜索和 Windows 独立窗口尺寸，打开或重新载入用户配置。 |
 | `/projects` | 选择最近使用的执行目录。 |
 | `/home` | 跳到对话开头。 |
 | `/new` | 在当前目录打开新会话，从 `workspace` 权限开始。 |

@@ -1,0 +1,74 @@
+{
+	"schemaVersion": 2,
+	"defaultProfile": "deepseek-flash",
+	"webSearch": true,
+	"providers": {
+		"openai": {
+			"name": "OpenAI",
+			"type": "openai",
+			"apiType": "responses",
+			"baseURL": "https://api.openai.com/v1",
+			"apiKey": "${OPENAI_API_KEY}",
+			"models": {
+				"gpt-6.2-sol": {
+					"id": "gpt-6.2-sol",
+					"name": "GPT-6.2 Sol",
+					"contextWindow": 1050000,
+					"maxOutputTokens": 128000,
+					"toolCalling": true,
+					"reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+					"reasoningEffort": "max"
+				},
+				"gpt-6.2-astra": {
+					"id": "gpt-6.2-astra",
+					"name": "GPT-6.2 Astra",
+					"contextWindow": 1050000,
+					"maxOutputTokens": 128000,
+					"toolCalling": true,
+					"reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+					"reasoningEffort": "max"
+				},
+				"gpt-6-luna": {
+					"id": "gpt-6-luna",
+					"name": "GPT-6 Luna",
+					"contextWindow": 1050000,
+					"maxOutputTokens": 128000,
+					"toolCalling": true,
+					"reasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"],
+					"reasoningEffort": "max"
+				}
+			}
+		},
+		"deepseek": {
+			"name": "DeepSeek",
+			"type": "deepseek",
+			"apiType": "chat-completions",
+			"baseURL": "https://api.deepseek.com",
+			"apiKey": "${DEEPSEEK_API_KEY}",
+			"models": {
+				"deepseek-flash": {
+					"id": "deepseek-flash",
+					"name": "DeepSeek V4.1 Flash",
+					"contextWindow": 1000000,
+					"maxOutputTokens": 384000,
+					"toolCalling": true,
+					"reasoningEfforts": ["none", "low", "high", "max"],
+					"reasoningEffort": "max"
+				},
+				"deepseek-v4-pro": {
+					"id": "deepseek-v4-pro",
+					"name": "DeepSeek V4 Pro",
+					"contextWindow": 1000000,
+					"maxOutputTokens": 384000,
+					"toolCalling": true,
+					"reasoningEfforts": ["none", "low", "high", "max"],
+					"reasoningEffort": "max"
+				}
+			}
+		}
+	},
+	"window": {
+		"columns": 80,
+		"rows": 23
+	}
+}

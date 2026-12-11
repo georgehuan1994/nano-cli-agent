@@ -12,6 +12,7 @@ import { pnpm, releaseEnvironment, repo, run } from "./release-common.mjs";
 
 const allowUnavailable = process.argv.includes("--allow-unavailable");
 const gatewayKey = "nano-linux-runtime-env-fixture";
+const gatewayModel = "nano-linux-config-model";
 const sandboxMarker = "nano-linux-workspace";
 const terminalMarker = "nano-linux-terminal";
 
@@ -76,7 +77,7 @@ async function reply(request, response) {
 	}
 
 	const { model, messages } = JSON.parse(Buffer.concat(chunks));
-	assert.equal(model, "nano-linux-config-model");
+	assert.equal(model, gatewayModel);
 	/**
 	 * 选取本轮用户输入作为夹具键
 	 * @param message 网关接收的消息
@@ -130,6 +131,24 @@ function processPresent(marker) {
 	}
 
 	return result.stdout.split("\n").some(isFixture);
+}
+
+/**
+ * 生成安装验收用的用户配置，凭据从夹具进程环境解析
+ * @param port 回环网关端口
+ */
+function settingsFixture(port) {
+	return JSON.stringify({
+		schemaVersion: 2,
+		defaultProfile: gatewayModel,
+		providers: {
+			fixture: {
+				name: "Fixture", type: "openai-compatible", apiType: "chat-completions",
+				baseURL: `http://127.0.0.1:${port}/v1`, apiKey: "${OPENAI_API_KEY}",
+				models: { [gatewayModel]: { id: gatewayModel, name: gatewayModel, toolCalling: true } },
+			},
+		},
+	});
 }
 
 /**
@@ -192,7 +211,6 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 				...env, TERM: "xterm-256color", SHELL: "/bin/sh", NANO_E2E_BIN: bin, NANO_E2E_SESSION: sessionId,
 				// script 提供 PTY，但不会像终端模拟器一样应答色板查询
 				NO_COLOR: "1",
-				OPENAI_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, OPENAI_API_KEY: gatewayKey,
 			},
 			stdio: ["pipe", "pipe", "pipe"],
 		});
@@ -341,6 +359,8 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 
 	let session;
 	try {
+		const settings = join(env.XDG_CONFIG_HOME, "nano-cli-agent", "settings.json");
+		await writeFile(settings, settingsFixture(server.address().port), { mode: 0o600 });
 		session = startTerminal("new");
 		const child = session.child;
 		await waitForText("Nano");
@@ -506,7 +526,7 @@ async function verifySupervisorLoss(node, execution, workspace, env) {
 async function prepareReviewWorktree(workspace, env) {
 	run("git", ["init", "-q"], workspace, env);
 	await writeFile(join(workspace, ".git", "info", "exclude"),
-		".env\n.nano-cli-agent-history.jsonl\nfixture.txt\ninside.txt\noutside-link\n");
+		".nano-cli-agent-history.jsonl\nfixture.txt\ninside.txt\noutside-link\n");
 	const mixed = join(workspace, "mixed.txt");
 	await writeFile(mixed, "base-fixture-line\n");
 	run("git", ["add", "--", "mixed.txt"], workspace, env);
@@ -539,35 +559,45 @@ async function verifyPackage() {
 		}
 		const packageContents = spawnSync("tar", ["-tzf", artifact], { encoding: "utf8" });
 		assert.equal(packageContents.status, 0);
-		/**
-		 * 找出安装包中与 dotenv 配置相关的条目
-		 * @param entry tar 输出的相对路径
-		 */
-		function isDotenv(entry) {
-			return /(^|\/)\.env[^/]*$/u.test(entry);
-		}
-
-		assert.deepEqual(packageContents.stdout.split("\n").filter(isDotenv), [".env.example"]);
+		assert.ok(packageContents.stdout.split("\n").includes(".nca/settings.example.json"));
+		assert.doesNotMatch(packageContents.stdout, /(?:^|\/)(?:\.env[^/\n]*|\.nca\/settings\.json)$/mu);
 		run("tar", ["-xzf", artifact, "-C", bundle], fixture, env);
 
 		const userEnv = {
 			...env, HOME: home, XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, PATH: "/usr/bin:/bin", LANG: "C.UTF-8",
+			OPENAI_API_KEY: gatewayKey,
 		};
 		delete userEnv.NCA_PROFILE;
 		const bin = join(home, ".local", "bin", "nca");
 		const versions = join(home, ".local", "share", "nano-cli-agent", "versions");
+		const settings = join(config, "nano-cli-agent", "settings.json");
 		await mkdir(join(home, ".local", "bin"), { recursive: true });
 		await writeFile(bin, "custom command");
 		const collision = spawnSync(join(bundle, "install.sh"), [], { cwd: fixture, env: userEnv });
 		assert.equal(collision.status, 1);
 		assert.equal(await readFile(bin, "utf8"), "custom command");
+		await assert.rejects(readFile(settings, "utf8"), { code: "ENOENT" });
 		await rm(bin);
 
 		run(join(bundle, "install.sh"), [], fixture, userEnv);
 		run(bin, ["--help"], workspace, userEnv);
 		assert.equal((await readdir(versions)).length, 1);
+		const sample = await readFile(join(bundle, ".nca", "settings.example.json"), "utf8");
+		assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), JSON.parse(sample));
+
+		const configuration = JSON.parse(settingsFixture(1));
+		const legacy = JSON.parse(settingsFixture(1));
+		delete legacy.schemaVersion;
+		legacy.providers.fixture.apiKeyEnv = "OPENAI_API_KEY";
+		delete legacy.providers.fixture.apiKey;
+		await writeFile(settings, JSON.stringify(legacy), { mode: 0o600 });
 		run(join(bundle, "install.sh"), [], fixture, userEnv);
 		assert.equal((await readdir(versions)).length, 2);
+		const upgraded = await readFile(settings, "utf8");
+		assert.deepEqual(JSON.parse(upgraded), configuration);
+		run(join(bundle, "install.sh"), [], fixture, userEnv);
+		assert.equal((await readdir(versions)).length, 3);
+		assert.equal(await readFile(settings, "utf8"), upgraded);
 		const current = (await readFile(join(versions, "..", "current"), "utf8")).trim();
 		const installed = join(versions, current);
 		const root = join(installed, "node_modules", manifest.name);
@@ -575,12 +605,7 @@ async function verifyPackage() {
 			assert.ok(JSON.parse(await readFile(join(root, "evals", "data", `${dataset}.json`), "utf8")).length > 0);
 		}
 
-		await writeFile(join(config, "nano-cli-agent", ".env"),
-			"OPENAI_API_KEY=ignored-config-key\nOPENAI_MODEL=nano-linux-config-model\n", { mode: 0o600 });
-		await writeFile(join(workspace, ".env"), "OPENAI_MODEL=ignored-workspace-model\n", { mode: 0o600 });
-		const doctor = run(bin, ["-C", "工作 space", "doctor"], fixture, {
-			...userEnv, OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
-		});
+		const doctor = run(bin, ["-C", "工作 space", "doctor"], fixture, userEnv);
 		assert.match(doctor, /文件读取.*工作 space/u);
 		assert.match(doctor, /模型配置 · nano-linux-config-model/u);
 		assert.match(doctor, /已跳过.*网关连通性/u);

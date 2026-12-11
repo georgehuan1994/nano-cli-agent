@@ -22,6 +22,7 @@ import {
 	displayDirectory, sessionHeader, TerminalGuide, TerminalSessionPicker, type TGuidePage,
 } from "./terminalPanels.js";
 import { reviewSummaryText, TerminalReview, type TReviewView } from "./terminalReview.js";
+import { TerminalSettings } from "./terminalSettings.js";
 import { type ITerminalTheme, readTerminalTheme, terminalTheme } from "./terminalTheme.js";
 import { safeTerminalText, TerminalTranscript } from "./terminalTranscript.js";
 import { shortenTerminalPath, TerminalWelcome, type TWelcomeAction } from "./terminalWelcome.js";
@@ -157,6 +158,7 @@ class TerminalView {
 	private readonly guide: TerminalGuide;
 	private readonly picker: TerminalSessionPicker;
 	private readonly choice: TerminalChoicePanel;
+	private readonly settings: TerminalSettings;
 	private readonly review: TerminalReview;
 	private readonly reviewSummary: TextRenderable;
 	private readonly reviewLinks: BoxRenderable;
@@ -232,6 +234,7 @@ class TerminalView {
 		this.guide = new TerminalGuide(context, theme);
 		this.picker = new TerminalSessionPicker(context, theme);
 		this.choice = new TerminalChoicePanel(context, theme);
+		this.settings = new TerminalSettings(context, theme);
 		this.review = new TerminalReview(context, theme, {
 			close: this.returnFromReview.bind(this), draft: this.acceptReviewDraft.bind(this),
 			rerun: this.startReviewVerification.bind(this), stop: this.stopReviewVerification.bind(this),
@@ -355,6 +358,7 @@ class TerminalView {
 		this.dock.add(this.approval);
 		this.screen.add(this.layout);
 		this.screen.add(this.review.view);
+		this.screen.add(this.settings.view);
 		renderer.root.add(this.screen);
 
 		const update: () => void = this.refresh.bind(this);
@@ -500,11 +504,12 @@ class TerminalView {
 
 		this.picker.show(!approving && !switching && choice === undefined ? state.sessionPicker : undefined,
 			state.sessionNotice);
-		if (this.choice.id !== choice?.id) {
+		if (this.paintedChoiceId !== choice?.id) {
 			this.paintedChoiceId = undefined;
 		}
 
-		this.choice.show(choice);
+		this.choice.show(choice?.menu === undefined ? choice : undefined);
+		this.settings.show(choice?.menu === undefined ? undefined : choice);
 		const canReview: boolean = !approving && !switching && !this.picker.view.visible && choice === undefined;
 		const busy: boolean = state.streamingText !== undefined || state.reviewRunning === true;
 		this.review.update({
@@ -514,7 +519,7 @@ class TerminalView {
 			canStop: state.sessionReadOnly !== true && this.controller.stopVerificationJob !== undefined,
 			columns: Math.max(1, this.renderer.width - 2), height: this.renderer.height,
 		});
-		this.layout.visible = !this.review.view.visible;
+		this.layout.visible = !this.review.view.visible && !this.settings.view.visible;
 		const current: NonNullable<ITerminalState["review"]>["current"] = state.review?.current;
 		const restored: boolean = current !== undefined && current.id === state.review?.restored?.id;
 		this.reviewSummary.visible = current !== undefined && (restored || (!busy && current.status !== undefined))
@@ -999,6 +1004,72 @@ class TerminalView {
 	}
 
 	/**
+	 * 在设置内处理列表、筛选及提交，不改动对话草稿
+	 * @param key 当前终端按键
+	 * @param escape 用户要求返回页面或关闭设置
+	 */
+	private settingsKey(key: KeyEvent, escape: boolean): void {
+		const enter: boolean = key.name === "return" && plainKey(key);
+		if (this.settings.editing && !(escape || enter)) {
+			if (this.settings.secretEditing) {
+				this.settingsSecretKey(key);
+			}
+
+			return;
+		}
+
+		consume(key);
+		const id: string | undefined = this.settings.id;
+		if (id === undefined) {
+			return;
+		}
+
+		if (escape && freshPress(key)) {
+			if (!this.settings.clearFilter()) {
+				this.controller.dismissChoice?.(id);
+			}
+
+			return;
+		}
+
+		if (id !== this.paintedChoiceId || this.settings.filterKey(key) || key.eventType !== "press") {
+			return;
+		}
+
+		if (enter && freshPress(key)) {
+			const selected: number | undefined = this.settings.selected;
+			if (selected !== undefined) {
+				void this.controller.choose?.(id, selected, this.settings.editing ? this.settings.takeAnswer() : undefined);
+			}
+		} else if ((key.name === "pageup" || key.name === "pagedown") && controlKey(key, key.name)) {
+			this.settings.scrollDetail(key.name === "pageup" ? -1 : 1);
+		} else if (plainKey(key) && !this.settings.editing) {
+			if (key.name === "up" || key.name === "down") {
+				this.settings.move(key.name === "up" ? -1 : 1, false);
+			} else if (key.name === "pageup" || key.name === "pagedown") {
+				this.settings.move(key.name === "pageup" ? -1 : 1, true);
+			}
+		}
+	}
+
+	/**
+	 * 只给凭据缓冲传入按键文字，阻止它进入聊天和普通文本编辑器
+	 * @param key 等待凭据输入时捕获的键盘按键
+	 */
+	private settingsSecretKey(key: KeyEvent): void {
+		consume(key);
+		if (key.eventType !== "press" || key.ctrl || extraModifiers(key)) {
+			return;
+		}
+
+		if (key.name === "backspace") {
+			this.settings.deleteSecretCharacter();
+		} else if (key.sequence.length === 1) {
+			this.settings.appendSecret(key.sequence);
+		}
+	}
+
+	/**
 	 * 在审阅中处理范围、详情和用户主动触发的操作
 	 * @param key 当前终端解析的按键
 	 * @param state 最新会话和执行状态
@@ -1270,6 +1341,11 @@ class TerminalView {
 			return;
 		}
 
+		if (this.settings.view.visible) {
+			this.settingsKey(key, escape || interrupt);
+			return;
+		}
+
 		if (this.choice.view.visible) {
 			this.choiceKey(key, escape || interrupt);
 			return;
@@ -1461,6 +1537,18 @@ class TerminalView {
 			return;
 		}
 
+		if (this.settings.view.visible) {
+			if (this.settings.secretEditing) {
+				this.settings.appendSecret(Buffer.from(paste.bytes).toString("utf8").trim());
+				consume(paste);
+			} else if (!this.settings.editing) {
+				this.settings.addFilterText(Buffer.from(paste.bytes).toString("utf8"));
+				consume(paste);
+			}
+
+			return;
+		}
+
 		if (this.picker.view.visible) {
 			this.picker.addFilterText(Buffer.from(paste.bytes).toString("utf8"));
 		}
@@ -1476,7 +1564,7 @@ class TerminalView {
 	/** 审批内容至少出现在一帧后才能接受确认 */
 	private readonly onFrame: () => void = (): void => {
 		this.paintedApprovalId = this.approvalId;
-		this.paintedChoiceId = this.choice.id;
+		this.paintedChoiceId = this.settings.id ?? this.choice.id;
 		this.review.markPainted();
 		if (!this.inputBlocked && !this.terminal.focused) {
 			if (this.updateCommandMatches()) {
@@ -1497,6 +1585,7 @@ class TerminalView {
 	private readonly onResize: () => void = (): void => {
 		this.columns = Math.max(1, Math.min(96, this.renderer.width - 4));
 		this.layout.width = this.columns;
+		this.settings.resize(this.columns, this.renderer.height);
 		const prompt: string = this.columns >= 50 ? "Ask nca about your project" : "Ask nca";
 		this.editor.placeholder = t`${dim(`${prompt} · `)}${fg(this.theme.accent)("/")}${dim(" for commands")}`;
 		this.welcome.resize(this.columns, this.renderer.height);

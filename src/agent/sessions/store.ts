@@ -1,13 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import {
 	closeSync, constants as fsConstants, type Dirent, fsyncSync, ftruncateSync, openSync, writeFileSync, writeSync,
 } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath } from "node:fs/promises";
-import { createServer, type Server, type Socket } from "node:net";
+import type { Server } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
+import { acquireLocalWriteLock, releaseLocalWriteLock as releaseLock } from "../../localWriteLock.js";
 import {
 	type IFutureSessionIdentity, type ISessionEvent, needsSessionVersionThree, needsSessionVersionTwo, parseSessionEvent,
 	readSessionPreferences,
@@ -117,46 +117,16 @@ async function isSessionDirectory(path: string): Promise<boolean> {
 }
 
 /**
- * 拒绝向仅用于独占占用的本地地址发送或接收数据
- * @param socket 意外连进来的本地客户端
- */
-function rejectConnection(socket: Socket): void {
-	socket.destroy();
-}
-
-/**
  * 通过操作系统绑定保持独占写入权，进程终止后自动释放
  * @param stateDirectory 解析链接后的真实状态目录
  * @param id 当前会话的稳定 ID
  */
 async function acquireLock(stateDirectory: string, id: string): Promise<Server | undefined> {
-	const identity: string = process.platform === "win32" ? stateDirectory.toLowerCase() : stateDirectory;
-	const key: string = createHash("sha256").update(identity).update("\0").update(id).digest("hex");
-	const path: string = process.platform === "win32" ? `\\\\.\\pipe\\nca-session-${key}` : `\0nca-session-${key}`;
-	const server: Server = createServer(rejectConnection);
 	try {
-		// Linux 的抽象 socket 不依赖磁盘锁文件，Windows 由同名 pipe 的首次绑定保证独占
-		server.listen({ path, exclusive: true });
-		await once(server, "listening");
-		server.unref();
-		return server;
+		return await acquireLocalWriteLock("session", stateDirectory, id);
 	} catch (error) {
-		if (hasCode(error, "EADDRINUSE")) {
-			return undefined;
-		}
-
 		throw new Error("无法取得会话日志的写入权。", { cause: error });
 	}
-}
-
-/**
- * 等待系统释放日志的绑定地址，随后其他进程可以继续写入
- * @param server 当前进程已独占的 IPC 服务器
- */
-async function releaseLock(server: Server): Promise<void> {
-	const closed: Promise<unknown[]> = once(server, "close");
-	server.close();
-	await closed;
 }
 
 /**

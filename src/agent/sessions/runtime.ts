@@ -12,7 +12,9 @@ import type {
 	IExecutionCallContext, IExecutionFailure, IExecutionReport, ILaunchRequest, IRecordedExecution,
 	TExecutionIntent, TExecutionResult, TRecordedExecutionResult,
 } from "../execution/types.js";
-import { checkInteractiveInput, type IRunResult, runAgent, type TToolEvent } from "../runAgent.js";
+import {
+	checkInteractiveInput, type IGatewayFailure, type IRunResult, runAgentOutcome, type TRunOutcome, type TToolEvent,
+} from "../runAgent.js";
 import {
 	findProjectInstructionsPath, type IProjectInstructions, readProjectInstructions,
 } from "../system/projectInstructions.js";
@@ -117,6 +119,14 @@ export interface ISessionRuntimeOptions extends Omit<IExecutionSessionOptions, "
  */
 function errorMessage(error: unknown, fallback: string): string {
 	return error instanceof Error ? error.message : fallback;
+}
+
+/**
+ * 识别需要作为失败轮次结算的网关结果
+ * @param result 本轮收到的答复或脱敏网关错误
+ */
+function isGatewayFailure(result: TRunOutcome): result is IGatewayFailure {
+	return "gatewayFailure" in result;
 }
 
 /**
@@ -779,12 +789,16 @@ export class SessionRuntime {
 			this.#emit({ type: "update" });
 
 			/** 将已固定的指令、历史和恢复材料交给模型 */
-			const run: () => Promise<IRunResult> = (): Promise<IRunResult> =>
+			const run: () => Promise<TRunOutcome> = (): Promise<TRunOutcome> =>
 				this.#request(turn, budget, prepared?.input.input ?? prompt, instructions, config, workspace);
-			const result: IRunResult = await traceTurn(this.#traceId, run);
-			this.#usage = result.usage;
-			this.#recoveredInput = undefined;
-			text = result.text;
+			const result: TRunOutcome = await traceTurn(this.#traceId, run, isGatewayFailure);
+			if (isGatewayFailure(result)) {
+				({ status, text, contextExceeded } = this.#failTurn(turn, budget, result.gatewayFailure));
+			} else {
+				this.#usage = result.usage;
+				this.#recoveredInput = undefined;
+				text = result.text;
+			}
 		} catch (error) {
 			if (turn.completed !== undefined) {
 				// 日志已经提交成功，追踪层或取消信号的迟到结果不更改轮次终态
@@ -792,7 +806,8 @@ export class SessionRuntime {
 				this.#recoveredInput = undefined;
 				text = turn.completed.text;
 			} else {
-				({ status, text, contextExceeded } = this.#failTurn(turn, budget, error));
+				({ status, text, contextExceeded } = this.#failTurn(turn, budget,
+					errorMessage(error, "请求失败，请重试。"), error instanceof ContextWindowError));
 			}
 		}
 
@@ -805,10 +820,11 @@ export class SessionRuntime {
 	 * 保留失败或取消原因，不提交不完整的模型消息组
 	 * @param turn 当前尚未提交终态的轮次
 	 * @param budget 用于记录停止原因和本轮实际消耗
-	 * @param error 规则读取、网关请求或持久化返回的错误
+	 * @param message 供用户查看的错误原因
+	 * @param exceeded 是否应该在界面恢复超过上下文窗口的输入
 	 */
 	#failTurn(
-		turn: IActiveTurn, budget: TurnBudget, error: unknown,
+		turn: IActiveTurn, budget: TurnBudget, message: string, exceeded: boolean = false,
 	): Pick<Extract<TRuntimeEvent, { type: "turn.finished" }>, "status" | "text" | "contextExceeded"> {
 		const cancelled: boolean = turn.lifetime.signal.aborted;
 		if (this.#rules === "正在读取") {
@@ -821,7 +837,7 @@ export class SessionRuntime {
 		const exhausted: string | undefined = limits.reason === "request_limit" ? "本轮已用完 30 次模型请求。"
 			: limits.reason === "activity_limit" ? "本轮活动时间已达到 15 分钟。" : undefined;
 		const text: string = status === "cancelled" ? "可以继续输入，先前的会话记录已保留。"
-			: this.#storageFailure ?? (exhausted === undefined ? errorMessage(error, "请求失败，请重试。")
+			: this.#storageFailure ?? (exhausted === undefined ? message
 				: `${exhausted}已保存执行记录，发送新消息后可继续。`);
 		try {
 			this.#append({ type: "turn.finished", turnId: turn.id, status, text, budget: limits });
@@ -833,7 +849,7 @@ export class SessionRuntime {
 			this.#recoveredInput = recoveryContext(this.#records.snapshot());
 		}
 
-		return { status, text, ...(error instanceof ContextWindowError ? { contextExceeded: true } : {}) };
+		return { status, text, ...(exceeded ? { contextExceeded: true } : {}) };
 	}
 
 	/**
@@ -880,7 +896,7 @@ export class SessionRuntime {
 	#request(
 		turn: IActiveTurn, budget: TurnBudget, prompt: string, instructions: IProjectInstructions | undefined,
 		config: IOpenAIConfig, workspace: ISessionWorkspace | undefined,
-	): Promise<IRunResult> {
+	): Promise<TRunOutcome> {
 		/**
 		 * 只在当前轮次仍有效时推送模型增量
 		 * @param token 新收到的一个文本片段
@@ -917,7 +933,7 @@ export class SessionRuntime {
 			turn.completed = result;
 		};
 
-		return runAgent(config, this.#history, this.#modelInput(prompt), {
+		return runAgentOutcome(config, this.#history, this.#modelInput(prompt), {
 			onToken, onToolEvent, beforeCommit, abortSignal: turn.lifetime.signal, executionSession: this.execution, budget,
 			...(instructions === undefined ? {} : { projectInstructions: instructions }),
 			...(workspace === undefined ? {} : { planRoot: workspace.executionRoot }),

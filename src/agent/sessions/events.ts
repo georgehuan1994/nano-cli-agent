@@ -1,7 +1,7 @@
 import { modelMessageSchema } from "ai";
 import { z } from "zod";
 
-import type { ITokenUsageInfo } from "../../types.js";
+import type { ITokenUsageInfo, TReasoningEffort } from "../../types.js";
 import type { IHistoryCommit, IHistoryItem } from "../context/sessionHistory.js";
 import type { IExecutionFailure, IExecutionReport } from "../execution/types.js";
 import type { ITurnBudgetSnapshot } from "../turnBudget.js";
@@ -31,6 +31,8 @@ export interface ISessionFileReference {
 export interface ISessionPreferences {
 	/** 上次显式选择的 profile 名，空字符串表示重新使用启动优先级 */
 	readonly profile?: string | undefined;
+	/** 与会话模型一起选择的推理档位，空字符串表示使用模型配置 */
+	readonly reasoningEffort?: TReasoningEffort | "" | undefined;
 	/** 用户为当前会话设置的标题 */
 	readonly title?: string | undefined;
 	/** 会话是否从默认列表隐藏 */
@@ -326,6 +328,7 @@ const workspaceSchema: z.ZodType<ISessionWorkspace> = z.strictObject({
 });
 const preferencesSchema: z.ZodType<ISessionPreferences> = z.strictObject({
 	profile: z.string().optional(), title: z.string().trim().min(1).optional(),
+	reasoningEffort: z.enum(["", "none", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
 	archived: z.boolean().optional(),
 });
 const planProposalSchema: z.ZodType<IPlanProposal> = planDetailsSchema.extend({

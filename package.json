@@ -13,7 +13,7 @@
 	"files": [
 		"dist/",
 		"!dist/**/*.test.js",
-		"config.example.json",
+		".nca/settings.example.json",
 		"evals/data/",
 		"licenses/"
 	],
@@ -38,11 +38,12 @@
 		"test:package:linux": "node scripts/test-linux-package.mjs"
 	},
 	"dependencies": {
+		"@ai-sdk/deepseek": "1.0.71",
 		"@ai-sdk/openai": "^2.0.72",
 		"@lmnr-ai/lmnr": "^0.9.8",
 		"@opentui/core": "0.9.17",
 		"ai": "^5.0.102",
-		"dotenv": "^17.2.3",
+		"eventsource-parser": "3.1.1",
 		"gpt-tokenizer": "^4.1.2",
 		"open": "11.0.4",
 		"zod": "^4.1.13"

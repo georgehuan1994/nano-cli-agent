@@ -641,36 +641,52 @@ async function configureStandaloneWindow(context: TestContext): Promise<void> {
 
 	try {
 		await controller.submit("/settings");
+		const dashboard: ITerminalState["choice"] = controller.snapshot().choice;
+		assert.ok(dashboard);
+		const windowIndex: number = dashboard.options.indexOf("独立窗口");
+		assert.notEqual(windowIndex, -1);
+		await controller.choose(dashboard.id, windowIndex);
 		const initial: ITerminalState["choice"] = controller.snapshot().choice;
 		assert.ok(initial);
-		assert.match(initial.text ?? "", /独立窗口 80 列 × 23 行/u);
-		assert.match(initial.text ?? "", /生效配置/u);
-		assert.equal(initial.freeTextIndex, initial.options.indexOf("修改独立窗口尺寸"));
-		await controller.choose(initial.id, initial.freeTextIndex, "100×30");
+		assert.match(initial.text ?? "", /80 列 × 23 行/u);
+		await controller.choose(initial.id, initial.options.indexOf("修改独立窗口尺寸"));
+		const editor: ITerminalState["choice"] = controller.snapshot().choice;
+		assert.ok(editor?.freeTextIndex !== undefined);
+		assert.equal(editor.menu?.editValue, "80x23");
+		await controller.choose(editor.id, editor.freeTextIndex, "100×30");
 		assert.deepEqual(await new TerminalWindowSettings(path).read(), { columns: 100, rows: 30 });
 
 		const saved: ITerminalState["choice"] = controller.snapshot().choice;
-		assert.ok(saved?.freeTextIndex !== undefined);
-		assert.match(saved.text ?? "", /独立窗口 100 列 × 30 行/u);
-		await controller.choose(saved.id, saved.freeTextIndex, "0x42");
+		assert.ok(saved);
+		assert.match(saved.text ?? "", /100 列 × 30 行/u);
+		await controller.choose(saved.id, saved.options.indexOf("修改独立窗口尺寸"));
+		const secondEditor: ITerminalState["choice"] = controller.snapshot().choice;
+		assert.ok(secondEditor?.freeTextIndex !== undefined);
+		await controller.choose(secondEditor.id, secondEditor.freeTextIndex, "0x42");
 		assert.deepEqual(await settings.read(), { columns: 100, rows: 30 });
 
 		const invalid: ITerminalState["choice"] = controller.snapshot().choice;
 		assert.ok(invalid);
-		assert.match(invalid.text ?? "", /请输入列数 × 行数/u);
-		const reset: number = invalid.options.indexOf("恢复默认尺寸");
+		assert.equal(invalid.menu?.editValue, "0x42");
+		assert.match(invalid.menu.notice ?? "", /请输入列数 × 行数/u);
+		controller.dismissChoice(invalid.id);
+		const returnToWindow: ITerminalState["choice"] = controller.snapshot().choice;
+		assert.ok(returnToWindow);
+		const reset: number = returnToWindow.options.indexOf("恢复默认尺寸");
 		assert.notEqual(reset, -1);
-		await controller.choose(invalid.id, reset);
+		await controller.choose(returnToWindow.id, reset);
 		assert.deepEqual(await settings.read(), DEFAULT_TERMINAL_WINDOW_SIZE);
-		assert.match(controller.snapshot().choice?.text ?? "", /独立窗口 80 列 × 23 行/u);
+		assert.match(controller.snapshot().choice?.text ?? "", /80 列 × 23 行/u);
 
 		context.mock.method(settings, "read", failRead, { times: 1 });
 		await controller.submit("/settings");
+		const home: ITerminalState["choice"] = controller.snapshot().choice;
+		assert.ok(home);
+		await controller.choose(home.id, windowIndex);
 		const unreadable: ITerminalState["choice"] = controller.snapshot().choice;
 		assert.ok(unreadable);
-		assert.match(unreadable.text ?? "", /无法读取独立窗口尺寸/u);
-		assert.match(unreadable.text ?? "", /独立窗口 80 列 × 23 行/u);
-		assert.match(unreadable.text ?? "", /生效配置/u);
+		assert.match(unreadable.menu?.notice ?? "", /无法读取独立窗口尺寸/u);
+		assert.match(unreadable.text ?? "", /80 列 × 23 行/u);
 		assert.ok(unreadable.options.includes("恢复默认尺寸"));
 	} finally {
 		await controller.close();

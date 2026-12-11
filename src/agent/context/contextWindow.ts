@@ -11,7 +11,7 @@ import type { GptEncoding } from "gpt-tokenizer/GptEncoding";
 import { DEFAULT_ENCODING, type EncodingName, modelToEncodingMap } from "gpt-tokenizer/mapping";
 
 import type { IOpenAIConfig } from "../../types.js";
-import { filterCompatibleMessages, portableModelMessage } from "../system/filterMessages.js";
+import { deepSeekReasoningOrigin, filterCompatibleMessages, portableModelMessage } from "../system/filterMessages.js";
 import { INTERACTIVE_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT } from "../system/prompt.js";
 import type { TurnBudget } from "../turnBudget.js";
 import type { HistoryTurn, IHistoryCheckpoint, IHistoryEntry, IHistoryItem } from "./sessionHistory.js";
@@ -89,6 +89,15 @@ function checkPinnedWeight(weight: number, budget: number): void {
 }
 
 /**
+ * 在上下文窗口中预留普通请求可消耗的输出空间
+ * @param size 当前模型的上下文窗口大小
+ * @param maxOutputTokens 普通模型请求的输出 token 上限
+ */
+function inputBudget(size: number, maxOutputTokens: number | undefined): number {
+	return Math.min(Math.floor(size * 0.8), size - (maxOutputTokens ?? 0));
+}
+
+/**
  * 提交前预检系统提示、工具声明和包含引用的用户消息，不发送模型请求
  * @param config 本轮模型和上下文窗口设置
  * @param tools 本轮声明的工具
@@ -105,7 +114,7 @@ export async function checkInputFits(
 	const encoding: GptEncoding = await loadEncoding(config.modelName);
 	const weight: number = fixedWeight(systemPrompt, tools, encoding)
 		+ messageWeight({ role: "user", content: input }, encoding);
-	checkPinnedWeight(weight, Math.floor(config.contextWindow * 0.8));
+	checkPinnedWeight(weight, inputBudget(config.contextWindow, config.maxOutputTokens));
 }
 
 /**
@@ -239,8 +248,15 @@ function workingEntry(entry: IHistoryEntry): IHistoryEntry {
 /**
  * 旧轮次可能来自不同的网关，归档仍保留其原始协议结构
  * @param entry 本次请求所用的旧轮次消息和工具预览
+ * @param reasoningOrigin 当前模型接受的历史 DeepSeek 推理来源
  */
-function archivedEntry(entry: IHistoryEntry): IHistoryEntry {
+function archivedEntry(entry: IHistoryEntry, reasoningOrigin: string | undefined): IHistoryEntry {
+	// DeepSeek 工具请求要求回传同网关和模型生成的推理，其他历史走通用转换
+	if (reasoningOrigin !== undefined && entry.message.providerOptions?.["nca"]?.["deepSeekReasoningOrigin"]
+		=== reasoningOrigin) {
+		return entry;
+	}
+
 	let available: IHistoryEntry | undefined = portableEntries.get(entry);
 	if (available === undefined) {
 		available = { ...entry, message: portableModelMessage(entry.message) };
@@ -432,13 +448,14 @@ export class ContextWindow {
 		this.signal?.throwIfAborted();
 
 		const currentTurn: number = this.turn.currentTurn;
+		const reasoningOrigin: string | undefined = deepSeekReasoningOrigin(this.config);
 		/**
 		 * 保留本轮网关产生的配套信息，旧轮次只投影通用历史
 		 * @param entry 当前上下文中的单条消息
 		 */
 		function projectMessage(entry: IHistoryEntry): IHistoryEntry {
 			const working: IHistoryEntry = workingEntry(entry);
-			return entry.turn === currentTurn ? working : archivedEntry(working);
+			return entry.turn === currentTurn ? working : archivedEntry(working, reasoningOrigin);
 		}
 
 		const entries: readonly IHistoryEntry[] = this.turn.entries.map(projectMessage);
@@ -456,9 +473,9 @@ export class ContextWindow {
 		}
 
 		const encoding: GptEncoding = this.encoding;
-		// 超过 80% 才尝试压缩，以 25% 为目标，给后续模型输出和工具结果留空间
-		const high: number = Math.floor(size * 0.8);
-		const low: number = Math.floor(size * 0.25);
+		// 超过输入预算时尝试压缩，以不超过窗口的 25% 为目标
+		const high: number = inputBudget(size, this.config.maxOutputTokens);
+		const low: number = Math.min(high, Math.floor(size * 0.25));
 
 		// 找到本轮需要持续保留的用户请求
 		const currentUserRequest: IHistoryEntry | undefined = entries.find((e: IHistoryEntry): boolean =>
@@ -528,7 +545,7 @@ export class ContextWindow {
 		let messages: ModelMessage[] = buildMessages(summary, suffix);
 		let total: number = measure(messages);
 
-		// 如果本次输入的估算 token 数超过窗口的 80%，先给新摘要预留空间，再找第一个能让剩余输入降到 25% 或以下的合法切点：
+		// 如果估算 token 数超过输入预算，先给新摘要预留空间，再找第一个能让剩余输入降到目标大小的合法切点：
 		// - 旧轮次只能整轮压缩，切点在两轮之间
 		// - 本轮次只能在一组工具结果之后、下一条 assistant 消息之前切，避免把工具调用和结果拆开
 		// 如果所有合法切点都达不到 25%，就用最后一个合法切点；没有合法切点，through 就不动

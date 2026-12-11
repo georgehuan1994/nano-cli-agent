@@ -1238,6 +1238,109 @@ async function planChoiceInput(): Promise<void> {
 	}
 }
 
+/** 验证窄窗口和默认尺寸的设置焦点、筛选和返回 */
+async function settingsChoiceInput(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 48, height: 14, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		assert.ok(editor instanceof TextareaRenderable);
+		await fixture.mockInput.pasteBracketedText("已有草稿");
+		app.update({ choice: {
+			id: "settings-models", title: "设置 › 会话模型", text: "下一轮 · Primary", options: ["Primary", "二号模型"],
+			menu: { back: true, filterable: true,
+				items: [{ value: "OpenAI" }, { value: "DeepSeek", keywords: "secondary" }] },
+		} });
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /设置 › 会话模型/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /已有草稿/u);
+		fixture.mockInput.pressKey("/");
+		await fixture.mockInput.pasteBracketedText("no search matches");
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /没有匹配的模型/u);
+		fixture.mockInput.pressEnter();
+		assert.deepEqual([...app.selections], []);
+		fixture.mockInput.pressEscape();
+		fixture.mockInput.pressKey("/");
+		await fixture.mockInput.pasteBracketedText("secondary");
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /› 二号模型\s+·\s+DeepSeek/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /› Primary/u);
+		fixture.resize(80, 23);
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /› 二号模型\s+·\s+DeepSeek/u);
+		fixture.mockInput.pressEnter();
+		assert.deepEqual([...app.selections], [["settings-models", 1, undefined]]);
+
+		app.update({ choice: {
+			id: "settings-size", title: "设置 › 修改尺寸", options: ["保存"], freeTextIndex: 0,
+			menu: { back: true, editValue: "100x" },
+		} });
+		await fixture.flush();
+		await fixture.mockInput.pasteBracketedText("30");
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.selections.at(-1), ["settings-size", 0, "100x30"]);
+
+		app.update({ choice: { id: "settings-home", title: "设置", options: ["模型"], menu: {} } });
+		await fixture.flush();
+		fixture.mockInput.pressEscape();
+		await fixture.mockInput.pasteBracketedText("，继续编辑");
+		assert.equal(editor.plainText, "已有草稿，继续编辑");
+		assert.deepEqual(app.submissions, []);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 验证密钥输入只显示掩码，缺少密钥阻止发送并保留对话草稿 */
+async function settingsSecretInput(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 23, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		const composer: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		assert.ok(composer instanceof TextareaRenderable);
+		app.update({ modelError: "请在编辑网关中配置 API Key。" });
+		await fixture.mockInput.pasteBracketedText("等待发送的原稿");
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.equal(composer.plainText, "等待发送的原稿");
+		assert.deepEqual(app.submissions, []);
+		assert.match(fixture.captureCharFrame(), /请在编辑网关中配置 API Key/u);
+
+		const choice: ITerminalState["choice"] = { id: "settings-key", title: "网关 › 输入 API Key", freeTextIndex: 0,
+			options: ["确认输入"], menu: { secretInput: true } };
+		app.update({ choice });
+		await fixture.flush();
+		await fixture.mockInput.pasteBracketedText("fixture-masked-keX");
+		fixture.mockInput.pressBackspace();
+		fixture.mockInput.pressKey("y");
+		await fixture.flush();
+		const frame: string = fixture.captureCharFrame();
+		assert.match(frame, /••••/u);
+		assert.doesNotMatch(frame, /fixture-masked/u);
+		fixture.mockInput.pressEnter();
+		assert.deepEqual([...app.selections], [["settings-key", 0, "fixture-masked-key"]]);
+		assert.equal(composer.plainText, "等待发送的原稿");
+
+		app.update({ choice: { ...choice, id: "settings-key-cancel" } });
+		await fixture.flush();
+		await fixture.mockInput.pasteBracketedText("fixture-cancel-secret");
+		fixture.mockInput.pressEscape();
+		app.update({ choice: { ...choice, id: "settings-key-empty" } });
+		await fixture.flush();
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.selections.at(-1), ["settings-key-empty", 0, ""]);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+void test("OpenTUI API Key 输入支持遮罩、粘贴和取消，不覆盖待发送草稿", settingsSecretInput);
+void test("OpenTUI 设置独占窄窗口，按模型 ID 筛选与编辑尺寸后恢复对话草稿", settingsChoiceInput);
 void test("OpenTUI Plan 卡只确认已显示的选项，自由回答不覆盖对话草稿", planChoiceInput);
 void test("OpenTUI @ 文件选择在 Unicode 光标插入引用并保留过期草稿", selectFileReference);
 void test("OpenTUI 首页提供命令与快捷键帮助，窄屏审批返回后保留草稿", startAndHelp);

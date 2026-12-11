@@ -4,7 +4,7 @@
 
 项目使用 pnpm 11.25.0。可用 Node.js 22.13 及以上的 22.x 版本或 Node.js 24 及以上启动 pnpm。`pnpm build`、`pnpm release` 和 `pnpm build:install` 沿用启动 pnpm 的 Node。安装依赖后，交互、测试和随包运行使用项目锁定的 Node 26。交互入口要求 Node.js 26.4.0 或更新的 26.x，必要时会用同一个 Node 启用 FFI 后重启。
 
-在仓库根目录按示例准备 `.env`，或在终端直接设置网关变量。 [配置示例](../.env.example)
+源码和安装版共用用户目录中的 `settings.json`。根据示例配置测试网关或官方服务商，再启动交互或模型评估。 [配置示例](../.nca/settings.example.json) · [用户配置位置](usage.md#配置模型网关)
 
 ```sh
 pnpm install --frozen-lockfile
@@ -15,7 +15,7 @@ pnpm start
 
 Linux 的原生构建需要 C 编译器和 Linux 开发头文件。Windows x64 使用系统自带的 .NET Framework 编译器。只重建本地执行监督器时，在对应平台运行 `pnpm build:linux` 或 `pnpm build:windows`。
 
-源码入口使用启动目录作为工作区。测试受限写入时，可先构建，再从仓库外的目录使用项目 Node 和 `dist/cli.js` 的绝对路径启动。将 `DOTENV_CONFIG_PATH` 设为配置文件的绝对路径。
+源码入口使用启动目录作为工作区。测试受限写入时，可先构建，再从仓库外的目录使用项目 Node 和 `dist/cli.js` 的绝对路径启动。
 
 在 VS Code 中，F5 的「调试 Nano CLI Agent」适合调试界面。Windows x64 的「调试 Nano CLI Agent（本地执行）」会在检出目录外构建运行副本，支持在当前仓库测试受限写入并命中源码断点。 [VS Code 启动配置](../.vscode/launch.json)
 
@@ -33,8 +33,10 @@ Windows 构建沿用启动 pnpm 的 Node 执行清理与编译，仓库内的 No
 
 | 平台 | 构建和安装条件 |
 | --- | --- |
-| Windows x64 | 准备仓库根目录的 `.env`。ZIP 会携带构建时的配置，含密钥的包应私下保存和传递。首次安装后重开终端，使用户 PATH 生效。 |
-| Linux x64 | 发布环境需要 glibc 2.41 和 tar。用普通用户安装，确保 `~/.local/bin` 已加入 PATH。安装包携带 `.env.example`。 |
+| Windows x64 | 首次安装后重开终端，使用户 PATH 生效。 |
+| Linux x64 | 发布环境需要 glibc 2.41 和 tar。用普通用户安装，确保 `~/.local/bin` 已加入 PATH。 |
+
+两个平台的发布包均携带公开的 `.nca/settings.example.json`，构建无需网关凭据。安装程序在用户配置目录创建初始设置，或在升级时自动更新兼容的旧版 `settings.json`。 [用户配置位置](usage.md#配置模型网关)
 
 | 入口 | 验收方式 |
 | --- | --- |
@@ -43,11 +45,11 @@ Windows 构建沿用启动 pnpm 的 Node 执行清理与编译，仓库内的 No
 | Linux `tar.gz` | 以普通用户运行 `pnpm test:package:linux`，覆盖干净安装、重复安装、真实 TUI、会话恢复、审阅证据、权限、PTY 和进程回收。隔离后端不可用时，可加 `--allow-unavailable` 验收降级路径。 |
 | 从源码直接安装 | 运行 `pnpm build:install`，再通过用户 PATH 启动 `nca`，核对实际加载的版本和会话恢复。 |
 
-验证旧版升级时，先在旧版保存一条会话，再安装候选版，核对网关配置和会话恢复。记录旧版与候选版的版本或提交、安装入口、账户类型和结果。 [当前候选验收记录](nca-coding-agent-implementation-plan.md#当前候选验收记录)
+验证安装或升级时，核对用户配置、当前版本和已有会话的恢复情况。记录旧版与候选版的版本或提交、安装入口、账户类型和结果。 [当前候选验收记录](nca-coding-agent-implementation-plan.md#当前候选验收记录)
 
 ## 评估与追踪
 
-本地评估使用与交互入口相同的网关配置。`pnpm eval` 运行全部套件，也可以指定单个套件。
+本地评估使用与交互入口相同的网关配置。可以通过 `NCA_PROFILE` 选择评估模型。`pnpm eval` 运行全部套件，也可以指定单个套件。
 
 ```sh
 pnpm eval
@@ -59,7 +61,7 @@ pnpm eval agent-multiturn
 
 Markdown 报告生成到 `evals/reports/`，文件名带 UTC+8 时间戳。遇到请求失败时，已写入的进度和诊断会保留。桌面环境会尝试打开报告，CI 可从命令输出查看路径。
 
-设置 `LMNR_PROJECT_API_KEY` 可启用交互追踪。也可运行 `pnpm dlx lmnr-cli@0.5.10 setup` 授权并把密钥写入仓库的 `.env`。交互追踪记录模型和步骤统计、token 用量及会话标识。对话正文、工具参数和结果的记录已关闭。
+通过用户设置中的 `laminar.apiKey` 启用交互追踪。可以填写 API Key，或使用 `${LMNR_PROJECT_API_KEY}` 引用启动环境中的密钥。交互追踪记录模型和步骤统计、token 用量及会话标识。对话正文、工具参数和结果的记录已关闭。
 
 运行 `pnpm eval:lmnr` 上传全部评估，或在命令末尾指定 `shell-tools` 或 `agent-multiturn`。上传包含用例、执行结果和评分，请使用允许上传的评估数据。与历史结果比较时，用 `taskId` 对照用例，并按 `selection-v3` 或 `multiturn-v5` 核对评分规则。
 

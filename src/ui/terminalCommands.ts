@@ -18,9 +18,9 @@ export const terminalCommands = {
 	},
 	"/permissions": { action: "permissions", description: "view or change write permissions", acceptsArguments: true },
 	"/plan": { action: "plan", description: "start planning or inspect the current plan", acceptsArguments: true },
-	"/model": { action: "model", description: "select the model profile for the next turn", acceptsArguments: true },
+	"/model": { action: "model", description: "pick the session model and reasoning effort", acceptsArguments: true },
 	"/settings": {
-		action: "settings", description: "view configuration and edit user settings", acceptsArguments: false,
+		action: "settings", description: "open the settings dashboard", acceptsArguments: false,
 	},
 	"/projects": { action: "projects", description: "open a recent workspace", acceptsArguments: false },
 	"/home": { action: "home", description: "go to the start of the conversation", acceptsArguments: false },

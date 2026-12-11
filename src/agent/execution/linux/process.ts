@@ -1,10 +1,11 @@
 import { type ChildProcess, spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
+import { userSettingsPath } from "../../../settings.js";
 import { localChildEnvironment } from "../../localEnvironment.js";
 import type {
 	IExecutionFailure, ILaunchRequest, IRunningProcess, TBackendExit, TBackendStart, TOutputChannel,
@@ -123,14 +124,12 @@ export function findLinuxPython(root: string, path: string): string | undefined 
  * @param workspaceRoot 已解析的工作区根
  */
 export function verifyLinuxExecutionWorkspace(workspaceRoot: string): IExecutionFailure | undefined {
-	const config: string = resolve(process.env["DOTENV_CONFIG_PATH"] ?? ".env");
-	const privateFiles: string[] = [realpathSync(launcher), realpathSync(process.execPath)];
-	if (process.env["DOTENV_CONFIG_PATH"] !== undefined) {
-		try {
-			privateFiles.push(realpathSync(config));
-		} catch {
-			// 未创建的配置文件不影响隔离启动
-		}
+	const config: string = userSettingsPath();
+	const privateFiles: string[] = [realpathSync(launcher), realpathSync(process.execPath), config];
+	try {
+		privateFiles.push(realpathSync(config));
+	} catch {
+		// 文件尚未创建时仍然保护预定配置路径
 	}
 
 	for (const file of privateFiles) {

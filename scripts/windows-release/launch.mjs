@@ -66,13 +66,12 @@ function isString(value) {
 }
 
 /**
- * 在当前进程加载 CLI，继承终端流并读取安装版配置
+ * 在当前进程加载 CLI 并继承终端流
  * @param cwd 用户调用时所在的工作目录
  * @param args 传给 CLI 的原始参数
  */
 async function startCli(cwd, args) {
 	process.chdir(cwd);
-	process.env.DOTENV_CONFIG_PATH = fileURLToPath(new URL("./.env", import.meta.url));
 	process.argv.splice(1, process.argv.length - 1, fileURLToPath(cliEntry), ...args);
 	await import(cliEntry.href);
 }

@@ -6,7 +6,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const marker = "# Nano CLI Agent 安装程序管理此入口";
 
@@ -44,7 +44,7 @@ function replaceFile(target, contents, mode, createOnly = false) {
 }
 
 /** 核对发布包、安装候选版本并提交当前版本 */
-function install() {
+async function install() {
 	if (process.platform !== "linux" || process.arch !== "x64" || process.getuid() === 0) {
 		throw new Error("请在 Linux x64 上以普通用户运行 install.sh。");
 	}
@@ -57,14 +57,9 @@ function install() {
 	prepareDirectory(versions);
 	prepareDirectory(bin);
 	const shim = join(bin, "nca");
-	const existing = lstatSync(shim, { throwIfNoEntry: false });
-	const previous = existing?.isFile() ? readFileSync(shim, "utf8") : undefined;
-	if (existing && previous?.split("\n", 3)[1] !== marker) {
-		throw new Error(`已有用户命令 ${shim}，请先将它移到其他位置。`);
-	}
-
 	const command = readFileSync(join(bundle, "nca"), "utf8");
 	const version = mkdtempSync(join(versions, "install-"));
+	let activated = false;
 	try {
 		cpSync(join(bundle, "app"), version, { recursive: true });
 		const result = spawnSync(join(version, "node"), ["--experimental-ffi", join(version, "launch.mjs"), "--help"], {
@@ -74,13 +69,30 @@ function install() {
 			throw new Error("无法启动安装候选版本，请检查系统和发布包。", { cause: result.error });
 		}
 
-		if (previous !== command) {
-			replaceFile(shim, command, 0o755, existing === undefined);
+		const dist = join(version, "node_modules", "nano-cli-agent", "dist");
+		const { installUserSettings } = await import(pathToFileURL(join(dist, "installUserSettings.js")).href);
+		const { userSettingsPath } = await import(pathToFileURL(join(dist, "settings.js")).href);
+		/** 重新检查入口并在用户配置锁内切换当前版本 */
+		function activate() {
+			const existing = lstatSync(shim, { throwIfNoEntry: false });
+			const previous = existing?.isFile() ? readFileSync(shim, "utf8") : undefined;
+			if (existing && previous?.split("\n", 3)[1] !== marker) {
+				throw new Error(`已有用户命令 ${shim}，请先将它移到其他位置。`);
+			}
+
+			if (previous !== command) {
+				replaceFile(shim, command, 0o755, existing === undefined);
+			}
+
+			replaceFile(join(root, "current"), `${basename(version)}\n`, 0o644);
+			activated = true;
 		}
 
-		replaceFile(join(root, "current"), `${basename(version)}\n`, 0o644);
+		await installUserSettings(userSettingsPath(), activate);
 	} catch (error) {
-		rmSync(version, { recursive: true, force: true });
+		if (!activated) {
+			rmSync(version, { recursive: true, force: true });
+		}
 		throw error;
 	}
 
@@ -89,7 +101,7 @@ function install() {
 }
 
 try {
-	install();
+	await install();
 } catch (error) {
 	console.error(error instanceof Error ? error.message : String(error));
 	process.exitCode = 1;

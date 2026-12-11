@@ -4,6 +4,7 @@ import { access, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { promisify, stripVTControlCharacters } from "node:util";
 
+import { modelApiType } from "./agent/config.js";
 import { linuxExecutionUnavailable, verifyLinuxExecutionWorkspace } from "./agent/execution/linux/process.js";
 import { windowsWorkspaceUnavailable } from "./agent/execution/windows/backend.js";
 import { windowsHostUnavailable } from "./agent/execution/windows/host.js";
@@ -148,7 +149,7 @@ async function checkExecution(root: string): Promise<IDoctorCheck[]> {
 }
 
 /**
- * 用固定且不含工作区数据的输入检查当前 Chat Completions 网关
+ * 用固定且不含工作区数据的输入检查所选模型协议和凭据
  * @param config 已通过配置解析的模型与凭据
  * @param signal 用户主动取消本次探测的信号
  */
@@ -156,10 +157,14 @@ async function checkConfiguredGateway(config: IOpenAIConfig, signal: AbortSignal
 	const name: string = "网关连通性";
 	const timeout: AbortSignal = AbortSignal.timeout(5_000);
 	try {
-		const response: Response = await fetch(`${config.baseURL}/chat/completions`, {
+		const responses: boolean = modelApiType(config) === "responses";
+		const path: string = responses ? "/responses" : "/chat/completions";
+		const body: object = responses ? { model: config.modelName, input: "Reply OK.", store: false }
+			: { model: config.modelName, messages: [{ role: "user", content: "Reply OK." }] };
+		const response: Response = await fetch(`${config.baseURL}${path}`, {
 			method: "POST", redirect: "error",
 			headers: { "Authorization": `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
-			body: JSON.stringify({ model: config.modelName, messages: [{ role: "user", content: "Reply OK." }] }),
+			body: JSON.stringify(body),
 			signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
 		});
 		// 网关错误原文可能包含凭据或请求内容，只展示 HTTP 状态码

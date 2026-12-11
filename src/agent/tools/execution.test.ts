@@ -35,10 +35,10 @@ function createFixture(available: boolean, methods: Partial<TExecutionToolSessio
 
 /** 确认执行会话可用时才向模型提供本地工具 */
 function registerAvailableSession(): void {
-	const legacy: ToolSet = createTools("test");
-	const unavailable: ToolSet = createTools("test", undefined, undefined, createFixture(false));
-	const available: ToolSet = createTools("test", undefined, undefined, createFixture(true));
-	assert.deepEqual(Object.keys(legacy), ["getCurrentDateTime", "webSearch"]);
+	const legacy: ToolSet = createTools(undefined);
+	const unavailable: ToolSet = createTools(undefined, undefined, undefined, createFixture(false));
+	const available: ToolSet = createTools(undefined, undefined, undefined, createFixture(true));
+	assert.deepEqual(Object.keys(legacy), ["getCurrentDateTime"]);
 	assert.deepEqual(Object.keys(unavailable), Object.keys(legacy));
 	assert.deepEqual(Object.keys(available), [
 		...Object.keys(legacy), "execCommand", "writeStdin", "listExecutions", "stopExecution", "runCode",
