@@ -20,7 +20,7 @@ export const terminalCommands = {
 	"/plan": { action: "plan", description: "start planning or inspect the current plan", acceptsArguments: true },
 	"/model": { action: "model", description: "select the model profile for the next turn", acceptsArguments: true },
 	"/settings": {
-		action: "settings", description: "inspect effective configuration and its source", acceptsArguments: false,
+		action: "settings", description: "view configuration and edit user settings", acceptsArguments: false,
 	},
 	"/projects": { action: "projects", description: "open a recent workspace", acceptsArguments: false },
 	"/home": { action: "home", description: "go to the start of the conversation", acceptsArguments: false },

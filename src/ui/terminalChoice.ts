@@ -16,6 +16,8 @@ export interface ITerminalChoice {
 	readonly options: readonly string[];
 	/** 选中此项后显示编辑器，提交原始回答 */
 	readonly freeTextIndex?: number;
+	/** 未输入内容时显示的编辑器提示 */
+	readonly freeTextPlaceholder?: string;
 }
 
 /** 供规划、模型选择和本地诊断共用的键盘面板 */
@@ -107,6 +109,7 @@ export class TerminalChoicePanel {
 		this.choice = choice;
 		this.index = 0;
 		this.editor.setText("");
+		this.editor.placeholder = choice?.freeTextPlaceholder ?? "输入回答";
 		this.title.content = safeTerminalText(choice?.title ?? "");
 		this.body.content = safeTerminalText(choice?.text ?? "");
 		this.preview.visible = choice?.text !== undefined;
@@ -161,6 +164,6 @@ export class TerminalChoicePanel {
 		}
 
 		this.choices.content = rows.join("\n");
-		this.hint.content = this.editing ? "Enter 发送 · Esc 返回选项" : "↑/↓ 选择 · PgUp/PgDn 正文 · Enter · Esc";
+		this.hint.content = this.editing ? "Enter 确认 · Esc 返回选项" : "↑/↓ 选择 · PgUp/PgDn 正文 · Enter · Esc";
 	}
 }

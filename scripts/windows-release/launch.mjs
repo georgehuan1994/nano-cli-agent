@@ -15,6 +15,18 @@ function escapeTerminalArgument(value) {
 	return value.replaceAll(";", "\\;");
 }
 
+/** 读取开窗尺寸，用户设置暂时无法访问时仍允许打开窗口 */
+async function readTerminalWindowSize() {
+	const { DEFAULT_TERMINAL_WINDOW_SIZE, TerminalWindowSettings } =
+		await import(new URL("./terminalWindowSettings.js", cliEntry).href);
+	try {
+		return await new TerminalWindowSettings().read();
+	} catch {
+		process.stderr.write("无法读取 nca 独立窗口尺寸，使用默认值。\n");
+		return DEFAULT_TERMINAL_WINDOW_SIZE;
+	}
+}
+
 /**
  * 从标准的用户应用别名位置启动独立窗口，避免从工作目录搜寻可执行文件
  * @param args 调用者交给 Nano 的参数
@@ -26,12 +38,13 @@ async function openTerminal(args) {
 	}
 
 	const terminal = join(localAppData, "Microsoft", "WindowsApps", "wt.exe");
+	const { columns, rows } = await readTerminalWindowSize();
 	const cwd = process.cwd();
 	// 单独传递工作目录和 CLI 参数，避免再次由终端解释路径或参数中的特殊字符
 	const payload = Buffer.from(JSON.stringify({ cwd, args }), "utf8").toString("base64url");
 	// Windows Terminal 会把启动时的窗口显示状态传给新窗口，因此这里保持可见
 	const child = spawn(terminal, [
-		"-w", "new", "new-tab", "--startingDirectory", escapeTerminalArgument(cwd),
+		"-w", "new", "--size", `${columns},${rows}`, "new-tab", "--startingDirectory", escapeTerminalArgument(cwd),
 		"--title", "Nano CLI Agent", escapeTerminalArgument(process.execPath),
 		"--experimental-ffi", escapeTerminalArgument(launcher), sessionFlag, payload,
 	], { detached: true, stdio: "ignore" });
