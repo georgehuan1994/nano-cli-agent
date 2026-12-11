@@ -13,7 +13,7 @@ Nano CLI Agent 是一个使用 OpenTUI 的全屏终端助手。它通过 OpenAI 
 
 ### Linux
 
-已在 Debian 13 x64（glibc 2.41）验收。程序安装到 `~/.local/share/nano-cli-agent`，命令位于 `~/.local/bin/nca`。若当前终端找不到命令，运行 `export PATH="$HOME/.local/bin:$PATH"`。
+Linux 基线 `5e51331` 的安装包已在 Debian 13 x64（glibc 2.41）验收。程序安装到 `~/.local/share/nano-cli-agent`，命令位于 `~/.local/bin/nca`。若当前终端找不到命令，运行 `export PATH="$HOME/.local/bin:$PATH"`。 [当前候选验收记录](docs/nca-coding-agent-implementation-plan.md#当前候选验收记录)
 
 如果已经通过终端或云环境设置提供网关环境变量，可以直接运行 `nca`。也可以在解压目录执行以下命令，然后填写创建的配置文件。
 
@@ -50,7 +50,7 @@ Linux 发布包只携带示例配置。运行时优先读取当前进程的环�
 
 全屏 TUI 将欢迎页、对话、面板和底部输入框对齐到同一内容区，配色跟随终端默认色板。命令发现和工具详情快捷键参考 GitHub Copilot CLI。[Copilot CLI 快捷键](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) · [Codex CLI 上游来源与许可证](licenses/codex/README.md)
 
-新会话的顶部显示带描边阴影和四角框的 NANO AGENT 字标。字标下方显示模型和推理档位、执行目录、Git 状态、写入权限、本地工具及网关凭据的配置状态。窄窗使用单行标题，长目录在中间缩略，可用 `/status` 查看完整路径。开始对话后，模型、权限和目录移到输入区下方。
+新会话的顶部显示带描边阴影和四角框的 NANO AGENT 字标。字标下方显示模型和推理档位、执行目录、Git 分支或分离 HEAD、写入权限、本地工具及网关凭据的配置状态。窄窗使用单行标题，长目录在中间缩略，可用 `/status` 查看完整路径。开始对话后，模型、权限和目录移到输入区下方。
 
 | 操作 | 按键或命令 |
 | --- | --- |
@@ -109,18 +109,22 @@ pnpm start
 
 源码默认以当前目录为工作区。从源码测试受限写入时，可先构建，再使用 Nano 仓库外的目录作为工作区，同时传入项目 Node、CLI 入口和配置文件的绝对路径。在 VS Code 中，F5 的「调试 Nano CLI Agent」适合调试界面。Windows x64 的「调试 Nano CLI Agent（本地执行）」会在检出目录外准备运行副本，支持在当前仓库测试受限写入并命中源码断点。 [VS Code 配置](.vscode/launch.json)
 
-回环测试和真实模型测量见 [M0 自开发基线](docs/nca-m0-baseline.md)。
+回环测试和真实模型测量见 [M0 自开发基线](docs/nca-m0-baseline.md)。阶段进度和后续工作见 [分阶段实施方案](docs/nca-coding-agent-implementation-plan.md)。
 
 ### 生成安装包与验收
 
 在对应的 x64 平台执行 `pnpm install --frozen-lockfile` 和 `pnpm release`。Linux 发布环境要求 glibc 2.41 和 tar，Windows 发布前须准备仓库根目录的 `.env`。产物写入 `release/`。
 
-| 命令 | 检查内容 |
+运行 `pnpm test` 和 `pnpm check` 检查当前平台的测试、ESLint 和 TypeScript 类型。Windows x64 的 ConPTY 用例需要先用 `pnpm build` 生成原生启动器。安装验证按入口记录。
+
+| 入口 | 验收方式 |
 | --- | --- |
-| `pnpm test` | 单元测试与当前平台可运行的集成测试，使用替身或临时资源。 |
-| `pnpm check` | ESLint 和 TypeScript 类型检查。 |
-| `pnpm test:package:linux` | 构建发布包，以普通用户安装到干净目录，测试真实 TUI、权限、PTY 和进程回收。受限环境可加 `--allow-unavailable` 验收安装与降级路径。 |
-| `pnpm test:package:windows` | 在 Windows x64 构建并安装常规打包产物，验证真实 TUI 与本地执行。可加 `--require-standard-account` 要求使用普通账户。 |
+| Windows npm `.tgz` | 本地运行 `pnpm test:package:windows`，从干净安装验证真实 TUI 和本地执行。可加 `--require-standard-account` 要求使用普通账户。仓库中的 Windows 包端到端工作流目前停用。 |
+| Windows ZIP | 用普通账户解压发布包、运行 `install.cmd`、重开终端，并用 `nca` 验证 Windows Terminal 启动和会话恢复。 |
+| Linux `tar.gz` | 以普通用户运行 `pnpm test:package:linux`，覆盖干净安装、同一包重复安装、真实 TUI、会话恢复、权限、PTY 和进程回收。隔离后端不可用时可加 `--allow-unavailable` 验收降级路径。 |
+| 从源码直接安装 | 运行 `pnpm build:install`，再通过用户 PATH 启动 `nca`，核对实际加载的版本和会话恢复。 |
+
+验证旧版升级时，从已安装的旧版保存一条会话，再安装候选版，核对网关配置和会话恢复。记录旧版与候选版的版本或提交、所用安装入口、账户类型和结果。 [当前候选验收记录](docs/nca-coding-agent-implementation-plan.md#当前候选验收记录)
 
 ## 评估与追踪
 

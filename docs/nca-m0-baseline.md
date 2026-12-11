@@ -1,10 +1,10 @@
 # nca M0 自开发基线
 
-2026-12-10 · 目标提交 `5e5133120ecc853c94deb94e695f77c34abe01ac` · Windows x64 · 项目 Node `26.15.0`
+2026-12-10 历史记录 · 基线目标提交 `5e5133120ecc853c94deb94e695f77c34abe01ac` · Windows x64 · 项目 Node `26.15.0`
 
 ## 固定对照题
 
-在独立检出使用 VS Code 的「调试 Nano CLI Agent（本地执行）」配置。它把运行副本放在检出之外，让实际执行根保持为目标检出。每次比较从相同提交、干净的代码现场及同一模型配置开始。当前这轮的模型改动保存在独立检出里，可直接审阅。后续试验用新检出重复原题。
+在独立检出使用 VS Code 的「调试 Nano CLI Agent（本地执行）」配置。它把运行副本放在检出之外，让实际执行根保持为目标检出。每次比较从相同提交、干净的代码现场及同一模型配置开始。这轮模型改动在独立检出中复核。后续试验用新检出重复原题。
 
 - 模型 profile 为 `deepseek-flash`，推理强度为 `medium`，配置窗口为 `1,050,000` token。连接使用本机已配置的网关。
 - 初始写入范围为 `workspace`。
@@ -21,6 +21,8 @@ pnpm exec eslint src/ui/controller.ts src/ui/controller.test.ts --max-warnings 0
 
 ## 回环网关与真实 ConPTY
 
+在 Windows x64 检出含历史夹具的 `5cb598e` 并安装依赖，运行以下命令复现三条 M0 断言。上文的 `5e51331` 是真实模型对照题的基线目标提交。
+
 ```powershell
 pnpm build:windows
 pnpm exec node --experimental-ffi --import tsx --test --test-name-pattern "M0 ConPTY" src/ui/terminal.integration.test.ts
@@ -34,9 +36,7 @@ pnpm exec node --experimental-ffi --import tsx --test --test-name-pattern "M0 Co
 | 写入后、工具结果前退出 | 等到磁盘回执出现，命令仍在等待，然后结束 ConPTY | 修改留在磁盘，网关未收到结果，重启后写入次数仍为一次 |
 | 工具结果后断开网关 | 网关已收到退出码为 0 的结果，在 SSE 最终答复前断开 | 修改留在磁盘，当前进程的下一轮也缺少这轮工具历史，重启后写入次数仍为一次 |
 
-历史断言记录的是基线行为。M1b 改变续接语义时更新这些断言，保留时间窗口、退出码与写入次数校验。
-
-当前版本已将三条夹具更新为包含精确续接的 `M1b ConPTY` 测试。[M1b 复跑命令](nca-coding-agent-implementation-plan.md#m1b-实施记录)
+当前检出使用 `M1b ConPTY` 筛选四条测试，覆盖成功续接、首次写入前终止、写入后终止和网关断开。测试继续校验实际文件、写入次数和退出码，并核对恢复后的模型历史。[M1b 实施记录与复跑命令](nca-coding-agent-implementation-plan.md#m1b-实施记录)
 
 ## 真实模型结果
 
@@ -52,7 +52,7 @@ pnpm exec node --experimental-ffi --import tsx --test --test-name-pattern "M0 Co
 
 ## OpenTUI 界面验收
 
-Codex CLI `0.174.0-alpha.17` 风格的正式界面已完成人工验收。可用 `pnpm start` 启动，从空白输入区按 `/` 或 `?` 查看命令菜单和快捷键帮助。[上游来源](../licenses/codex/README.md)
+M0 的 Codex CLI `0.174.0-alpha.17` 风格界面已完成人工验收。可用 `pnpm start` 启动，从空白输入区按 `/` 或 `?` 查看命令菜单和快捷键帮助。[上游来源](../licenses/codex/README.md)
 
 ```powershell
 pnpm exec node --experimental-ffi --import tsx --test src/ui/terminal.test.ts src/ui/terminalTheme.test.ts
@@ -62,13 +62,13 @@ pnpm exec node --experimental-ffi --import tsx --test src/ui/terminal.test.ts sr
 
 ## 启动与发布检查
 
-| 入口 | 启动条件和本次检查 |
+| 入口 | M0 启动条件和检查结果 |
 | --- | --- |
 | Windows 源码 | 项目 Node、依赖和本地 Windows launcher 已准备。源码 ConPTY 中断夹具通过 |
 | Windows F5 | 真实对照题通过 F5 所用的 `scripts/debug-local.mjs` 外置运行副本执行，独立目标检出留有 diff。重启重新编译后通过 ConPTY 验证无参命令显示 `host` 和 `workspace`，撤权仍生效 |
-| Windows npm 安装 | `pnpm test:package:windows` 完成常规打包、独立安装和真实终端用例，使用当前管理员组账户 |
+| Windows npm 安装 | `pnpm test:package:windows` 完成常规打包、独立安装和真实终端用例，使用管理员组账户 |
 | Windows ZIP 安装 | 需要 Windows Terminal 和可用的 `wt.exe` 应用执行别名。已在干净源码副本使用回环配置构建 ZIP，并由解压后的随包 Node 和 launcher 在真实 ConPTY 启动、正常退出。普通账户的安装与独立窗口路径待复跑 |
-| Linux 安装 | 完整发布构建需要 Linux x64 和 glibc 2.41，本地执行验收还需要 `bwrap` 0.12 或更新版本与用户命名空间。本机 WSL 为 glibc 2.39 且缺少 `bwrap`，安装冒烟待对应环境复跑 |
+| Linux 安装 | 完整发布构建需要 Linux x64 和 glibc 2.41，本地执行验收还需要 `bwrap` 0.12 或更新版本与用户命名空间。该轮所用 WSL 为 glibc 2.39 且缺少 `bwrap`，安装冒烟待对应环境复跑 |
 
 界面验收后的 `pnpm test` 通过 121 项，跳过两项 Linux 专属测试。`pnpm check` 与 `pnpm build` 通过。
 

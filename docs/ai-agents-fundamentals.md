@@ -170,13 +170,7 @@ OpenTelemetry（OTel）是一套开放的可观测性标准和工具。LLM 应�
 
 ### 本项目如何评估工具选择？
 
-[scoreSelection](../src/eval/single/scoring.ts) 按用例类别评分：
-
-- `golden`：要求选中所有期望工具，多选不扣分。
-- `negative`：选到任意一个禁用工具就得 0 分，否则得 1 分。
-- `secondary`：使用标准 F1 分数，同时惩罚多选和漏选。
-
-套件输出的平均分是所有用例分数的算术平均，不是整体 F1 分数。
+`shell-tools` 使用 `selection-v3`。`golden` 和 `secondary` 要求选中的工具集合与期望集合完全一致，`negative` 要求直接回答。每题返回 0 或 1，套件平均分即选择准确率。 [评分实现](../src/eval/single/scoring.ts)
 
 ### F1 分数是什么？为什么可以直接按工具个数计算？
 
@@ -191,7 +185,7 @@ $$
 F_1 = \frac{2PR}{P+R} = \frac{2|S \cap E|}{|S| + |E|}
 $$
 
-例如，期望选 `{A, B}`，实际选了 `{A, B, C}`。精确率是 $2/3$，召回率是 $1$，因此 $F_1 = 0.8$。本项目中，计算 F1 的用例都有非空的期望工具集合。未选中任何正确工具时（包括一个工具都没选），公式右侧的集合写法仍可计算，结果为 0。
+例如，期望选 `{A, B}`，实际选了 `{A, B, C}`。精确率是 $2/3$，召回率是 $1$，因此 $F_1 = 0.8$。当期望集合非空但模型没有选中任何正确工具时，公式右侧仍可计算，结果为 0。
 
 ### 评估器的主要作用是什么？
 
@@ -447,7 +441,7 @@ flowchart LR
 
 TUI 负责用户看到的对话、输入框、审批和进程列表。Codex CLI 使用 Rust 的 Ratatui、Crossterm 和自有终端渲染逻辑。Nano 选用 TypeScript 的 OpenTUI Core 保持现有应用结构，普通文本日志由界面控件渲染。 [Codex TUI 源码](https://github.com/openai/codex/blob/main/codex-rs/tui/src/tui.rs) · [OpenTUI 渲染器](https://opentui.com/docs/core-concepts/renderer/)
 
-全屏界面由应用维护对话的滚动区域，便于同时显示审批和运行中的进程。内联界面可以把已完成的对话写入外层终端的滚动历史，并保留底部输入区，但调整窗口宽度和重绘时需要额外处理。OpenTUI 提供全屏与 `split-footer` 两种对应的渲染模式。本项目计划首发全屏，重点验证 Windows Terminal 和 VS Code 集成终端中的中文输入、多行粘贴和退出恢复。 [OpenTUI 渲染模式](https://opentui.com/docs/core-concepts/renderer/#choose-a-screen-mode) · [Codex 历史插入源码](https://github.com/openai/codex/blob/main/codex-rs/tui/src/insert_history.rs)
+全屏界面由应用维护对话的滚动区域，便于同时显示审批和运行中的进程。内联界面可以把已完成的对话写入外层终端的滚动历史，并保留底部输入区，调整窗口宽度和重绘时需要额外处理。OpenTUI 提供全屏与 `split-footer` 两种渲染模式。nca 使用全屏，候选版仍需在 Windows Terminal 和 VS Code 集成终端验证中文输入、多行粘贴和会话恢复。 [OpenTUI 渲染模式](https://opentui.com/docs/core-concepts/renderer/#choose-a-screen-mode) · [Codex 历史插入源码](https://github.com/openai/codex/blob/main/codex-rs/tui/src/insert_history.rs) · [候选版验收](nca-coding-agent-implementation-plan.md#当前候选验收记录)
 
 `createCliRenderer()` 将 OpenTUI 的组件树画到 Nano 所在的外层终端。`EmbeddedTerminalRenderable` 是其中负责显示子终端的一块组件。它将 VT 控制序列解析成字符、颜色和光标状态，也把用户按键编码成终端输入。`node-pty` 负责在 Windows 上创建 ConPTY、启动子进程、交换字节和调整行列数。Nano 负责把组件和 PTY 连起来，并在退出后清理两者。 [OpenTUI 渲染器](https://opentui.com/docs/core-concepts/renderer/) · [OpenTUI 嵌入终端](https://opentui.com/docs/components/embedded-terminal/) · [node-pty](https://github.com/microsoft/node-pty)
 
@@ -457,7 +451,7 @@ ESM（ECMAScript Modules）是现代 JavaScript 的标准模块格式，用 `imp
 
 FFI（Foreign Function Interface）允许 JavaScript 加载原生 DLL 并调用其函数。OpenTUI 的 Node 路线要求 Node.js 26.4.0 或更高，并在启动 Node 时传入 `--experimental-ffi`。Nano 首发限定在 26.x，以 pnpm 安装仓库自己的 Node。Windows x64 需要匹配的 `@opentui/core-win32-x64` 原生包。它以可选依赖分发，其他平台可跳过，Windows x64 的原生渲染仍需实际安装。导入 Core 只验证模块加载，创建渲染器才会调用原生库。 [Node.js FFI](https://nodejs.org/download/release/v26.4.0/docs/api/ffi.html) · [OpenTUI 部署](https://opentui.com/docs/ship/deploy/)
 
-交互入口计划先检查运行时，再用 `import()` 动态加载 Core。需要补上 FFI 启动参数时，用 `process.execPath` 指向的实际 Node 可执行文件、项目确定的脚本路径和固定启动参数重启一次，并沿用原终端和退出状态。开发入口用仓库的 `tsx` 加载 TypeScript，发布入口执行 `dist` 内的 JavaScript。`--help` 和 `eval` 无需初始化 TUI。 [Node.js `process.execPath`](https://nodejs.org/api/process.html#processexecpath) · [tsx 加载方式](https://tsx.hirok.io/dev-api/node-cli) · [阶段 0 实施计划](https://github.com/georgehuan1994/nano-cli-agent/blob/5e5133120ecc853c94deb94e695f77c34abe01ac/docs/local-execution-implementation-plan.md#阶段-0--核验运行时和进程原语)
+交互入口先检查运行时，再用 `import()` 动态加载终端模块。需要启用 FFI 时，用 `process.execPath` 指向的实际 Node 可执行文件、项目确定的脚本路径和固定启动参数重启一次，并沿用原终端和退出状态。开发入口用仓库的 `tsx` 加载 TypeScript，发布入口执行 `dist` 内的 JavaScript。`--help` 和 `eval` 无需初始化 TUI。 [交互运行时](../src/interactiveRuntime.ts) · [CLI 入口](../src/cli.ts)
 
 ## Sandboxed Execution
 
@@ -501,23 +495,27 @@ ACL（Access Control List）是 Windows 对象的访问控制列表。每条 ACE
 
 ### `TEMP`、`TMP` 和 PowerShell 语言模式有什么关系？
 
-`TEMP` 和 `TMP` 是进程环境变量，供运行时和工具选择临时文件目录。Windows `GetTempPathW()` 优先查 `TMP`，Node.js 的 `os.tmpdir()` 在 Windows 上优先查 `TEMP`。`AclSandbox` 的 `tempDir: null` 跳过对额外临时目录的独立授权。Nano 计划将两个变量都指向已获写权限的工作区内的会话临时目录。工具从环境变量取得路径，Windows 依据 ACL 和令牌检查写入。 [Windows `GetTempPathW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppathw) · [Node.js `os.tmpdir()`](https://nodejs.org/api/os.html#ostmpdir) · [AclSandbox 固定版本说明](https://unpkg.com/@deepseek-ai/dsh-sandbox-windows-acl@0.2.2-rc.5/README.zh.md)
+`TEMP` 和 `TMP` 是进程环境变量，供运行时和工具选择临时文件目录。Windows `GetTempPathW()` 优先查 `TMP`，Node.js 的 `os.tmpdir()` 在 Windows 上优先查 `TEMP`。`AclSandbox` 的 `tempDir: null` 跳过对额外临时目录的独立授权。nca 把两个变量指向本次执行的临时目录。受限执行在工作区内创建临时目录，宿主执行使用系统临时目录下的独立目录。Windows 依据 ACL 和令牌检查写入。 [Windows `GetTempPathW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppathw) · [Node.js `os.tmpdir()`](https://nodejs.org/api/os.html#ostmpdir) · [Windows 执行后端](../src/agent/execution/windows/backend.ts) · [子进程环境](../src/agent/execution/windows/invocation.ts)
 
 PowerShell 的 `FullLanguage` 允许完整语言功能，`ConstrainedLanguage` 会限制 `Add-Type` 和部分 .NET 调用。固定版本使用 `tempDir: null` 时，PowerShell 的启动检查和主机策略都可能影响语言模式。受限进程启动其他程序时还可能遇到管道权限问题。探针应读取 `$ExecutionContext.SessionState.LanguageMode`，并按实际调用方式运行 PowerShell、Git、Node 和 pnpm。 [PowerShell 语言模式](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_language_modes) · [AclSandbox 兼容性说明](https://unpkg.com/@deepseek-ai/dsh-sandbox-windows-acl@0.2.2-rc.5/README.zh.md)
 
-### 阶段 0 的最小依赖探针验证什么？
+### 早期本地执行方案的最小依赖探针验证什么？
 
 探针是只有必要依赖和断言的小程序。从打包产物和干净目录安装，可以核对匹配平台的原生库和运行资产是否齐全。实际创建渲染器、画一帧和销毁，用来验证渲染及外层终端恢复。真实 ConPTY 验证交互输入、输出、行列数变化、退出和清理。单独的 AclSandbox 探针验证工作区写入、流式输入输出及进程树回收。验收记录固定通过的依赖版本和发现的兼容性限制。 [阶段 0 实施计划](https://github.com/georgehuan1994/nano-cli-agent/blob/5e5133120ecc853c94deb94e695f77c34abe01ac/docs/local-execution-implementation-plan.md#阶段-0--核验运行时和进程原语)
 
 ## 本项目的执行方案取舍
 
+本地执行最初以 Windows 为主，下面记录早期选型及当前实现。
+
 | 决策问题 | 讨论过的路线 | 选定方案与原因 |
 | --- | --- | --- |
-| 执行在哪里发生？ | 托管执行 API、自托管容器、本机执行、复用其他 Agent CLI。 | Windows 原生执行，沿用本机 PowerShell、文件和工具链。现有模型网关继续负责推理。复用 DSH 的执行组件，以 Codex CLI 作为接口与交互参考。未来通过执行后端适配 macOS 和 Linux。 |
-| 默认允许改哪些文件？ | 直接使用本机权限、在原目录约束写入、隔离副本后审查回写。 | 启动目录就是工作区，默认启用 DSH 式写入约束。选择直接操作原目录以保留工作流，并接受 ACL 和完整性标签的持久变化及部分隔离边界。用户可显式使用本机权限。 |
-| 工作中需要扩大权限怎么办？ | 启动另一会话、单次批准、批准后用于当前会话。 | 同一界面提供「仅允许本次」「允许本会话」「拒绝」。安装器可以在启动前申请，用户可恢复工作区权限。同一会话的结果和上下文仍可继续使用。 |
+| 执行在哪里发生？ | 托管执行 API、自托管容器、本机执行、复用其他 Agent CLI。 | Windows x64 沿用本机 PowerShell、文件和工具链，复用 DSH 执行组件。Linux x64 已有 Bash 后端并用 bubblewrap 隔离受限执行。模型网关继续负责推理。 |
+| 默认允许改哪些文件？ | 直接使用本机权限、在原目录约束写入、隔离副本后审查回写。 | 启动目录是默认工作区，受限执行可写工作区和执行临时目录。Windows 的 ACL 和 Low 完整性标签可在命令退出后保留。用户可显式授予宿主权限。 |
+| 工作中需要扩大权限怎么办？ | 启动另一会话、单次批准、批准后用于当前会话。 | 同一界面提供「仅本次」「本会话」「拒绝」。用户可以用 `--write-scope host` 启动，也可用 `/permissions workspace` 恢复工作区限制。同一会话的结果和上下文仍可继续使用。 |
 | 怎样重构 `runCommand`？ | Pi 式一次性调用、DSH 式命令加显式任务、Codex 式可续接进程。 | 选 Codex 式交互。`execCommand` 统一启动短命令和长进程，`writeStdin` 续读或写入，列表和停止工具管理会话。`runCode` 走相同的执行层，结构化文件工具专注路径和编辑。 |
 | 怎样替换 Ink？ | 保留或扩展 Ink、用 Rust Ratatui 写薄前端、用 OpenTUI 保留 TypeScript。 | 选 OpenTUI Core 与 node-pty，现有 TypeScript 代码和界面可共用同一个 Node 运行时。开发时由 pnpm 安装项目级 Node 26，交互入口开启 FFI。 [OpenTUI 运行时支持](https://opentui.com/docs/getting-started/runtime-support/) |
 | 受限模式也开放 PTY 吗？ | 两种权限模式都接 PTY，或先验证本机权限模式的 ConPTY。 | 首版在本机权限模式开放 PTY，默认受限模式先提供可续接管道。受限 PTY 要额外验证受限令牌、终端启动方式和后代进程回收的组合。 |
 
-当前交互工具注册表还未注册真实 Shell。单轮 `shell-tools` 目前只评估是否选择 `runCommand`，多轮评估使用内存工作区模拟 `ls` 和 `cat`。迁移后，选择评估应检验模型能否在 Shell、文件工具和直接回答之间正确路由。模拟评估检验多步行为，Windows 本机集成测试检验真实写入、权限审批、输出截断、PTY 和进程回收。执行契约、依赖验证和每个阶段的完成条件见实施计划。 [当前工具注册表](../src/agent/tools/registry.ts) · [现有评估说明](../README.md#运行评估) · [分阶段实施计划](https://github.com/georgehuan1994/nano-cli-agent/blob/5e5133120ecc853c94deb94e695f77c34abe01ac/docs/local-execution-implementation-plan.md)
+交互入口通过执行会话注册结构化文件工具、真实 Shell 工具 `execCommand`、`runCode` 和作业管理工具。Linux 隔离环境不可用时仍可使用聊天和只读文件工具。 [当前工具注册表](../src/agent/tools/registry.ts) · [平台权限与依赖](../README.md#工作区与宿主授权)
+
+单轮 `shell-tools` 复用生产工具的参数声明，检查模型能否在 Shell、结构化文件工具和直接回答之间正确选择。多轮 `agent-multiturn` 复用执行工具，在内存工作区模拟文件操作和命令，记录操作顺序、调用效率、禁用工具命中情况和回复评分。历史用例中的 `runCommand` 记录仍可回放。真实写入、权限审批、PTY 和进程回收由平台集成测试验证。 [评估与追踪](../README.md#评估与追踪) · [分阶段实施方案](nca-coding-agent-implementation-plan.md)
