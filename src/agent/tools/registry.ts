@@ -34,17 +34,31 @@ const timeTools: ToolSet = {
  * @param turn 当前轮次的档案，包含历轮记录和本轮已暂存的消息
  * @param pageLimit 在回查工具执行时读取当前步骤允许的返回码点数
  * @param executionSession 本轮使用的执行会话，后端可用时才注册本地工具
+ * @param planTools 规划轮次附带的受控查询与协作工具，提供时限制本地工具范围
  */
 export function createTools(
 	searchApiKey: string | undefined,
 	turn?: HistoryTurn,
 	pageLimit?: () => number,
 	executionSession?: TExecutionToolSession,
+	planTools?: ToolSet,
 ): ToolSet {
+	const historyTools: ToolSet = turn === undefined ? {} : createHistoryTools(turn, pageLimit);
+	const execution: ReturnType<typeof createExecutionTools> | undefined =
+		executionSession?.available === true ? createExecutionTools(executionSession) : undefined;
+	if (planTools !== undefined) {
+		return {
+			...historyTools, ...planTools,
+			...(execution === undefined ? {} : {
+				listFiles: execution.listFiles, readFile: execution.readFile, searchFiles: execution.searchFiles,
+			}),
+		};
+	}
+
 	return {
 		...timeTools,
 		...(searchApiKey === undefined ? {} : { webSearch: createWebSearchTool(searchApiKey) }),
-		...(turn === undefined ? {} : createHistoryTools(turn, pageLimit)),
-		...(executionSession?.available === true ? createExecutionTools(executionSession) : {}),
+		...historyTools,
+		...execution,
 	};
 }

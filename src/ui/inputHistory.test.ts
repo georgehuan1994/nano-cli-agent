@@ -53,5 +53,23 @@ function testExistingHistory(): void {
 	withTempHistory(checkExistingHistory);
 }
 
+/** 验证不同 checkout 的输入历史保存在各自的执行根 */
+function testWorkspaceHistory(): void {
+	const first: string = mkdtempSync(join(tmpdir(), "nano-cli-history-a-"));
+	const second: string = mkdtempSync(join(tmpdir(), "nano-cli-history-b-"));
+	try {
+		appendInputHistory("任务 1", first);
+		appendInputHistory("任务 2", second);
+		appendInputHistory("任务 3", first);
+		appendInputHistory("任务 1", first);
+		assert.deepEqual(readInputHistory(first), ["任务 3", "任务 1"]);
+		assert.deepEqual(readInputHistory(second), ["任务 2"]);
+	} finally {
+		rmSync(first, { recursive: true, force: true });
+		rmSync(second, { recursive: true, force: true });
+	}
+}
+
 void test("appendInputHistory 再次提交相同输入时移到末尾且只保存一条", testRepeatedInput);
 void test("readInputHistory 按最后出现的位置去重并在下次提交时整理旧文件", testExistingHistory);
+void test("appendInputHistory 根据显式执行根隔离两个 checkout", testWorkspaceHistory);

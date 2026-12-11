@@ -7,7 +7,10 @@ import { createOpenAIModel, readOpenAIConfig } from "./agent/config.js";
 import type * as linuxBackend from "./agent/execution/linux/backend.js";
 import type { IExecutionBackend } from "./agent/execution/types.js";
 import type * as windowsBackend from "./agent/execution/windows/backend.js";
+import type * as modelProfiles from "./agent/profiles.js";
+import type { IModelSelection, ModelProfiles } from "./agent/profiles.js";
 import type * as sessions from "./agent/sessions/store.js";
+import type * as doctor from "./doctor.js";
 import { EVAL_SUITES, type TEvalSuite } from "./eval/dataset.js";
 import { openReportInViewer, shouldOpenReport } from "./eval/openReport.js";
 import type * as laminarRunner from "./eval/runLaminarSuite.js";
@@ -116,14 +119,22 @@ async function runInteractive(options: IInteractiveOptions, args: readonly strin
 		return;
 	}
 
-	const workspaceRoot: string = resolveWorkspaceRoot(process.cwd());
+	const workspaceRoot: string = resolveWorkspaceRoot(options.directory ?? process.cwd());
 	const backend: IExecutionBackend | undefined = await loadExecutionBackend();
 	const laminarConfig: TLaminarConfig | undefined = readLaminarConfig(process.env);
 	try {
 		await initializeLaminar(laminarConfig);
+		const { readModelProfiles }: typeof modelProfiles = await import("./agent/profiles.js");
 
-		// 读取 OpenAI 配置
-		const config: IOpenAIConfig = readOpenAIConfig(process.env);
+		/**
+		 * 为启动目录及后来打开的项目解析模型配置
+		 * @param root 当前选择的真实执行根
+		 */
+		function loadProfiles(root: string): Promise<ModelProfiles> {
+			return readModelProfiles(root, options.profile);
+		}
+
+		const profiles: ModelProfiles = await loadProfiles(workspaceRoot);
 
 		const [{ TerminalController }, { runTerminal }, { SessionStore }]: [
 			typeof controller, typeof terminal, typeof sessions,
@@ -133,7 +144,7 @@ async function runInteractive(options: IInteractiveOptions, args: readonly strin
 			import("./agent/sessions/store.js"),
 		]);
 		const session: InstanceType<typeof TerminalController> =
-			new TerminalController(config, workspaceRoot, options.writeScope, backend, new SessionStore());
+			new TerminalController(profiles, workspaceRoot, options.writeScope, backend, new SessionStore(), loadProfiles);
 		const lifecycle: AbortController = new AbortController();
 		/** 终端断开或系统要求退出时关闭渲染与作业 */
 		function closeTerminal(): void {
@@ -164,6 +175,31 @@ async function runInteractive(options: IInteractiveOptions, args: readonly strin
 	}
 }
 
+/**
+ * 在独立诊断入口运行同一组检查，配置缺失时也报告本地状态
+ * @param options 已解析的执行根、模型选择和网关检查选项
+ */
+async function runStartupDoctor(options: IInteractiveOptions): Promise<void> {
+	const workspaceRoot: string = resolveWorkspaceRoot(options.directory ?? process.cwd());
+	const [{ SessionStore }, { readModelProfiles }, { runDoctor, formatDoctorResult }]: [
+		typeof sessions, typeof modelProfiles, typeof doctor,
+	] = await Promise.all([
+		import("./agent/sessions/store.js"), import("./agent/profiles.js"), import("./doctor.js"),
+	]);
+	const profiles: ModelProfiles = await readModelProfiles(workspaceRoot, options.profile);
+	const selection: IModelSelection = profiles.resolve();
+	const result: Awaited<ReturnType<typeof runDoctor>> = await runDoctor({
+		workspaceRoot, stateDirectory: new SessionStore().directory,
+		...(selection.config === undefined ? {} : { config: selection.config }),
+		...(selection.error === undefined ? {} : { configError: selection.error }),
+		checkGateway: options.doctor?.checkGateway ?? false,
+	});
+	process.stdout.write(`${formatDoctorResult(result)}\n`);
+	if (!result.ok) {
+		process.exitCode = 1;
+	}
+}
+
 /** 分发交互、帮助和评估命令 */
 async function main(): Promise<void> {
 	const args: string[] = process.argv.slice(2);
@@ -176,6 +212,8 @@ async function main(): Promise<void> {
 				"Windows ZIP 安装版使用 nca --inline 在当前终端运行，可接 resume 或其他 CLI 参数。",
 				"在空白输入区按 / 打开命令菜单，按 ? 或输入 /help 查看快捷键。",
 				"使用 nca resume 或 /resume 浏览当前目录的会话，附加会话 ID 可直接恢复，/new 新开会话。",
+				"用 -C <path> 选择执行根，用 --profile <name> 选择模型配置。",
+				"用 nca doctor 查看本地诊断，添加 --check-gateway 显式检查网关。",
 				"写入范围默认为 workspace，输入 /permissions workspace 可收回宿主权限。",
 				"输入 exit、quit 或按 Ctrl+C 退出。",
 				"",
@@ -198,7 +236,12 @@ async function main(): Promise<void> {
 			return;
 		}
 
-		await runInteractive(parseInteractiveOptions(args), args);
+		const options: IInteractiveOptions = parseInteractiveOptions(args);
+		if (options.doctor === undefined) {
+			await runInteractive(options, args);
+		} else {
+			await runStartupDoctor(options);
+		}
 	} catch (error) {
 		const fallback: string = isEvaluation ? "评估失败。" : "启动失败。";
 		const message: string = error instanceof Error ? error.message : fallback;

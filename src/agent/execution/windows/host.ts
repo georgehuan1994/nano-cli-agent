@@ -18,6 +18,11 @@ const MAX_REQUEST_CHARS: number = 256 * 1024;
 const START_TIMEOUT_MS: number = 8_000;
 const PTY_DRAIN_TIMEOUT_MS: number = 8_000;
 
+/** 核对实际负责启动宿主 Job 和 ConPTY 的原生程序 */
+export function windowsHostUnavailable(): string | undefined {
+	return existsSync(LAUNCHER) ? undefined : "缺少 Windows x64 启动器，请先运行 pnpm build:windows。";
+}
+
 interface ICompletion<TValue> {
 	/** 可由事件结算的状态 */
 	promise: Promise<TValue>;
@@ -580,8 +585,9 @@ class ControlProtocol {
 export async function startWindowsHost(
 	invocation: IWindowsInvocation, onOutput: TOutputListener, signal: AbortSignal,
 ): Promise<TBackendStart> {
-	if (!existsSync(LAUNCHER)) {
-		return { status: "unavailable", message: "缺少 Windows x64 启动器，请先运行 pnpm build:windows。" };
+	const unavailable: string | undefined = windowsHostUnavailable();
+	if (unavailable !== undefined) {
+		return { status: "unavailable", message: unavailable };
 	}
 
 	const control: ControlProtocol = new ControlProtocol(invocation);

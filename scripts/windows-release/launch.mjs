@@ -77,6 +77,23 @@ async function startSession(payload) {
 	await startCli(cwd, args);
 }
 
+/**
+ * 让独立诊断沿用调用终端并直接返回结果与退出状态
+ * @param args 传给 CLI 的原始参数
+ */
+async function isDoctorCommand(args) {
+	if (!args.includes("doctor")) {
+		return false;
+	}
+
+	const { parseInteractiveOptions } = await import(new URL("./interactiveOptions.js", cliEntry).href);
+	try {
+		return parseInteractiveOptions(args).doctor !== undefined;
+	} catch {
+		return false;
+	}
+}
+
 /** 分发独立窗口、当前终端和新窗口内的 Nano 会话 */
 async function main() {
 	if (process.platform !== "win32" || process.arch !== "x64") {
@@ -88,6 +105,8 @@ async function main() {
 		await startSession(args[1]);
 	} else if (args[0] === "--inline") {
 		await startCli(process.cwd(), args.slice(1));
+	} else if (await isDoctorCommand(args)) {
+		await startCli(process.cwd(), args);
 	} else {
 		await openTerminal(args);
 	}

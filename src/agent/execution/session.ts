@@ -83,6 +83,8 @@ export interface IExecutionSessionOptions {
 	approveHost?: THostApprover;
 	/** 在已确认的副作用边界同步写入会话意图 */
 	recordExecution?: TExecutionRecorder;
+	/** 在文件或作业可能产生副作用之前核对当前操作模式 */
+	allowsMutation?: () => boolean;
 }
 
 interface IExecutionState {
@@ -156,6 +158,7 @@ export class ExecutionSession {
 	readonly #state: IExecutionState | undefined;
 	readonly #approveHost: THostApprover | undefined;
 	readonly #recordExecution: TExecutionRecorder | undefined;
+	readonly #allowsMutation: (() => boolean) | undefined;
 	readonly #lifetime: AbortController = new AbortController();
 	readonly #operations: Set<Promise<unknown>> = new Set();
 	#host: AbortController = new AbortController();
@@ -175,6 +178,7 @@ export class ExecutionSession {
 		this.#scope = options.initialScope ?? "workspace";
 		this.#approveHost = options.approveHost;
 		this.#recordExecution = options.recordExecution;
+		this.#allowsMutation = options.allowsMutation;
 		const backend: IExecutionBackend | undefined = options.backend;
 		this.#state = backend === undefined ? undefined : {
 			backend, jobs: new ExecutionJobs(backend.commands, this.#recordExecution),
@@ -194,6 +198,26 @@ export class ExecutionSession {
 	/** 判断本会话是否可以提供本地工具 */
 	public get available(): boolean {
 		return this.#state !== undefined && !this.#lifetime.signal.aborted;
+	}
+
+	/** 判断是否有在途本地调用或仍可能改变工作区的作业 */
+	public get hasActiveWork(): boolean {
+		if (this.#operations.size > 0) {
+			return true;
+		}
+
+		for (const job of this.listExecutions()) {
+			if (job.status === "running" || job.status === "stopping") {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/** 返回只读模式下的一致拒绝原因 */
+	#mutationDenied(): IExecutionFailure {
+		return { status: "denied", message: "当前会话只允许只读操作。" };
 	}
 
 	/**
@@ -391,7 +415,8 @@ export class ExecutionSession {
 	 * @param context 工具调用上下文
 	 */
 	public execCommand(input: IExecCommandInput, context?: IExecutionCallContext): Promise<TExecutionResult> {
-		return this.#launch(input, { kind: "command", command: input.command }, context);
+		return this.#allowsMutation?.() === false ? Promise.resolve(this.#mutationDenied()) :
+				this.#launch(input, { kind: "command", command: input.command }, context);
 	}
 
 	/**
@@ -400,7 +425,8 @@ export class ExecutionSession {
 	 * @param context 工具调用上下文
 	 */
 	public runCode(input: IRunCodeInput, context?: IExecutionCallContext): Promise<TExecutionResult> {
-		return this.#launch(input, { kind: "code", language: input.language, source: input.source }, context);
+		return this.#allowsMutation?.() === false ? Promise.resolve(this.#mutationDenied()) :
+				this.#launch(input, { kind: "code", language: input.language, source: input.source }, context);
 	}
 
 	/**
@@ -409,6 +435,10 @@ export class ExecutionSession {
 	 * @param context 工具调用上下文
 	 */
 	public writeStdin(input: IWriteStdinInput, context?: IExecutionCallContext): Promise<TExecutionResult> {
+		if (this.#allowsMutation?.() === false) {
+			return Promise.resolve(this.#mutationDenied());
+		}
+
 		const hostSignal: AbortSignal = this.#host.signal;
 		const request: IWriteStdinInput = { ...input };
 		/**
@@ -451,7 +481,8 @@ export class ExecutionSession {
 	 * @param receive 只送入嵌入终端组件的原始数据回调
 	 */
 	public attachTerminal(sessionId: string, receive: (event: TTerminalEvent) => void): IExecutionTerminal | undefined {
-		return this.available ? this.#state?.jobs.attachTerminal(sessionId, receive, this.#host.signal) : undefined;
+		return this.available && this.#allowsMutation?.() !== false
+			? this.#state?.jobs.attachTerminal(sessionId, receive, this.#host.signal) : undefined;
 	}
 
 	/**
@@ -460,6 +491,10 @@ export class ExecutionSession {
 	 * @param context 工具调用上下文
 	 */
 	public stopExecution(input: ISessionIdInput, context?: IExecutionCallContext): TExecutionResult {
+		if (context !== undefined && this.#allowsMutation?.() === false) {
+			return this.#mutationDenied();
+		}
+
 		if (this.#lifetime.signal.aborted || context?.abortSignal?.aborted === true) {
 			return cancelled();
 		}
@@ -562,6 +597,10 @@ export class ExecutionSession {
 	 * @param context 工具调用上下文
 	 */
 	public applyPatch(input: IApplyPatchInput, context?: IExecutionCallContext): Promise<TApplyPatchResult> {
+		if (this.#allowsMutation?.() === false) {
+			return Promise.resolve(this.#mutationDenied());
+		}
+
 		const hostSignal: AbortSignal = this.#host.signal;
 		const currentScope: TWriteScope = this.#scope;
 		const { patch, hostReason }: IApplyPatchInput = input;

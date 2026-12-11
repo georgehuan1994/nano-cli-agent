@@ -1,8 +1,11 @@
+type TCommandAction = "help" | "status" | "permissions" | "home" | "new" | "resume" | "diff" | "review" |
+	"plan" | "model" | "settings" | "projects" | "rename" | "archive" | "doctor" | "exit";
+
 interface ICommandDefinition {
 	/** 菜单与帮助显示的简要用途 */
 	readonly description: string;
 	/** 负责处理此命令的入口 */
-	readonly action: "help" | "status" | "permissions" | "home" | "new" | "resume" | "diff" | "review" | "exit";
+	readonly action: TCommandAction;
 	/** 是否将命令名后的内容交给处理器解释 */
 	readonly acceptsArguments: boolean;
 }
@@ -14,11 +17,20 @@ export const terminalCommands = {
 		action: "status", description: "show current session configuration and token usage", acceptsArguments: false,
 	},
 	"/permissions": { action: "permissions", description: "view or change write permissions", acceptsArguments: true },
+	"/plan": { action: "plan", description: "start planning or inspect the current plan", acceptsArguments: true },
+	"/model": { action: "model", description: "select the model profile for the next turn", acceptsArguments: true },
+	"/settings": {
+		action: "settings", description: "inspect effective configuration and its source", acceptsArguments: false,
+	},
+	"/projects": { action: "projects", description: "open a recent workspace", acceptsArguments: false },
 	"/home": { action: "home", description: "go to the start of the conversation", acceptsArguments: false },
 	"/new": { action: "new", description: "start a new session", acceptsArguments: true },
 	"/resume": {
 		action: "resume", description: "open the session list or resume a session by ID", acceptsArguments: true,
 	},
+	"/rename": { action: "rename", description: "give the current session a title", acceptsArguments: true },
+	"/archive": { action: "archive", description: "archive the current session", acceptsArguments: false },
+	"/doctor": { action: "doctor", description: "check local readiness or test the gateway", acceptsArguments: true },
 	"/diff": { action: "diff", description: "inspect current Git changes", acceptsArguments: false },
 	"/review": { action: "review", description: "inspect verification and turn evidence", acceptsArguments: false },
 	"/exit": { action: "exit", description: "exit nca", acceptsArguments: false },

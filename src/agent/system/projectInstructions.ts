@@ -31,7 +31,7 @@ async function findEntry(path: string, followLinks: boolean = false): Promise<St
  * @param executionRoot 执行会话固定的绝对真实路径
  * @param signal 等待发现期间可取消的信号
  */
-async function findInstructionsRoot(executionRoot: string, signal?: AbortSignal): Promise<string> {
+export async function findProjectRoot(executionRoot: string, signal?: AbortSignal): Promise<string> {
 	let directory: string = executionRoot;
 	for (;;) {
 		signal?.throwIfAborted();
@@ -58,7 +58,7 @@ async function findInstructionsRoot(executionRoot: string, signal?: AbortSignal)
 export async function findProjectInstructionsPath(
 	executionRoot: string, signal?: AbortSignal,
 ): Promise<string | undefined> {
-	const root: string = await findInstructionsRoot(executionRoot, signal);
+	const root: string = await findProjectRoot(executionRoot, signal);
 	signal?.throwIfAborted();
 	const path: string = join(root, "AGENTS.md");
 	const entry: Stats | undefined = await findEntry(path);

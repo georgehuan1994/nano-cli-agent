@@ -10,8 +10,9 @@ function parseNamesAndArguments(): void {
 		action: "permissions", argumentsText: "\"Some Path\"\nSecond ",
 	});
 	assert.deepEqual(parseTerminalCommand("QuIt  "), { action: "exit", argumentsText: "" });
-	assert.deepEqual(commandMatches("/RE"), ["/resume", "/review"]);
+	assert.deepEqual(commandMatches("/RE"), ["/resume", "/rename", "/review"]);
 	assert.deepEqual(parseTerminalCommand("/ReSuMe Abc123 "), { action: "resume", argumentsText: "Abc123 " });
+	assert.deepEqual(parseTerminalCommand("/ReNaMe 发布 检查"), { action: "rename", argumentsText: "发布 检查" });
 	assert.deepEqual(parseTerminalCommand("/new unexpected"), { action: "new", argumentsText: "unexpected" });
 	assert.equal(parseTerminalCommand("/STATUS unexpected"), undefined);
 	assert.equal(parseTerminalCommand("/constructor"), undefined);

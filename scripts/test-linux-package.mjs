@@ -553,6 +553,7 @@ async function verifyPackage() {
 		const userEnv = {
 			...env, HOME: home, XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, PATH: "/usr/bin:/bin", LANG: "C.UTF-8",
 		};
+		delete userEnv.NCA_PROFILE;
 		const bin = join(home, ".local", "bin", "nca");
 		const versions = join(home, ".local", "share", "nano-cli-agent", "versions");
 		await mkdir(join(home, ".local", "bin"), { recursive: true });
@@ -577,6 +578,12 @@ async function verifyPackage() {
 		await writeFile(join(config, "nano-cli-agent", ".env"),
 			"OPENAI_API_KEY=ignored-config-key\nOPENAI_MODEL=nano-linux-config-model\n", { mode: 0o600 });
 		await writeFile(join(workspace, ".env"), "OPENAI_MODEL=ignored-workspace-model\n", { mode: 0o600 });
+		const doctor = run(bin, ["-C", "工作 space", "doctor"], fixture, {
+			...userEnv, OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
+		});
+		assert.match(doctor, /文件读取.*工作 space/u);
+		assert.match(doctor, /模型配置 · nano-linux-config-model/u);
+		assert.match(doctor, /已跳过.*网关连通性/u);
 		await writeFile(join(workspace, "fixture.txt"), "工作区读取夹具\n");
 		await writeFile(join(fixture, "outside.txt"), "outside sentinel");
 		await symlink("../outside.txt", join(workspace, "outside-link"));

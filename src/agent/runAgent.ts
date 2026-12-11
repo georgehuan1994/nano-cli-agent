@@ -15,9 +15,11 @@ import { createOpenAIModel } from "./config.js";
 import { checkInputFits, ContextWindow, ContextWindowError } from "./context/contextWindow.js";
 import { type HistoryTurn, type IHistoryCommit, SessionHistory } from "./context/sessionHistory.js";
 import type { ExecutionSession } from "./execution/session.js";
+import type { TPlanOutcome } from "./sessions/plan.js";
 import { filterCompatibleMessages } from "./system/filterMessages.js";
 import type { IProjectInstructions } from "./system/projectInstructions.js";
 import { buildInteractiveSystemPrompt } from "./system/prompt.js";
+import { createPlanTools, type IPlanTools } from "./tools/plan.js";
 import { createTools } from "./tools/registry.js";
 import { type TurnBudget, TurnBudgetError } from "./turnBudget.js";
 
@@ -37,6 +39,8 @@ interface IRunOptions {
 	projectInstructions?: IProjectInstructions;
 	/** 交互轮次共享的主模型、摘要和活动时间预算 */
 	budget?: TurnBudget;
+	/** 提供规划模式专用工具的真实执行根 */
+	planRoot?: string;
 	/** 成功答复发布前持久化消息组和摘要，失败时不提交内存历史 */
 	beforeCommit?: (record: IHistoryCommit, result: IRunResult) => void;
 }
@@ -46,6 +50,29 @@ export interface IRunResult {
 	text: string;
 	/** token 用量 */
 	usage: ITokenUsageInfo;
+	/** 明确停在用户提问或计划审阅边界时的结构化结果 */
+	planOutcome?: TPlanOutcome;
+}
+
+const PLAN_INSTRUCTIONS: string = [
+	"Plan mode is read-only. Explore the workspace using the available tools and do not execute or edit files.",
+	"Search for the relevant entry points and read only what is needed to resolve the design and its risks.",
+	"Use askUser as soon as a user decision materially affects the plan. Ask one focused question at a time.",
+	"After the user answers, reuse the evidence already collected and finish the plan once the design is clear.",
+	"When the plan is ready for approval, call proposePlan with the goal, ordered steps, and acceptance criteria.",
+].join(" ");
+
+/**
+ * 为实际运行和引用预检装配相同的模式说明
+ * @param config 本轮模型配置及搜索状态
+ * @param instructions 当前轮固定的项目规则
+ * @param planning 是否处于只读规划模式
+ */
+function systemPromptForRound(
+	config: IOpenAIConfig, instructions: IProjectInstructions | undefined, planning: boolean,
+): string {
+	const base: string = buildInteractiveSystemPrompt(instructions, !planning && config.searchApiKey !== undefined);
+	return planning ? `${base}\n\n${PLAN_INSTRUCTIONS}` : base;
 }
 
 /**
@@ -54,14 +81,17 @@ export interface IRunResult {
  * @param prompt 含已读取引用及恢复上下文的模型输入
  * @param projectInstructions 本轮固定的根级规则
  * @param executionSession 提供本地工具的执行会话
+ * @param planRoot 规划状态下发布受控工具的工作区根
  */
 export function checkInteractiveInput(
 	config: IOpenAIConfig, prompt: string, projectInstructions: IProjectInstructions | undefined,
 	executionSession: ExecutionSession,
+	planRoot?: string,
 ): Promise<void> {
 	const turn: HistoryTurn = new SessionHistory().begin(prompt);
-	const tools: ToolSet = createTools(config.searchApiKey, turn, undefined, executionSession);
-	const systemPrompt: string = buildInteractiveSystemPrompt(projectInstructions, config.searchApiKey !== undefined);
+	const planTools: ToolSet | undefined = planRoot === undefined ? undefined : createPlanTools(planRoot).tools;
+	const tools: ToolSet = createTools(config.searchApiKey, turn, undefined, executionSession, planTools);
+	const systemPrompt: string = systemPromptForRound(config, projectInstructions, planTools !== undefined);
 	return checkInputFits(config, tools, systemPrompt, prompt);
 }
 
@@ -150,9 +180,9 @@ export async function runAgent(
 		}
 
 		// 历史工具从 turn 回查原始记录；ContextWindow 只决定这一次请求要发哪些消息
-		const tools: ToolSet = createTools(config.searchApiKey, turn, pageLimit, options.executionSession);
-		const systemPrompt: string = buildInteractiveSystemPrompt(options.projectInstructions,
-			config.searchApiKey !== undefined);
+		const plan: IPlanTools | undefined = options.planRoot === undefined ? undefined : createPlanTools(options.planRoot);
+		const tools: ToolSet = createTools(config.searchApiKey, turn, pageLimit, options.executionSession, plan?.tools);
+		const systemPrompt: string = systemPromptForRound(config, options.projectInstructions, plan !== undefined);
 		const context: ContextWindow = new ContextWindow(config, tools, model, turn,
 			abortSignal, recordUsage, systemPrompt, budget);
 
@@ -206,13 +236,15 @@ export async function runAgent(
 
 			// SDK 已执行本地工具，并把调用和结果放在消息里，先存入本轮供下一步使用
 			turn.stage(responseMessages);
+			const planOutcome: TPlanOutcome | undefined = plan?.outcome();
 
 			// 最后一条是工具结果时，模型还没看过它，回到 prepare 再组装一次输入
-			if (responseMessages.at(-1)?.role === "tool") {
+			if (planOutcome === undefined && responseMessages.at(-1)?.role === "tool") {
 				continue;
 			}
 
-			const text: string = await result.text;
+			const text: string = planOutcome?.kind === "question" ? "正在等待用户回答。"
+				: planOutcome?.kind === "proposal" ? "计划已提交审阅。" : await result.text;
 			if (text.trim() === "") {
 				break;
 			}
@@ -221,7 +253,8 @@ export async function runAgent(
 
 			budget?.checkActivity();
 			// 最终答复有效才一起写回本轮消息和摘要，失败或取消不会提交暂存内容
-			const completed: IRunResult = { text, usage: { ...usage, contextTokens: stepUsage.totalTokens } };
+			const completed: IRunResult = { text, usage: { ...usage, contextTokens: stepUsage.totalTokens },
+				...(planOutcome === undefined ? {} : { planOutcome }) };
 			/**
 			 * 在会话档案提交前交付本轮完整结果
 			 * @param record 本轮新增消息及其摘要边界

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 
 import { traceTurn } from "../../laminar.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../../types.js";
+import { ContextWindowError } from "../context/contextWindow.js";
 import { type IHistoryCommit, SessionHistory } from "../context/sessionHistory.js";
 import {
 	ExecutionSession, type IExecutionSessionOptions, type IHostApproval, type THostApprover,
@@ -16,11 +17,13 @@ import {
 	findProjectInstructionsPath, type IProjectInstructions, readProjectInstructions,
 } from "../system/projectInstructions.js";
 import { type ITurnBudgetSnapshot, TurnBudget } from "../turnBudget.js";
-import type { IVerificationSource } from "./events.js";
+import type { ISessionPreferences, IVerificationSource } from "./events.js";
 import type { IFileReferenceInput } from "./fileReferences.js";
+import type { IPlanAnswer, IPlanProposal, IPlanQuestion, IPlanState, TPlanOutcome } from "./plan.js";
 import { type ISessionRecovery, recoveryContext, SessionRecords } from "./recovery.js";
 import { type ISessionReview, rerunRequest, sessionReview } from "./review.js";
 import type { ISessionJournal, ISessionWorkspace, TSessionEventData } from "./store.js";
+import { readSessionWorkspace } from "./workspace.js";
 
 interface IActiveTurn {
 	/** 轮次在日志中的稳定身份 */
@@ -29,6 +32,8 @@ interface IActiveTurn {
 	readonly lifetime: AbortController;
 	/** 只有模型轮次计入模型请求和活动时间 */
 	readonly budget?: TurnBudget;
+	/** 本轮开始时处于只读规划模式 */
+	readonly planning?: boolean;
 	/** 已经越过执行边界的重跑由操作记录提供结果 */
 	verificationRecorded?: boolean;
 	/** 成功轮次的完整结果已经持久化，晚到的取消不再更改该结果 */
@@ -40,6 +45,10 @@ export interface IPreparedReferencedTurn {
 	readonly input: IFileReferenceInput;
 	/** 与预算预检一致的本轮规则快照 */
 	readonly instructions: IProjectInstructions | undefined;
+	/** 预检通过的模型配置快照 */
+	readonly config: IOpenAIConfig;
+	/** 预检时生效的操作模式 */
+	readonly planning: boolean;
 }
 
 export type TRuntimeEvent = {
@@ -78,17 +87,23 @@ export type TRuntimeEvent = {
 } | {
 	/** 本轮结束，等待界面定稿 */
 	readonly type: "turn.finished";
+	/** 匹配提交时冻结的草稿及运行时视图 */
+	readonly id: string;
 	/** 用于区分失败和取消 */
 	readonly status: "completed" | "failed" | "cancelled";
 	/** 最终答复或诊断 */
 	readonly text: string;
+	/** 输入上下文预算不足时，让界面保留刚提交的原稿 */
+	readonly contextExceeded?: true;
 };
 
 export type TRuntimeListener = (event: TRuntimeEvent) => void;
 
 export interface ISessionRuntimeOptions extends Omit<IExecutionSessionOptions, "recordExecution"> {
 	/** 交互模型的网关配置 */
-	readonly config: IOpenAIConfig;
+	readonly config?: IOpenAIConfig;
+	/** 提交下一轮时按当前会话选择解析配置，配置错误时返回空 */
+	readonly resolveConfig?: () => IOpenAIConfig | undefined;
 	/** 正常交互使用的日志，直接调用运行时可省略 */
 	readonly journal?: ISessionJournal;
 	/** 本次打开时工作区的实际 Git 状态 */
@@ -113,6 +128,16 @@ function describeRevision(workspace: ISessionWorkspace): string {
 	return `${workspace.branch ?? "无分支"}${head === "" ? "" : ` (${head})`}`;
 }
 
+/**
+ * 确认待批准计划所绑定的执行根和 Git 引用仍是当前现场
+ * @param first 模型开始规划时记录的工作区身份
+ * @param current 批准前重新读取的工作区身份
+ */
+function sameWorkspace(first: ISessionWorkspace, current: ISessionWorkspace): boolean {
+	return first.executionRoot === current.executionRoot && first.gitRoot === current.gitRoot &&
+		first.branch === current.branch && first.head === current.head;
+}
+
 /** 独立调度模型轮次，持有执行会话、历史和持久化所有权 */
 export class SessionRuntime {
 	/** 同一会话的工具、权限和后台作业 */
@@ -121,7 +146,8 @@ export class SessionRuntime {
 	public readonly sessionId: string | undefined;
 	/** 启动时用于初始化界面的恢复快照 */
 	public readonly recovery: ISessionRecovery;
-	readonly #config: IOpenAIConfig;
+	readonly #config: IOpenAIConfig | undefined;
+	readonly #resolveConfig: (() => IOpenAIConfig | undefined) | undefined;
 	readonly #traceId: string;
 	readonly #journal: ISessionJournal | undefined;
 	readonly #history: SessionHistory = new SessionHistory();
@@ -147,6 +173,7 @@ export class SessionRuntime {
 	 */
 	public constructor(options: ISessionRuntimeOptions) {
 		this.#config = options.config;
+		this.#resolveConfig = options.resolveConfig;
 		this.#approve = options.approveHost;
 		this.#journal = options.journal;
 		this.sessionId = this.#journal?.id;
@@ -166,6 +193,7 @@ export class SessionRuntime {
 			...(options.initialScope === undefined ? {} : { initialScope: options.initialScope }),
 			...(options.backend === undefined ? {} : { backend: options.backend }),
 			approveHost: this.#approveHost.bind(this), recordExecution: this.#recordExecution.bind(this),
+			allowsMutation: this.#allowsMutation.bind(this),
 		});
 	}
 
@@ -205,6 +233,157 @@ export class SessionRuntime {
 		return this.#journal?.readOnlyReason !== undefined || this.#storageFailure !== undefined;
 	}
 
+	/** 供界面同步显示提案、待答卡和保存后的答复 */
+	public get plan(): IPlanState {
+		return this.#records.plan;
+	}
+
+	/** 上次成功保存的会话偏好 */
+	public get preferences(): ISessionPreferences {
+		const preferences: ISessionPreferences = this.#records.preferences;
+		return preferences.profile === "" ? { ...preferences, profile: undefined } : preferences;
+	}
+
+	/**
+	 * 将用户选择立即写入会话，进行中的模型轮次继续使用已冻结的配置
+	 * @param preferences 此次用户明确修改的字段
+	 */
+	public updatePreferences(preferences: ISessionPreferences): void {
+		if (this.readOnly || this.#closing !== undefined) {
+			throw new Error("当前会话只能查看，无法保存会话设置。");
+		}
+
+		this.#append({ type: "session.preferences", preferences });
+		this.#emit({ type: "update" });
+	}
+
+	/** 进入只读规划前确认没有仍可产生副作用的旧作业 */
+	public enterPlan(): void {
+		this.#assertPlanIdle();
+		if (this.plan.active) {
+			return;
+		}
+
+		if (this.execution.hasActiveWork) {
+			throw new Error("请先结束仍在运行的作业，再进入 Plan。");
+		}
+
+		this.#changePlan({ active: true, revision: this.plan.revision });
+	}
+
+	/**
+	 * 保留旧提案作为历史，等待用户输入修订意见
+	 * @param version 菜单当前显示的提案版本
+	 */
+	public revisePlan(version: number): void {
+		this.#currentProposal(version);
+		this.#changePlan({ active: true, revision: version });
+	}
+
+	/** 退出当前规划，清除尚未消费的提案和问题 */
+	public exitPlan(): void {
+		this.#assertPlanIdle();
+		if (this.plan.active) {
+			this.#changePlan({ active: false, revision: this.plan.revision });
+		}
+	}
+
+	/**
+	 * 核对当前现场并直接进入用户批准的实施轮次
+	 * @param version 菜单当前显示的提案版本
+	 */
+	public async approvePlan(version: number): Promise<void> {
+		const proposal: IPlanProposal = this.#currentProposal(version);
+		const workspace: ISessionWorkspace = await readSessionWorkspace(this.execution.workspaceRoot);
+		this.#currentProposal(version);
+		if (!sameWorkspace(proposal.workspace, workspace)) {
+			this.#changePlan({ active: true, revision: version });
+			throw new Error("工作区或 Git 现场已变化，请重新规划并审阅新版本。");
+		}
+
+		await this.#startTurn(`实施已批准的计划 v${String(version)}\n\n目标\n${proposal.goal}\n\n步骤\n` +
+			`${proposal.steps.join("\n")}\n\n验收项\n${proposal.acceptance.join("\n")}`, undefined, proposal);
+	}
+
+	/**
+	 * 接收当前待答卡的答案，先保存再允许下一轮使用它
+	 * @param id 待答卡的稳定编号
+	 * @param answer 用户填写或选择的文字，省略表示取消提问
+	 */
+	public async answerPlanQuestion(id: string, answer?: string): Promise<void> {
+		this.#assertPlanIdle();
+		if (this.plan.question?.id !== id) {
+			throw new Error("问题已回答、取消或更换，请使用当前待答卡。");
+		}
+
+		const text: string | undefined = answer?.trim();
+		if (text !== undefined && (text === "" || text.length > 4_096)) {
+			throw new Error("答案需包含 1 至 4096 个字符。");
+		}
+
+		this.#changePlan({ active: true, revision: this.plan.revision,
+			...(text === undefined ? {} : { answer: { questionId: id, text } }) });
+		if (text !== undefined) {
+			await this.continuePlanAnswer();
+		}
+	}
+
+	/** 从用户已保存的答案继续规划，适用于回复后退出或请求失败 */
+	public async continuePlanAnswer(): Promise<void> {
+		this.#assertPlanIdle();
+		const answer: IPlanAnswer | undefined = this.plan.answer;
+		if (answer === undefined) {
+			throw new Error("当前没有可继续的已保存答案。");
+		}
+
+		await this.#startTurn(answer.text);
+	}
+
+	/** 对有副作用的直接执行入口和模型工具应用同一个模式约束 */
+	#allowsMutation(): boolean {
+		return !this.plan.active && !this.readOnly;
+	}
+
+	/** 只在没有活动轮次和关闭动作时更改规划状态 */
+	#assertPlanIdle(): void {
+		if (this.busy || this.readOnly || this.#closing !== undefined) {
+			throw new Error("请在空闲且可写的会话中更改 Plan。");
+		}
+	}
+
+	/**
+	 * 确认 UI 动作仍属于可批准或修订的提案
+	 * @param version 界面读到的计划版本
+	 */
+	#currentProposal(version: number): IPlanProposal {
+		this.#assertPlanIdle();
+		const proposal: IPlanProposal | undefined = this.plan.proposal;
+		if (!this.plan.active || proposal?.version !== version) {
+			throw new Error("该计划已失效，请使用当前版本。");
+		}
+
+		return proposal;
+	}
+
+	/**
+	 * 先保留可恢复的规划状态，再通知界面
+	 * @param plan 用户动作产生的新状态
+	 */
+	#changePlan(plan: IPlanState): void {
+		this.#append({ type: "plan.changed", plan });
+		this.#emit({ type: "update" });
+	}
+
+	/** 为新轮次获取独立快照，配置失效时保留会话和草稿 */
+	#modelConfig(): IOpenAIConfig {
+		const config: IOpenAIConfig | undefined = this.#resolveConfig === undefined ? this.#config : this.#resolveConfig();
+		if (config === undefined) {
+			throw new Error("当前模型配置不可用，请用 /settings 查看原因，或用 /model 选择其他配置。");
+		}
+
+		return { ...config };
+	}
+
 	/**
 	 * 订阅传给显示层的事实与流式更新
 	 * @param listener 消费一次运行时事件的视图监听器
@@ -227,11 +406,14 @@ export class SessionRuntime {
 	public async prepareReferencedTurn(
 		input: IFileReferenceInput, signal?: AbortSignal,
 	): Promise<IPreparedReferencedTurn> {
+		const config: IOpenAIConfig = this.#modelConfig();
+		const planning: boolean = this.plan.active;
 		const instructions: IProjectInstructions | undefined =
 			await readProjectInstructions(this.execution.workspaceRoot, signal);
-		await checkInteractiveInput(this.#config, this.#modelInput(input.input), instructions, this.execution);
+		await checkInteractiveInput(config, this.#modelInput(input.input), instructions, this.execution,
+			planning ? this.execution.workspaceRoot : undefined);
 		signal?.throwIfAborted();
-		return { input, instructions };
+		return { input, instructions, config, planning };
 	}
 
 	/**
@@ -244,20 +426,50 @@ export class SessionRuntime {
 			return;
 		}
 
+		if (this.plan.question !== undefined || this.plan.answer !== undefined) {
+			throw new Error("请先回答、继续或取消当前 Plan 提问。");
+		}
+
+		if (this.plan.proposal !== undefined) {
+			throw new Error("请先在 Plan 菜单中批准、修订或退出当前计划。");
+		}
+
+		await this.#startTurn(prompt, prepared);
+	}
+
+	/**
+	 * 保存轮次与批准状态，再使用固定的模型快照调度
+	 * @param prompt 用户原文或明确批准的计划正文
+	 * @param prepared 与模型快照一致的引用材料
+	 * @param approvedPlan 此轮原子消费的提案
+	 */
+	async #startTurn(prompt: string, prepared?: IPreparedReferencedTurn, approvedPlan?: IPlanProposal): Promise<void> {
+		const planning: boolean = this.plan.active && approvedPlan === undefined;
+		if (prepared !== undefined && prepared.planning !== planning) {
+			throw new Error("操作模式已变更，请重新发送以核对文件引用。");
+		}
+
+		const config: IOpenAIConfig = prepared?.config ?? this.#modelConfig();
 		const budget: TurnBudget = new TurnBudget();
-		const turn: IActiveTurn = { id: randomUUID(), lifetime: new AbortController(), budget };
+		const turn: IActiveTurn = { id: randomUUID(), lifetime: new AbortController(), budget, planning };
+		const references: IFileReferenceInput["references"] | undefined = prepared?.input.references;
 		try {
 			this.#append({ type: "turn.started", turnId: turn.id, prompt,
-				...(prepared === undefined ? {} : { references: prepared.input.references }) });
-		} catch {
+				...(references === undefined || references.length === 0 ? {} : { references }),
+				...(approvedPlan === undefined ? {} : { approvedPlan }) });
+		} catch (error) {
 			budget.finish();
+			if (approvedPlan !== undefined || this.plan.answer !== undefined) {
+				throw error;
+			}
+
 			return;
 		}
 
 		this.#active = turn;
 		this.#rules = "正在读取";
 		this.#checkingRules = undefined;
-		const task: Promise<void> = this.#scope.run(turn, this.#runTurn.bind(this, turn, budget, prompt, prepared));
+		const task: Promise<void> = this.#scope.run(turn, this.#runTurn.bind(this, turn, budget, prompt, config, prepared));
 		this.#activeTask = task;
 		this.#emit({ type: "turn.started", id: turn.id, prompt });
 		try {
@@ -275,6 +487,10 @@ export class SessionRuntime {
 	 * @param source 用户确认要重跑的既有运行
 	 */
 	public async rerunVerification(source: IVerificationSource): Promise<void> {
+		if (this.plan.active) {
+			throw new Error("Plan 模式只允许查看验证记录。");
+		}
+
 		if (this.busy || this.readOnly || this.#closing !== undefined) {
 			throw new Error("当前会话无法重跑验证，请在空闲且可写时重试。");
 		}
@@ -432,7 +648,7 @@ export class SessionRuntime {
 	 */
 	async #approveHost(request: IHostApproval, signal: AbortSignal): ReturnType<THostApprover> {
 		const turn: IActiveTurn | undefined = this.#scope.getStore();
-		if (turn === undefined || turn !== this.#active || this.#approve === undefined ||
+		if (this.plan.active || turn === undefined || turn !== this.#active || this.#approve === undefined ||
 			request.toolCallId === undefined) {
 			return "deny";
 		}
@@ -542,15 +758,20 @@ export class SessionRuntime {
 	 * @param turn 当前模型轮次
 	 * @param budget 此轮共用的模型与活动时间预算
 	 * @param prompt 用户输入的原文
+	 * @param config 本轮固定的模型网关配置
 	 * @param prepared 已核对的引用和规则快照
 	 */
 	async #runTurn(
-		turn: IActiveTurn, budget: TurnBudget, prompt: string, prepared: IPreparedReferencedTurn | undefined,
+		turn: IActiveTurn, budget: TurnBudget, prompt: string, config: IOpenAIConfig,
+		prepared: IPreparedReferencedTurn | undefined,
 	): Promise<void> {
 		const signal: AbortSignal = AbortSignal.any([turn.lifetime.signal, budget.signal]);
 		let status: Extract<TRuntimeEvent, { type: "turn.finished" }>["status"] = "completed";
+		let contextExceeded: true | undefined;
 		let text: string;
 		try {
+			const workspace: ISessionWorkspace | undefined = turn.planning === true
+				? await readSessionWorkspace(this.execution.workspaceRoot, signal) : undefined;
 			const instructions: IProjectInstructions | undefined = prepared === undefined
 				? await readProjectInstructions(this.execution.workspaceRoot, signal) : prepared.instructions;
 			signal.throwIfAborted();
@@ -559,7 +780,7 @@ export class SessionRuntime {
 
 			/** 将已固定的指令、历史和恢复材料交给模型 */
 			const run: () => Promise<IRunResult> = (): Promise<IRunResult> =>
-				this.#request(turn, budget, prepared?.input.input ?? prompt, instructions);
+				this.#request(turn, budget, prepared?.input.input ?? prompt, instructions, config, workspace);
 			const result: IRunResult = await traceTurn(this.#traceId, run);
 			this.#usage = result.usage;
 			this.#recoveredInput = undefined;
@@ -571,12 +792,13 @@ export class SessionRuntime {
 				this.#recoveredInput = undefined;
 				text = turn.completed.text;
 			} else {
-				({ status, text } = this.#failTurn(turn, budget, error));
+				({ status, text, contextExceeded } = this.#failTurn(turn, budget, error));
 			}
 		}
 
 		this.#active = undefined;
-		this.#emit({ type: "turn.finished", status, text });
+		this.#emit({ type: "turn.finished", id: turn.id, status, text,
+			...(contextExceeded === true ? { contextExceeded } : {}) });
 	}
 
 	/**
@@ -587,7 +809,7 @@ export class SessionRuntime {
 	 */
 	#failTurn(
 		turn: IActiveTurn, budget: TurnBudget, error: unknown,
-	): Pick<Extract<TRuntimeEvent, { type: "turn.finished" }>, "status" | "text"> {
+	): Pick<Extract<TRuntimeEvent, { type: "turn.finished" }>, "status" | "text" | "contextExceeded"> {
 		const cancelled: boolean = turn.lifetime.signal.aborted;
 		if (this.#rules === "正在读取") {
 			this.#rules = cancelled ? "读取已取消" : "读取失败";
@@ -611,7 +833,7 @@ export class SessionRuntime {
 			this.#recoveredInput = recoveryContext(this.#records.snapshot());
 		}
 
-		return { status, text };
+		return { status, text, ...(error instanceof ContextWindowError ? { contextExceeded: true } : {}) };
 	}
 
 	/**
@@ -623,14 +845,41 @@ export class SessionRuntime {
 	}
 
 	/**
+	 * 将模型结果转换为与完整消息组一并保存的规划状态
+	 * @param workspace 此轮探索时已经冻结的工作区身份
+	 * @param outcome 首个有效的提问或提案，未调用协作工具时省略
+	 */
+	#completedPlan(workspace: ISessionWorkspace | undefined, outcome: TPlanOutcome | undefined): IPlanState | undefined {
+		if (workspace === undefined) {
+			return undefined;
+		}
+
+		const revision: number = this.plan.revision;
+		if (outcome?.kind === "proposal") {
+			const version: number = revision + 1;
+			return { active: true, revision: version, proposal: { ...outcome.details, version, workspace } };
+		}
+
+		if (outcome?.kind === "question") {
+			const question: IPlanQuestion = { ...outcome.question, id: randomUUID() };
+			return { active: true, revision, question };
+		}
+
+		return this.plan.answer === undefined ? undefined : { active: true, revision };
+	}
+
+	/**
 	 * 连接单个模型轮次的实时事件与持久化提交
 	 * @param turn 运行时持有的轮次
 	 * @param budget 主模型和摘要请求共用的预算
 	 * @param prompt 实际发送的新消息与引用
 	 * @param instructions 在轮次开始时冻结的项目规则
+	 * @param config 此轮使用的模型和工具凭据
+	 * @param workspace 当前规划身份，普通执行轮省略
 	 */
 	#request(
 		turn: IActiveTurn, budget: TurnBudget, prompt: string, instructions: IProjectInstructions | undefined,
+		config: IOpenAIConfig, workspace: ISessionWorkspace | undefined,
 	): Promise<IRunResult> {
 		/**
 		 * 只在当前轮次仍有效时推送模型增量
@@ -660,16 +909,18 @@ export class SessionRuntime {
 		const beforeCommit: (history: IHistoryCommit, result: IRunResult) => void = (
 			history: IHistoryCommit, result: IRunResult,
 		): void => {
+			const plan: IPlanState | undefined = this.#completedPlan(workspace, result.planOutcome);
 			this.#append({
 				type: "turn.finished", turnId: turn.id, status: "completed", text: result.text, history, usage: result.usage,
-				budget: budget.finish(),
+				budget: budget.finish(), ...(plan === undefined ? {} : { plan }),
 			});
 			turn.completed = result;
 		};
 
-		return runAgent(this.#config, this.#history, this.#modelInput(prompt), {
+		return runAgent(config, this.#history, this.#modelInput(prompt), {
 			onToken, onToolEvent, beforeCommit, abortSignal: turn.lifetime.signal, executionSession: this.execution, budget,
 			...(instructions === undefined ? {} : { projectInstructions: instructions }),
+			...(workspace === undefined ? {} : { planRoot: workspace.executionRoot }),
 		});
 	}
 

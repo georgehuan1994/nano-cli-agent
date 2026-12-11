@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 
+import { registerModelCredentialVariable } from "../../localEnvironment.js";
 import { ExecutionSession, type IHostApproval, type THostApprover } from "../session.js";
 import type { IExecutionBackend, IExecutionReport, TApplyPatchResult, TExecutionResult } from "../types.js";
 import type * as windowsBackend from "./backend.js";
@@ -154,15 +155,18 @@ async function drainCodeOutput(): Promise<void> {
 
 /** 验证构造本机进程环境时只交付工具所需变量 */
 function filterEnvironment(): void {
+	registerModelCredentialVariable("userdomain");
 	const env: Record<string, string> = windowsChildEnvironment("C:\\workspace", "C:\\workspace\\tmp", {
 		SystemRoot: "C:\\Windows",
 		OPENAI_API_KEY: "fixture-only", LMNR_PROJECT_API_KEY: "fixture-only", NODE_OPTIONS: "fixture-only",
+		USERDOMAIN: "profile-credential-fixture",
 	});
 	assert.equal(env["TEMP"], "C:\\workspace\\tmp");
 	assert.equal(env["TMP"], env["TEMP"]);
 	assert.match(env["PATHEXT"] ?? "", /\.EXE/u);
 	assert.equal(env["OPENAI_API_KEY"], undefined);
 	assert.equal(env["LMNR_PROJECT_API_KEY"], undefined);
+	assert.equal(env["USERDOMAIN"], undefined);
 	assert.equal(env["NODE_OPTIONS"], undefined);
 }
 

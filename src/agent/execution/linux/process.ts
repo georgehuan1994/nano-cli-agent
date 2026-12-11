@@ -5,6 +5,7 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
+import { localChildEnvironment } from "../../localEnvironment.js";
 import type {
 	IExecutionFailure, ILaunchRequest, IRunningProcess, TBackendExit, TBackendStart, TOutputChannel,
 } from "../types.js";
@@ -66,16 +67,17 @@ export function linuxExecutionUnavailable(): string | undefined {
  * @param root 当前工作区，用于排除其中的可执行入口
  */
 export function linuxChildEnvironment(root: string): Record<string, string> {
+	const source: NodeJS.ProcessEnv = localChildEnvironment();
 	const environment: Record<string, string> = {};
 	for (const key of environmentKeys) {
-		const value: string | undefined = process.env[key];
+		const value: string | undefined = source[key];
 		if (value !== undefined) {
 			environment[key] = value;
 		}
 	}
 
 	const path: Set<string> = new Set([dirname(realpathSync(process.execPath)), "/usr/bin", "/bin"]);
-	for (const directory of (process.env["PATH"] ?? "").split(":")) {
+	for (const directory of (source["PATH"] ?? "").split(":")) {
 		if (!isAbsolute(directory)) {
 			continue;
 		}
@@ -120,7 +122,7 @@ export function findLinuxPython(root: string, path: string): string | undefined 
  * 拒绝将受信任程序、配置或 Linux 系统挂载变为可写的工作区
  * @param workspaceRoot 已解析的工作区根
  */
-function verifyWorkspace(workspaceRoot: string): IExecutionFailure | undefined {
+export function verifyLinuxExecutionWorkspace(workspaceRoot: string): IExecutionFailure | undefined {
 	const config: string = resolve(process.env["DOTENV_CONFIG_PATH"] ?? ".env");
 	const privateFiles: string[] = [realpathSync(launcher), realpathSync(process.execPath)];
 	if (process.env["DOTENV_CONFIG_PATH"] !== undefined) {
@@ -202,7 +204,7 @@ export async function startLinuxProcess(
 ): Promise<TBackendStart> {
 	signal.throwIfAborted();
 	if (request.scope === "workspace") {
-		const failure: IExecutionFailure | undefined = verifyWorkspace(request.workspaceRoot);
+		const failure: IExecutionFailure | undefined = verifyLinuxExecutionWorkspace(request.workspaceRoot);
 		if (failure !== undefined) {
 			return failure;
 		}

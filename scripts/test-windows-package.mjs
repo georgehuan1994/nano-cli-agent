@@ -1,10 +1,11 @@
+import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
 	constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
@@ -62,6 +63,31 @@ function checkWindowsAccount() {
 	}
 }
 
+/**
+ * 让 ZIP 的 JS 启动器在调用终端直接运行独立诊断
+ * @param node 已独立复制的安装产物 Node 运行时
+ * @param install 包含实际已安装 npm 产物的目录
+ * @param fixture 两个入口共用的临时调用目录
+ */
+function verifyZipDoctor(node, install, fixture) {
+	const launcher = join(install, "launch.mjs");
+	const workspace = join(fixture, "doctor 工作区");
+	copyFileSync(join(repo, "scripts", "windows-release", "launch.mjs"), launcher);
+	mkdirSync(workspace);
+	const env = {
+		...process.env, USERPROFILE: fixture, TEMP: fixture, TMP: fixture,
+		OPENAI_BASE_URL: "http://127.0.0.1:1/v1", OPENAI_API_KEY: "doctor-fixture-key", OPENAI_MODEL: "doctor-fixture",
+	};
+	delete env.NCA_PROFILE;
+	const result = spawnSync(node, [launcher, "-C", basename(workspace), "doctor"], {
+		cwd: fixture, env, encoding: "utf8", windowsHide: true,
+	});
+	assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+	assert.match(result.stdout, /文件读取.*doctor 工作区/u);
+	assert.match(result.stdout, /模型配置 · doctor-fixture/u);
+	assert.match(result.stdout, /已跳过.*网关连通性/u);
+}
+
 /** 在独立目录安装常规打包产物，从 pnpm 生成的命令驱动真实 Windows 终端 */
 function verifyPackage() {
 	if (process.platform !== "win32" || process.arch !== "x64") {
@@ -101,6 +127,7 @@ function verifyPackage() {
 		copyFileSync(node, isolatedNode, constants.COPYFILE_EXCL);
 		unlinkSync(node);
 		renameSync(isolatedNode, node);
+		verifyZipDoctor(node, install, fixture);
 		run(node, [
 			"--experimental-ffi", "--import", import.meta.resolve("tsx"),
 			"--test", join(repo, "src", "ui", "terminal.integration.test.ts"),

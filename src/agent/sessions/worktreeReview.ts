@@ -3,7 +3,9 @@ import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
-import { gitWorkspaceEnvironment, type ISessionWorkspace, readSessionWorkspace } from "./workspace.js";
+import {
+	findWorkspaceGit, gitWorkspaceEnvironment, type ISessionWorkspace, readSessionWorkspace,
+} from "./workspace.js";
 
 export interface IWorktreeChange {
 	/** Git 工作树内的新路径，重命名时使用目标路径 */
@@ -70,22 +72,19 @@ function gitOptions(
 	root: string, signal: AbortSignal | undefined, maxBuffer: number,
 ): ExecFileOptionsWithStringEncoding {
 	const env: NodeJS.ProcessEnv = gitWorkspaceEnvironment();
-	// 部分克隆缺少对象时要明确失败，不能触发远端请求
-	env["GIT_NO_LAZY_FETCH"] = "1";
-	env["GIT_ALLOW_PROTOCOL"] = "";
-	env["GIT_TERMINAL_PROMPT"] = "0";
 	env["LC_ALL"] = "C";
 	return { cwd: root, signal, env, timeout: 5_000, windowsHide: true, maxBuffer, encoding: "utf8" };
 }
 
 /**
  * 禁用此工作树配置中所有可能转换文件内容的外部过滤器
+ * @param git 已确认的 Git 程序绝对路径
  * @param options 本次只读 Git 查询使用的参数
  */
-async function filterOverrides(options: ExecFileOptionsWithStringEncoding): Promise<string[]> {
+async function filterOverrides(git: string, options: ExecFileOptionsWithStringEncoding): Promise<string[]> {
 	let names: string;
 	try {
-		const stdout: string = (await execGit("git", [
+		const stdout: string = (await execGit(git, [
 			...gitFlags, "config", "--includes", "--null", "--name-only", "--get-regexp",
 			"^filter[.].*[.](clean|smudge|process|required)$",
 		], options)).stdout;
@@ -157,12 +156,17 @@ export async function readWorktreeReview(executionRoot: string, signal?: AbortSi
 	}
 
 	const root: string = workspace.gitRoot;
+	const git: string | undefined = await findWorkspaceGit(root);
+	if (git === undefined) {
+		return { root, hasGit: false, changes: [] };
+	}
+
 	const options: ExecFileOptionsWithStringEncoding = gitOptions(root, signal, 8 * 1024 * 1024);
-	const safeFilters: string[] = await filterOverrides(options);
+	const safeFilters: string[] = await filterOverrides(git, options);
 	const { stdout }: {
 		/** 保留 Git 状态记录间的 NUL 分隔符 */
 		stdout: string;
-	} = await execGit("git", [
+	} = await execGit(git, [
 		...gitFlags, ...safeFilters, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty",
 		"--renames",
 	], options);
@@ -230,6 +234,7 @@ function diffSection(kind: IWorktreeDiffSection["kind"], output: string, incompl
 
 /**
  * 执行一次单文件 Git 比较，保留有界输出和可区分的错误状态
+ * @param git 已确认的 Git 程序绝对路径
  * @param options 只读子进程的目录、环境和上限
  * @param gitConfig 已禁用的过滤器配置参数
  * @param kind 暂存、工作树或未跟踪的新内容
@@ -237,11 +242,11 @@ function diffSection(kind: IWorktreeDiffSection["kind"], output: string, incompl
  * @param paths 当前 Git 条目的相对路径参数
  */
 async function readDiffSection(
-	options: ExecFileOptionsWithStringEncoding, gitConfig: readonly string[], kind: IWorktreeDiffSection["kind"],
-	flags: readonly string[], paths: readonly string[],
+	git: string, options: ExecFileOptionsWithStringEncoding, gitConfig: readonly string[],
+	kind: IWorktreeDiffSection["kind"], flags: readonly string[], paths: readonly string[],
 ): Promise<IWorktreeDiffSection> {
 	try {
-		const stdout: string = (await execGit("git", [
+		const stdout: string = (await execGit(git, [
 			...gitFlags, ...gitConfig, "diff", ...diffFlags, ...flags, "--", ...paths,
 		], options)).stdout;
 		return diffSection(kind, stdout, false);
@@ -292,11 +297,16 @@ export async function readWorktreeDiff(
 		return [{ kind: "unstaged", status: "conflict", lines: [] }];
 	}
 
+	const git: string | undefined = await findWorkspaceGit(root);
+	if (git === undefined) {
+		throw new Error("PATH 上找不到工作区以外的 Git。");
+	}
+
 	const options: ExecFileOptionsWithStringEncoding = gitOptions(root, signal, diffByteLimit);
-	const safeFilters: string[] = await filterOverrides(options);
+	const safeFilters: string[] = await filterOverrides(git, options);
 	if (state === "??") {
 		await checkUntrackedFile(change.path, signal);
-		return [await readDiffSection(options, safeFilters, "untracked", ["--no-index"], ["/dev/null", path])];
+		return [await readDiffSection(git, options, safeFilters, "untracked", ["--no-index"], ["/dev/null", path])];
 	}
 
 	const sections: Promise<IWorktreeDiffSection>[] = [];
@@ -312,7 +322,7 @@ export async function readWorktreeDiff(
 			? gitPath(root, change.originalPath) : undefined;
 		const findChange: string = status === "C" ? "--find-copies" : "--find-renames";
 		const flags: readonly string[] = kind === "staged" ? ["--cached", findChange] : [findChange];
-		sections.push(readDiffSection(options, safeFilters, kind, flags,
+		sections.push(readDiffSection(git, options, safeFilters, kind, flags,
 			source === undefined ? [path] : [source, path]));
 	}
 

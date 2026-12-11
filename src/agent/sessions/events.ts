@@ -5,6 +5,7 @@ import type { ITokenUsageInfo } from "../../types.js";
 import type { IHistoryCommit, IHistoryItem } from "../context/sessionHistory.js";
 import type { IExecutionFailure, IExecutionReport } from "../execution/types.js";
 import type { ITurnBudgetSnapshot } from "../turnBudget.js";
+import { type IPlanProposal, type IPlanState, planDetailsSchema, planQuestionSchema } from "./plan.js";
 import type { ISessionWorkspace } from "./workspace.js";
 
 export interface IVerificationSource {
@@ -27,11 +28,30 @@ export interface ISessionFileReference {
 	readonly truncated: boolean;
 }
 
+export interface ISessionPreferences {
+	/** 上次显式选择的 profile 名，空字符串表示重新使用启动优先级 */
+	readonly profile?: string | undefined;
+	/** 用户为当前会话设置的标题 */
+	readonly title?: string | undefined;
+	/** 会话是否从默认列表隐藏 */
+	readonly archived?: boolean | undefined;
+}
+
 export type TSessionEventData = {
 	/** 首条事件，用于确认日志归属 */
 	readonly type: "session.created";
 	/** 创建时的执行根及 Git 状态 */
 	readonly workspace: ISessionWorkspace;
+} | {
+	/** 用户主动修改的会话级偏好 */
+	readonly type: "session.preferences";
+	/** 只包含这次变化的字段 */
+	readonly preferences: ISessionPreferences;
+} | {
+	/** 用户进入、修订、回答或退出规划时的状态变更 */
+	readonly type: "plan.changed";
+	/** 变更后可完整恢复的规划状态 */
+	readonly plan: IPlanState;
 } | {
 	/** 在第一个模型请求之前写入用户的原始输入 */
 	readonly type: "turn.started";
@@ -43,6 +63,8 @@ export type TSessionEventData = {
 	readonly rerunOf?: IVerificationSource | undefined;
 	/** 已核对并实际附加到此请求的文件来源 */
 	readonly references?: readonly ISessionFileReference[] | undefined;
+	/** 用户明确选择实施的当前版本，和实施轮原子写入 */
+	readonly approvedPlan?: IPlanProposal | undefined;
 } | {
 	/** 在允许有副作用的工具执行前写入的意图 */
 	readonly type: "operation.started";
@@ -89,11 +111,13 @@ export type TSessionEventData = {
 	readonly budget?: ITurnBudgetSnapshot | undefined;
 	/** 重跑未到达后端记录边界时的实际失败 */
 	readonly rerunFailure?: IExecutionFailure | undefined;
+	/** 规划轮的提案或待答卡，与模型历史原子写入 */
+	readonly plan?: IPlanState | undefined;
 };
 
 export interface ISessionEvent {
 	/** JSONL 事件格式版本 */
-	readonly version: 1 | 2;
+	readonly version: 1 | 2 | 3;
 	/** 事件所属的稳定会话编号 */
 	readonly sessionId: string;
 	/** 从 1 开始连续递增的单会话序号 */
@@ -141,7 +165,7 @@ export class SessionEventOrder {
 	 * @param data 已验证结构的业务事件
 	 */
 	public record(data: TSessionEventData): void {
-		if (data.type === "session.created") {
+		if (data.type === "session.created" || data.type === "session.preferences" || data.type === "plan.changed") {
 			return;
 		}
 
@@ -152,7 +176,7 @@ export class SessionEventOrder {
 			}
 
 			const source: IVerificationSource | undefined = data.rerunOf;
-			if (source !== undefined && (data.references !== undefined ||
+			if (source !== undefined && (data.references !== undefined || data.approvedPlan !== undefined ||
 				this.#turns.get(source.turnId)?.operations.has(source.operationId) !== true)) {
 				throw new Error("重新验证缺少原操作或包含模型输入引用。");
 			}
@@ -166,7 +190,8 @@ export class SessionEventOrder {
 		}
 
 		if (data.type === "turn.finished") {
-			const mismatched: boolean = turn.verification ? data.history !== undefined || data.budget !== undefined :
+			const mismatched: boolean = turn.verification
+				? data.history !== undefined || data.budget !== undefined || data.plan !== undefined :
 				data.rerunFailure !== undefined || (data.status === "completed" && (data.history?.entries.length ?? 0) === 0);
 			if (turn.finished || mismatched) {
 				throw new Error("会话日志包含重复终态或不匹配的轮次结果。");
@@ -299,12 +324,27 @@ const failureSchema: z.ZodType<IExecutionFailure> = z.strictObject({
 const workspaceSchema: z.ZodType<ISessionWorkspace> = z.strictObject({
 	executionRoot: idSchema, gitRoot: idSchema.optional(), branch: idSchema.optional(), head: idSchema.optional(),
 });
+const preferencesSchema: z.ZodType<ISessionPreferences> = z.strictObject({
+	profile: z.string().optional(), title: z.string().trim().min(1).optional(),
+	archived: z.boolean().optional(),
+});
+const planProposalSchema: z.ZodType<IPlanProposal> = planDetailsSchema.extend({
+	version: z.int().positive(), workspace: workspaceSchema,
+});
+const planStateSchema: z.ZodType<IPlanState> = z.strictObject({
+	active: z.boolean(), revision: countSchema, proposal: planProposalSchema.optional(),
+	question: planQuestionSchema.extend({ id: idSchema }).optional(),
+	answer: z.strictObject({ questionId: idSchema, text: z.string().trim().min(1).max(4_096) }).optional(),
+});
 
 const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("type", [
 	z.strictObject({ type: z.literal("session.created"), workspace: workspaceSchema }),
+	z.strictObject({ type: z.literal("session.preferences"), preferences: preferencesSchema }),
+	z.strictObject({ type: z.literal("plan.changed"), plan: planStateSchema }),
 	z.strictObject({
 		type: z.literal("turn.started"), turnId: idSchema, prompt: z.string(),
 		rerunOf: z.strictObject(operationIds).optional(), references: z.array(fileReferenceSchema).optional(),
+		approvedPlan: planProposalSchema.optional(),
 	}),
 	z.strictObject({ type: z.literal("operation.started"), ...operationIds, tool: idSchema, target: z.json() }),
 	z.strictObject({ type: z.literal("operation.finished"), ...operationIds, result: z.json() }),
@@ -313,11 +353,12 @@ const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("ty
 		type: z.literal("turn.finished"), turnId: idSchema, status: z.enum(["completed", "failed", "cancelled"]),
 		text: z.string(), history: historySchema.optional(), usage: usageSchema.optional(),
 		budget: budgetSchema.optional(), rerunFailure: failureSchema.optional(),
+		plan: planStateSchema.optional(),
 	}),
 ]);
 
 export const sessionEventSchema: z.ZodType<ISessionEvent> = z.strictObject({
-	version: z.literal([1, 2]), sessionId: idSchema, seq: z.int().positive(),
+	version: z.literal([1, 2, 3]), sessionId: idSchema, seq: z.int().positive(),
 	at: z.iso.datetime(), data: sessionDataSchema,
 });
 
@@ -328,6 +369,31 @@ export const sessionEventSchema: z.ZodType<ISessionEvent> = z.strictObject({
 export function needsSessionVersionTwo(data: TSessionEventData): boolean {
 	return (data.type === "turn.started" && (data.rerunOf !== undefined || data.references !== undefined)) ||
 		(data.type === "turn.finished" && (data.budget !== undefined || data.rerunFailure !== undefined));
+}
+
+/**
+ * 判断记录是否需要规划或会话偏好的版本三格式
+ * @param data 要写入或验证的事件
+ */
+export function needsSessionVersionThree(data: TSessionEventData): boolean {
+	return data.type === "session.preferences" || data.type === "plan.changed" ||
+		(data.type === "turn.started" && data.approvedPlan !== undefined) ||
+		(data.type === "turn.finished" && data.plan !== undefined);
+}
+
+/**
+ * 从有效日志前缀提取最后一次配置的各项会话偏好
+ * @param events 已通过格式检查的日志
+ */
+export function readSessionPreferences(events: readonly ISessionEvent[]): ISessionPreferences {
+	let current: ISessionPreferences = {};
+	for (const event of events) {
+		if (event.data.type === "session.preferences") {
+			current = { ...current, ...event.data.preferences };
+		}
+	}
+
+	return current;
 }
 
 /**
@@ -367,12 +433,13 @@ export class SessionFormatVersionError extends Error {
 export function parseSessionEvent(line: string): ISessionEvent {
 	const raw: unknown = JSON.parse(line);
 	if (raw instanceof Object && "version" in raw && typeof raw.version === "number"
-		&& Number.isSafeInteger(raw.version) && raw.version > 2) {
+		&& Number.isSafeInteger(raw.version) && raw.version > 3) {
 		throw new SessionFormatVersionError(raw.version, raw);
 	}
 
 	const event: ISessionEvent = sessionEventSchema.parse(raw);
-	if (event.version === 1 && needsSessionVersionTwo(event.data)) {
+	if ((event.version < 3 && needsSessionVersionThree(event.data)) ||
+		(event.version === 1 && needsSessionVersionTwo(event.data))) {
 		throw new Error("旧版会话事件含有新版轮次元数据。");
 	}
 

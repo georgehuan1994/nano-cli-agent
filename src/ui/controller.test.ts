@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -576,6 +576,52 @@ async function refreshWelcomeRevision(context: TestContext): Promise<void> {
 
 const gitAvailable: boolean = spawnSync("git", ["--version"], { stdio: "ignore", windowsHide: true }).status === 0;
 
+/** 通过纯本地 Plan 会话检查最近项目切换、归档和权限隔离 */
+async function switchRecentProject(): Promise<void> {
+	const directory: string = realpathSync.native(mkdtempSync(join(tmpdir(), "nca-recent-projects-")));
+	const alpha: string = join(directory, "alpha");
+	const beta: string = join(directory, "beta working tree");
+	mkdirSync(alpha);
+	mkdirSync(beta);
+	const store: SessionStore = new SessionStore(join(directory, "state"));
+	const first: TerminalController = new TerminalController(config, alpha, "host", undefined, store);
+	const second: TerminalController = new TerminalController(config, beta, "workspace", undefined, store);
+	try {
+		await first.submit("/plan");
+		const firstId: string | undefined = first.snapshot().sessionId;
+		assert.ok(firstId !== undefined);
+		assert.equal(existsSync(join(alpha, ".nano-cli-agent-history.jsonl")), false);
+		await second.submit("/plan");
+		const secondId: string | undefined = second.snapshot().sessionId;
+		assert.ok(secondId !== undefined);
+		await second.submit("/rename 第二个工作区");
+		await second.submit("/archive");
+		assert.equal(second.snapshot().sessionId, undefined);
+		await first.submit("/projects");
+		const choice: ITerminalState["choice"] = first.snapshot().choice;
+		assert.ok(choice);
+		const project: number = choice.options.indexOf(beta);
+		assert.notEqual(project, -1);
+		await first.choose(choice.id, project);
+		assert.equal(first.snapshot().workspaceRoot, beta);
+		assert.equal(first.snapshot().scope, "workspace");
+		assert.equal(first.snapshot().planning, false);
+		const sessions: ITerminalState["sessionPicker"] = first.snapshot().sessionPicker;
+		assert.equal(sessions?.length, 1);
+		assert.partialDeepStrictEqual(sessions[0], { id: secondId, title: "第二个工作区", archived: true });
+		await first.submit(`/resume ${firstId}`);
+		assert.match(first.snapshot().sessionNotice ?? "", /不属于当前执行根/u);
+		await first.unarchiveSession(secondId);
+		assert.notEqual(first.snapshot().sessionPicker?.[0]?.archived, true);
+		await first.submit(`/resume ${secondId}`);
+		assert.equal(first.snapshot().sessionId, secondId);
+		assert.equal(first.snapshot().planning, true);
+	} finally {
+		await Promise.all([first.close(), second.close()]);
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
 void test("ApprovalBroker 展示完整补丁并拒绝已取消或用过的审批 ID", approvalsAreBoundToCurrentRequest);
 void test("TerminalController 只执行获准的 host 工具，取消审批后恢复且不补发 PTY 输入", approveRealToolTurn);
 void test("TerminalController 按 execCommand 的退出码显示通过或失败", commandOutcomes);
@@ -583,6 +629,7 @@ void test("TerminalController 在本地处理 /permissions workspace 和 quit", 
 void test("TerminalController 的无参 /permissions 报告当前写入范围且不影响撤权命令", reportWriteScope);
 void test("TerminalController 打开后只使用 /new 和其他本地命令时不创建会话日志", leaveBlankSessionsUnwritten);
 void test("TerminalController 用 /new 与 /resume 切换持久化会话并保护双开时的只读状态", switchPersistentSessions);
+void test("TerminalController 从 /projects 切换执行根并恢复归档会话，旧 host 权限不随会话移动", switchRecentProject);
 void test("TerminalController 启动即读取 Git branch，并在 /new 后刷新分支和分离 HEAD", {
 	skip: !gitAvailable,
 }, refreshWelcomeRevision);

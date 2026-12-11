@@ -5,22 +5,27 @@ import type { THostApprover } from "../agent/execution/session.js";
 import type {
 	IExecutionBackend, IExecutionSummary, IExecutionTerminal, TExecutionResult, TTerminalEvent, TWriteScope,
 } from "../agent/execution/types.js";
+import type { IModelSelection, ModelProfiles } from "../agent/profiles.js";
 import type { TToolEvent } from "../agent/runAgent.js";
 import {
-	type IFileReferenceInput, type IFileReferencePreview, listFileReferencePaths,
+	hasFileReferences, type IFileReferenceInput, type IFileReferencePreview, listFileReferencePaths,
 	prepareFileReferences, previewFileReference,
 } from "../agent/sessions/fileReferences.js";
+import type { IPlanState } from "../agent/sessions/plan.js";
 import { type IRecordedEffect, unsettledEffect } from "../agent/sessions/recovery.js";
 import type { ISessionReview } from "../agent/sessions/review.js";
 import { type IPreparedReferencedTurn, SessionRuntime, type TRuntimeEvent } from "../agent/sessions/runtime.js";
 import {
-	type ISessionJournal, type ISessionSummary, type ISessionWorkspace, readSessionWorkspace, type SessionStore,
+	type IRecentProject, type ISessionJournal, type ISessionSummary, type ISessionWorkspace, readSessionWorkspace,
+	type SessionStore,
 } from "../agent/sessions/store.js";
+import { formatDoctorResult, runDoctor } from "../doctor.js";
 import type { TResumeRequest } from "../interactiveOptions.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { ApprovalBroker, displayText, type IApprovalView, type TApprovalDecision } from "./approvals.js";
 import { appendInputHistory, deduplicateInputHistory, readInputHistory } from "./inputHistory.js";
-import { parseTerminalCommand } from "./terminalCommands.js";
+import type { ITerminalChoice } from "./terminalChoice.js";
+import { parseTerminalCommand, type TTerminalAction } from "./terminalCommands.js";
 
 export interface ITextMessage {
 	/** 会话内用于显示和导航的唯一消息序号 */
@@ -117,6 +122,23 @@ export interface ITerminalState {
 	readonly review?: ISessionReview;
 	/** 当前正在执行本地重跑，可用轮次中断键取消 */
 	readonly reviewRunning?: boolean;
+	/** 当前会话只允许结构化只读探索 */
+	readonly planning?: boolean;
+	/** 等待产品回答或等待用户检查当前计划 */
+	readonly planBlocked?: boolean;
+	/** 配置无效时保留编辑稿，允许先通过模型命令修复 */
+	readonly modelError?: string | undefined;
+	/** 当前需要用户选择或阅读的本地面板 */
+	readonly choice?: ITerminalChoice | undefined;
+	/** 因输入超限而未完成，可恢复到编辑区的原始草稿 */
+	readonly failedDraft?: IFailedDraft | undefined;
+}
+
+interface IFailedDraft {
+	/** 发生超限的轮次，防止重复恢复 */
+	readonly turnId: string;
+	/** 用户发送前的原始编辑内容 */
+	readonly text: string;
 }
 
 interface IPreparedDraft {
@@ -126,6 +148,17 @@ interface IPreparedDraft {
 	readonly prompt: string;
 	/** 已固定文件和规则的展开内容 */
 	readonly prepared: IPreparedReferencedTurn;
+	/** 预检期间使用的模型选择和预算世代 */
+	readonly modelRevision: number;
+}
+
+type TProfileLoader = (root: string) => Promise<ModelProfiles>;
+type TCollaborationAction = Extract<TTerminalAction, "plan" | "model" | "settings" | "projects" | "rename" |
+	"archive" | "doctor">;
+
+interface ILocalChoice extends ITerminalChoice {
+	/** 用户确认所选索引时执行的本地操作 */
+	readonly pick?: (index: number) => void | Promise<void>;
 }
 
 interface IActiveView {
@@ -137,6 +170,8 @@ interface IActiveView {
 	readonly confirmed: Set<string>;
 	/** 拼接助手发来的原始文本，再整体进行终端过滤 */
 	text: string;
+	/** 来自对话编辑器的原始用户输入 */
+	readonly draft: string | undefined;
 }
 
 type TSessionDestination = "new" | "first-turn" | {
@@ -166,6 +201,34 @@ function describeWriteScope(scope: TWriteScope, jobs: readonly IExecutionSummary
 
 	const description: string = "当前写入范围为 workspace · 区外写入及交互终端等宿主操作需审批";
 	return jobs.some(isActiveHostJob) ? `${description} · /permissions workspace 回收宿主作业` : description;
+}
+
+const approvalLabels: Readonly<Record<TApprovalDecision, string>> = {
+	once: "仅本次", session: "本会话", deny: "拒绝",
+};
+
+const modelSources: Readonly<Record<IModelSelection["source"], string>> = {
+	session: "当前会话", argument: "--profile", environment: "NCA_PROFILE", project: "项目默认",
+	user: "用户默认", dotenv: ".env / 进程环境",
+};
+
+/**
+ * 整理可展示的模型元数据和来源，凭据只显示配置状态
+ * @param selection 已解析的模型选择
+ */
+function describeModel(selection: IModelSelection): string {
+	const config: IOpenAIConfig | undefined = selection.config;
+	const source: string = `${selection.name ?? ".env"} · ${modelSources[selection.source]}`;
+	if (config === undefined) {
+		return `${source}\n${selection.error ?? "缺少模型配置"}`;
+	}
+
+	return [source, ...(selection.sourcePath === undefined ? [] : [selection.sourcePath]),
+		`端点 ${config.baseURL}`, `模型 ${config.modelName}`, "能力 · 工具调用",
+		`推理档位 ${config.reasoningEffort ?? "网关默认"}`,
+		`上下文 ${config.contextWindow === undefined ? "未配置" : String(config.contextWindow)}`,
+		`模型凭据 ${selection.apiKeyEnv ?? "OPENAI_API_KEY"} · ${config.apiKey.trim() === "" ? "未配置" : "已配置"}`,
+	].join("\n");
 }
 
 /**
@@ -293,12 +356,14 @@ function recordedTool(effect: IRecordedEffect, id: number): IToolMessage {
 
 /** 将运行时的事实投影到对话、审批和终端视图 */
 export class TerminalController {
-	readonly #config: IOpenAIConfig;
-	readonly #workspaceRoot: string;
+	readonly #fixedConfig: IOpenAIConfig | undefined;
+	readonly #loadProfiles: TProfileLoader | undefined;
+	#profiles: ModelProfiles | undefined;
+	#workspaceRoot: string;
 	readonly #initialScope: TWriteScope;
 	readonly #backend: IExecutionBackend | undefined;
 	readonly #store: SessionStore | undefined;
-	readonly #approvals: ApprovalBroker;
+	#approvals: ApprovalBroker;
 	readonly #listeners: Set<() => void> = new Set();
 	readonly #effectIds: Map<string, number> = new Map();
 	readonly #preparedDrafts: WeakMap<IFileReferenceInput, IPreparedDraft> = new WeakMap();
@@ -306,7 +371,7 @@ export class TerminalController {
 	#unsubscribe: () => void;
 	#workspaceLookup: Promise<ISessionWorkspace> | undefined;
 	#gitWorkspace: ITerminalGitWorkspace | undefined;
-	#inputHistory: string[] = readInputHistory();
+	#inputHistory: string[];
 	#messages: readonly TTerminalMessage[] = [];
 	#nextId: number = 0;
 	#active: IActiveView | undefined;
@@ -314,27 +379,43 @@ export class TerminalController {
 	#sessionNotice: string | undefined;
 	#transition: Promise<void> | undefined;
 	#permissionStatus: string | typeof showWriteScope | undefined;
+	#lastRevocation: string | undefined;
+	#lastApproval: TApprovalDecision | undefined;
+	#choice: ILocalChoice | undefined;
+	#nextChoice: number = 0;
+	#dismissedPlan: string | undefined;
+	#profileOverride: string | undefined;
+	#modelRevision: number = 0;
+	#activeModel: IModelSelection | undefined;
+	#usageModel: IModelSelection | undefined;
+	#submittedDraft: string | undefined;
+	#failedDraft: IFailedDraft | undefined;
 	#terminalWrites: AbortController = new AbortController();
 	#exitRequested: boolean = false;
 	#closing: Promise<void> | undefined;
 
 	/**
 	 * 创建控制器和最多存活到终端退出的执行会话
-	 * @param config 模型网关配置
+	 * @param config 固定模型网关配置或支持工作区选择的 profile 集合
 	 * @param workspaceRoot 经 CLI 解析的实际工作区
 	 * @param initialScope 用户从 CLI 参数选择的初始权限
 	 * @param backend 当前平台提供的本地执行后端
 	 * @param store 交互入口使用的持久化会话仓库
+	 * @param loadProfiles 切换执行根时重新解析项目默认配置
 	 */
 	public constructor(
-		config: IOpenAIConfig,
+		config: IOpenAIConfig | ModelProfiles,
 		workspaceRoot: string,
 		initialScope: TWriteScope = "workspace",
 		backend?: IExecutionBackend,
 		store?: SessionStore,
+		loadProfiles?: TProfileLoader,
 	) {
-		this.#config = config;
+		this.#fixedConfig = "resolve" in config ? undefined : config;
+		this.#profiles = "resolve" in config ? config : undefined;
+		this.#loadProfiles = loadProfiles;
 		this.#workspaceRoot = workspaceRoot;
+		this.#inputHistory = readInputHistory(workspaceRoot);
 		this.#initialScope = initialScope;
 		this.#backend = backend;
 		this.#store = store;
@@ -363,6 +444,86 @@ export class TerminalController {
 		this.#notify();
 	}
 
+	/**
+	 * 关闭当前面板，Plan 的问题和草案仍可从命令或重启后返回
+	 * @param id 已显示的操作标识
+	 */
+	public dismissChoice(id: string): void {
+		if (this.#choice?.id === id) {
+			this.#choice = undefined;
+		} else if (this.#planChoice(this.#runtime.plan)?.id === id) {
+			this.#dismissedPlan = id;
+		}
+
+		this.#notify();
+	}
+
+	/**
+	 * 处理已经显示且由用户确认为当前卡片的选项
+	 * @param id 用户看到的面板标识
+	 * @param index 面板中的选项位置
+	 * @param answer 用户提交的自由文本
+	 */
+	public async choose(id: string, index: number, answer?: string): Promise<void> {
+		const local: ILocalChoice | undefined = this.#choice;
+		const runtime: SessionRuntime = this.#runtime;
+		const current: ITerminalChoice | undefined = local ?? this.#planChoice(runtime.plan);
+		if (current?.id !== id || current.options[index] === undefined || this.#isExiting() ||
+			this.#transition !== undefined || this.#approvals.active !== undefined) {
+			return;
+		}
+
+		try {
+			this.#sessionNotice = undefined;
+			if (local === undefined) {
+				await this.#choosePlan(runtime, index, answer);
+			} else {
+				this.#choice = undefined;
+				this.#notify();
+				await local.pick?.(index);
+			}
+		} catch (error) {
+			this.#reportSessionError(error);
+		}
+	}
+
+	/**
+	 * 恢复归档状态，保留选中项目和现有的日志锁规则
+	 * @param id 会话选择器中已经确认的归档会话
+	 */
+	public async unarchiveSession(id: string): Promise<void> {
+		const store: SessionStore | undefined = this.#store;
+		/**
+		 * 验证当前选择器确实包含用户选中的归档记录
+		 * @param entry 列表中可操作的会话摘要
+		 */
+		function isSelectedArchive(entry: ISessionSummary): boolean {
+			return entry.id === id && entry.archived === true;
+		}
+
+		if (store === undefined || this.#transition !== undefined || this.#isExiting() ||
+			this.#sessionPicker?.some(isSelectedArchive) !== true) {
+			return;
+		}
+
+		try {
+			if (id === this.#runtime.sessionId) {
+				this.#runtime.updatePreferences({ archived: false });
+			} else {
+				const journal: ISessionJournal = await store.open(await this.#readWorkspace(), id);
+				try {
+					journal.append({ type: "session.preferences", preferences: { archived: false } });
+				} finally {
+					await journal.close();
+				}
+			}
+
+			await this.#openPicker();
+		} catch (error) {
+			this.#reportSessionError(error);
+		}
+	}
+
 	/** 已读取的输入历史，按最近一次发送位置去重 */
 	public get inputHistory(): readonly string[] {
 		return this.#inputHistory;
@@ -372,22 +533,26 @@ export class TerminalController {
 	public snapshot(): ITerminalState {
 		const scope: TWriteScope = this.#runtime.execution.scope;
 		const jobs: readonly IExecutionSummary[] = this.#runtime.execution.listExecutions();
+		const plan: IPlanState = this.#runtime.plan;
+		const nextModel: IModelSelection = this.#modelSelection();
+		const shown: IModelSelection = this.#activeModel ?? nextModel;
+		const model: IOpenAIConfig | undefined = shown.config;
 		return {
 			messages: this.#messages,
 			liveTools: this.#active === undefined ? [] : [...this.#active.tools.values()],
 			streamingText: this.#active === undefined ? undefined : safeText(this.#active.text),
-			model: safeText(this.#config.modelName),
-			reasoningEffort: this.#config.reasoningEffort,
-			gatewayConfigured: this.#config.apiKey.trim() !== "",
-			searchAvailable: this.#config.searchApiKey !== undefined,
+			model: safeText(model?.modelName ?? "待配置"),
+			...(model === undefined ? {} : { reasoningEffort: model.reasoningEffort }),
+			gatewayConfigured: (model?.apiKey.trim() ?? "") !== "",
+			searchAvailable: this.#profiles?.hasSearch ?? model?.searchApiKey !== undefined,
 			workspaceRoot: safeText(this.#workspaceRoot),
 			gitWorkspace: this.#gitWorkspace,
 			projectInstructions: safeText(this.#runtime.projectInstructions),
 			scope,
 			executionAvailable: this.#runtime.execution.available,
 			jobs,
-			usage: this.#runtime.usage,
-			contextWindow: this.#config.contextWindow,
+			usage: this.#usageModel?.name === shown.name ? this.#runtime.usage : undefined,
+			contextWindow: model?.contextWindow,
 			approval: this.#approvals.active,
 			permissionStatus: this.#permissionStatus === showWriteScope
 				? describeWriteScope(scope, jobs) : this.#permissionStatus,
@@ -399,6 +564,11 @@ export class TerminalController {
 			sessionPicker: this.#sessionPicker,
 			review: this.#runtime.review,
 			reviewRunning: this.#runtime.reviewRunning,
+			planning: plan.active,
+			planBlocked: plan.question !== undefined || plan.answer !== undefined || plan.proposal !== undefined,
+			modelError: nextModel.error,
+			choice: this.#choice ?? this.#planChoice(plan),
+			failedDraft: this.#failedDraft,
 		};
 	}
 
@@ -436,26 +606,29 @@ export class TerminalController {
 	}
 
 	/**
-	 * 在编辑器提交前重读引用并确认实际输入预算
+	 * 在编辑器提交前重读引用或准备普通文本，核对实际输入预算
 	 * @param prompt 用户准备提交的原稿
 	 * @param signal 编辑器取消这次提交时使用的信号
 	 */
 	public async prepareFileReferences(prompt: string, signal?: AbortSignal): Promise<IFileReferenceInput | undefined> {
 		const runtime: SessionRuntime = this.#runtime;
-		const input: IFileReferenceInput | undefined = await prepareFileReferences(
-			prompt, await this.#readWorkspace(), runtime.execution, signal,
-		);
+		const modelRevision: number = this.#modelRevision;
+		const planning: boolean = runtime.plan.active;
+		const input: IFileReferenceInput | undefined = hasFileReferences(prompt)
+			? await prepareFileReferences(prompt, await this.#readWorkspace(), runtime.execution, signal)
+			: this.#modelSelection().config?.contextWindow === undefined ? undefined : { input: prompt, references: [] };
 		if (input === undefined) {
 			return undefined;
 		}
 
 		const prepared: IPreparedReferencedTurn = await runtime.prepareReferencedTurn(input, signal);
-		if (this.#runtime !== runtime || this.#transition !== undefined || runtime.busy || runtime.readOnly ||
+		if (this.#runtime !== runtime || this.#modelRevision !== modelRevision || runtime.plan.active !== planning ||
+			this.#transition !== undefined || runtime.busy || runtime.readOnly ||
 			this.#exitRequested || this.#approvals.active !== undefined) {
 			throw new Error("会话已变化，请重新发送带引用的草稿。");
 		}
 
-		this.#preparedDrafts.set(input, { runtime, prompt, prepared });
+		this.#preparedDrafts.set(input, { runtime, prompt, prepared, modelRevision });
 		return input;
 	}
 
@@ -510,6 +683,10 @@ export class TerminalController {
 						this.#permissionStatus = command.argumentsText === ""
 							? showWriteScope
 							: "可用权限命令为 /permissions workspace。";
+						if (command.argumentsText === "") {
+							this.#showPermissions();
+						}
+
 						this.#notify();
 					}
 
@@ -521,6 +698,15 @@ export class TerminalController {
 				case "resume":
 					await this.#sessionCommand(command.action, command.argumentsText.trimEnd());
 					return;
+				case "plan":
+				case "model":
+				case "settings":
+				case "projects":
+				case "rename":
+				case "archive":
+				case "doctor":
+					await this.#collaborationCommand(command.action, command.argumentsText.trim());
+					return;
 				case "help":
 				case "home":
 				case "diff":
@@ -529,23 +715,30 @@ export class TerminalController {
 			}
 		}
 
-		if (this.#runtime.busy || this.#runtime.readOnly || this.#transition !== undefined ||
-			this.#sessionPicker !== undefined) {
+		const runtime: SessionRuntime = this.#runtime;
+		const selection: IModelSelection = this.#modelSelection();
+		if (runtime.busy || runtime.readOnly || this.#transition !== undefined || this.#sessionPicker !== undefined ||
+			runtime.plan.question !== undefined || runtime.plan.answer !== undefined || runtime.plan.proposal !== undefined ||
+			selection.config === undefined) {
 			return;
 		}
 
 		const draft: IPreparedDraft | undefined = references === undefined
 			? undefined : this.#preparedDrafts.get(references);
 		if (references !== undefined) {
-			if (draft?.runtime !== this.#runtime || draft.prompt !== prompt) {
+			if (draft?.runtime !== runtime || draft.prompt !== prompt || draft.modelRevision !== this.#modelRevision) {
 				return;
 			}
 
 			this.#preparedDrafts.delete(references);
 		}
 
-		appendInputHistory(prompt);
-		this.#inputHistory = deduplicateInputHistory([...this.#inputHistory, prompt]);
+		// Plan 的工作区不会产生输入历史文件，原稿由会话日志保存
+		if (!runtime.plan.active) {
+			appendInputHistory(prompt, this.#workspaceRoot);
+			this.#inputHistory = deduplicateInputHistory([...this.#inputHistory, prompt]);
+		}
+
 		if (this.#store !== undefined && this.#runtime.sessionId === undefined) {
 			try {
 				await this.#switchSession("first-turn", this.#runtime.execution.scope);
@@ -559,7 +752,14 @@ export class TerminalController {
 			}
 		}
 
-		await this.#runtime.startTurn(prompt, draft?.prepared);
+		try {
+			this.#submittedDraft = prompt;
+			await this.#runtime.startTurn(prompt, draft?.prepared);
+		} catch (error) {
+			this.#reportSessionError(error);
+		} finally {
+			this.#submittedDraft = undefined;
+		}
 	}
 
 	/** 取消当前模型轮次及其尚未交付的工具和审批 */
@@ -573,7 +773,13 @@ export class TerminalController {
 	 * @param decision 真实用户选择的权限
 	 */
 	public decideApproval(id: string, decision: TApprovalDecision): boolean {
-		return !this.#exitRequested && this.#approvals.decide(id, decision);
+		if (this.#exitRequested || !this.#approvals.decide(id, decision)) {
+			return false;
+		}
+
+		this.#lastApproval = decision;
+		this.#notify();
+		return true;
 	}
 
 	/** 失效宿主权限后等待作业管理器回收宿主进程树 */
@@ -594,6 +800,10 @@ export class TerminalController {
 			this.#permissionStatus = "当前写入范围为 workspace，部分宿主作业回收失败。";
 		}
 
+		if (typeof this.#permissionStatus === "string") {
+			this.#lastRevocation = this.#permissionStatus;
+		}
+
 		this.#notify();
 	}
 
@@ -603,7 +813,8 @@ export class TerminalController {
 	 * @param listener 原始 PTY 数据和关闭事件的接收者
 	 */
 	public attachTerminal(sessionId: string, listener: (event: TTerminalEvent) => void): IExecutionTerminal | undefined {
-		if (this.#exitRequested || this.#approvals.active !== undefined || this.#transition !== undefined) {
+		if (this.#exitRequested || this.#approvals.active !== undefined || this.#transition !== undefined ||
+			this.#runtime.plan.active) {
 			return undefined;
 		}
 
@@ -619,7 +830,7 @@ export class TerminalController {
 		 */
 		const write: IExecutionTerminal["write"] = (chars: string | Uint8Array, lifetime?: AbortSignal): Promise<void> => {
 			const current: AbortSignal = this.#terminalWrites.signal;
-			if (current.aborted) {
+			if (current.aborted || this.#runtime.plan.active) {
 				return Promise.resolve();
 			}
 
@@ -686,6 +897,389 @@ export class TerminalController {
 		this.#notify();
 	}
 
+	/** 解析本轮启动时应使用的 profile，旧调用者仍可传入固定配置 */
+	#modelSelection(): IModelSelection {
+		const name: string | undefined = this.#runtime.preferences.profile ?? this.#profileOverride;
+		return this.#profiles?.resolve(name) ?? {
+			source: "dotenv", ...(this.#fixedConfig === undefined ? {} : { config: this.#fixedConfig }),
+		};
+	}
+
+	/**
+	 * 打开只读本地面板，保留对话输入状态
+	 * @param title 面板名称
+	 * @param text 供终端分页展示的正文
+	 */
+	#showInformation(title: string, text: string): void {
+		this.#choice = { id: `local-${String(this.#nextChoice++)}`, title, text, options: ["返回"] };
+		this.#notify();
+	}
+
+	/** 展示当前模式、授权历史以及可撤销的宿主作业 */
+	#showPermissions(): void {
+		const jobs: readonly IExecutionSummary[] = this.#runtime.execution.listExecutions();
+		let activeHost: number = 0;
+		for (const job of jobs) {
+			if (isActiveHostJob(job)) {
+				activeHost++;
+			}
+		}
+
+		this.#showInformation("执行权限", [
+			`模式 ${this.#runtime.plan.active ? "Plan（只读）" : "执行"}`,
+			describeWriteScope(this.#runtime.execution.scope, jobs),
+			`最近审批 ${this.#lastApproval === undefined ? "无" : approvalLabels[this.#lastApproval]}`,
+			`活动宿主作业 ${String(activeHost)}`,
+			...(this.#lastRevocation === undefined ? [] : [this.#lastRevocation]),
+		].join("\n"));
+	}
+
+	/**
+	 * 将可恢复的 Plan 状态映射到当前应显示的问答或审阅卡
+	 * @param plan 当前会话的计划状态
+	 */
+	#planChoice(plan: IPlanState): ITerminalChoice | undefined {
+		if (!plan.active || this.#runtime.busy || this.#runtime.readOnly || this.#sessionPicker !== undefined) {
+			return undefined;
+		}
+
+		let choice: ITerminalChoice | undefined;
+		if (plan.question !== undefined) {
+			choice = {
+				id: `question-${plan.question.id}`, title: "Plan · 等待回答", text: plan.question.prompt,
+				options: [...plan.question.options, "自由输入", "取消问题"], freeTextIndex: plan.question.options.length,
+			};
+		} else if (plan.answer !== undefined) {
+			choice = {
+				id: `answer-${plan.answer.questionId}`, title: "Plan · 回答已保存", text: plan.answer.text,
+				options: ["继续规划"],
+			};
+		} else if (plan.proposal !== undefined) {
+			const { version, goal, steps, acceptance }: NonNullable<IPlanState["proposal"]> = plan.proposal;
+			const text: string = [goal, "", "步骤", ...steps, "", "验收", ...acceptance].join("\n");
+			choice = {
+				id: `proposal-${String(version)}`, title: `Plan · 版本 ${String(version)}`, text,
+				options: ["修订", "批准并实施", "退出 Plan"],
+			};
+		}
+
+		return choice?.id === this.#dismissedPlan ? undefined : choice;
+	}
+
+	/**
+	 * 处理用户针对当前 Plan 卡片作出的决定
+	 * @param runtime 生成本卡片的运行时
+	 * @param index 当前卡片的选项位置
+	 * @param answer 自由输入项中提交的回答
+	 */
+	async #choosePlan(runtime: SessionRuntime, index: number, answer: string | undefined): Promise<void> {
+		const plan: IPlanState = runtime.plan;
+		if (plan.question !== undefined) {
+			const freeText: number = plan.question.options.length;
+			const value: string | undefined = index === freeText ? answer : plan.question.options[index];
+			if (index !== freeText || (value?.trim() ?? "") !== "") {
+				await runtime.answerPlanQuestion(plan.question.id, value);
+			}
+		} else if (plan.answer !== undefined) {
+			await runtime.continuePlanAnswer();
+		} else if (plan.proposal !== undefined) {
+			if (index === 0) {
+				runtime.revisePlan(plan.proposal.version);
+			} else if (index === 1) {
+				await runtime.approvePlan(plan.proposal.version);
+			} else {
+				runtime.exitPlan();
+			}
+		}
+	}
+
+	/**
+	 * 分发本地协作命令，将验证失败显示在当前会话
+	 * @param action 指令表中声明的协作入口
+	 * @param argument 用户提供的原始参数去除外侧空白后的值
+	 */
+	async #collaborationCommand(action: TCollaborationAction, argument: string): Promise<void> {
+		if (this.#transition !== undefined) {
+			return;
+		}
+
+		this.#sessionNotice = undefined;
+		try {
+			switch (action) {
+				case "plan":
+					await this.#planCommand(argument);
+					break;
+				case "model":
+					if (argument === "") {
+						this.#openModels();
+					} else {
+						this.#selectModel(argument);
+					}
+
+					break;
+				case "settings":
+					this.#showSettings();
+					break;
+				case "projects":
+					await this.#openProjects();
+					break;
+				case "rename":
+				case "archive":
+					await this.#sessionPreferences(action, argument);
+					break;
+				case "doctor":
+					await this.#diagnose(argument);
+					break;
+			}
+		} catch (error) {
+			this.#reportSessionError(error);
+		}
+	}
+
+	/**
+	 * 创建可恢复的规划状态，已有计划时返回其审阅面板
+	 * @param argument 可选的退出操作
+	 */
+	async #planCommand(argument: string): Promise<void> {
+		if (argument !== "" && argument !== "exit") {
+			throw new Error("用法：/plan 或 /plan exit。");
+		}
+
+		if (argument === "exit") {
+			this.#runtime.exitPlan();
+			return;
+		}
+
+		if (!this.#runtime.plan.active) {
+			if (this.#store !== undefined && this.#runtime.sessionId === undefined) {
+				await this.#switchSession("first-turn", this.#runtime.execution.scope);
+			}
+
+			if (this.#isExiting()) {
+				return;
+			}
+
+			this.#runtime.enterPlan();
+		}
+
+		this.#choice = undefined;
+		this.#dismissedPlan = undefined;
+		this.#sessionPicker = undefined;
+		this.#notify();
+	}
+
+	/** 打开用户配置中的命名模型列表 */
+	#openModels(): void {
+		const names: readonly string[] = this.#profiles?.list() ?? [];
+		const hasOverride: boolean = this.#runtime.preferences.profile !== undefined || this.#profileOverride !== undefined;
+		if (names.length === 0 && !hasOverride) {
+			this.#showInformation("模型 profile", "尚未配置命名 profile。用 /settings 查看当前来源。");
+			return;
+		}
+
+		/**
+		 * 把选中的已配置名称交给正常模型切换入口
+		 * @param index 用户选择的列表位置
+		 */
+		function pick(this: TerminalController, index: number): void {
+			const name: string | undefined = names[index];
+			if (name !== undefined) {
+				this.#selectModel(name);
+			} else if (hasOverride) {
+				this.#setModelOverride(undefined);
+			}
+		}
+
+		this.#choice = {
+			id: `local-${String(this.#nextChoice++)}`, title: "模型 profile", pick: pick.bind(this),
+			options: hasOverride ? [...names, "使用启动配置"] : names,
+		};
+		this.#notify();
+	}
+
+	/**
+	 * 保存下一轮的显式选择，空白会话延迟到首轮落盘
+	 * @param name 用户配置中的 profile 名称
+	 */
+	#selectModel(name: string): void {
+		const selected: IModelSelection | undefined = this.#profiles?.select(name);
+		if (selected?.config === undefined) {
+			throw new Error(selected?.error ?? "未配置可供选择的模型 profile。");
+		}
+
+		this.#setModelOverride(name);
+	}
+
+	/**
+	 * 按同一条会话偏好路径记录下一轮模型或恢复启动选择
+	 * @param name 显式选择的名称，省略时按启动优先级解析
+	 */
+	#setModelOverride(name: string | undefined): void {
+		if (this.#runtime.sessionId === undefined) {
+			this.#profileOverride = name;
+		} else {
+			this.#runtime.updatePreferences({ profile: name ?? "" });
+		}
+
+		this.#modelRevision++;
+		this.#sessionNotice = name === undefined ? "下一轮将按启动配置选择模型。" : `模型 profile ${name} 将用于下一轮。`;
+		this.#notify();
+	}
+
+	/** 显示当前或待生效模型及独立搜索配置状态 */
+	#showSettings(): void {
+		const next: IModelSelection = this.#modelSelection();
+		const active: IModelSelection | undefined = this.#activeModel;
+		const details: string[] = ["生效配置", describeModel(active ?? next)];
+		if (active !== undefined && active.name !== next.name) {
+			details.push("", "下一轮", describeModel(next));
+		}
+
+		const search: boolean = this.#profiles?.hasSearch ?? next.config?.searchApiKey !== undefined;
+		details.push("", `网页搜索 ${search ? "已配置" : "未配置（DEEPSEEK_SEARCH_API_KEY）"}`);
+		this.#showInformation("设置", details.join("\n"));
+	}
+
+	/** 从会话存储汇总最近执行根并打开选择器 */
+	async #openProjects(): Promise<void> {
+		const runtime: SessionRuntime = this.#runtime;
+		const projects: readonly IRecentProject[] = await this.#store?.recentProjects() ?? [];
+		if (runtime !== this.#runtime || this.#transition !== undefined || this.#isExiting()) {
+			return;
+		}
+
+		if (projects.length === 0) {
+			this.#showInformation("最近项目", "发送第一条消息或进入 Plan 后，项目会出现在这里。");
+			return;
+		}
+
+		/**
+		 * 在开始切换前确认项目仍对应当前面板中的选择
+		 * @param index 用户明确选择的项目位置
+		 */
+		async function pick(this: TerminalController, index: number): Promise<void> {
+			const project: IRecentProject | undefined = projects[index];
+			if (project !== undefined) {
+				await this.#switchProject(project);
+			}
+		}
+
+		/**
+		 * 显示项目的真实执行根以区分同名 checkout
+		 * @param project 来自会话日志的项目记录
+		 */
+		function projectPath(project: IRecentProject): string {
+			return project.executionRoot;
+		}
+
+		this.#choice = {
+			id: `local-${String(this.#nextChoice++)}`, title: "最近项目",
+			options: projects.map(projectPath), pick: pick.bind(this),
+		};
+		this.#notify();
+	}
+
+	/**
+	 * 串行释放旧会话的权限及作业，再为目标执行根打开选择器
+	 * @param project 最近会话中记录的真实工作区身份
+	 */
+	async #switchProject(project: IRecentProject): Promise<void> {
+		if (project.executionRoot === this.#workspaceRoot) {
+			await this.#openPicker();
+			return;
+		}
+
+		const change: Promise<void> = this.#openProject(project);
+		this.#transition = change;
+		this.#terminalWrites.abort();
+		this.#notify();
+		try {
+			await change;
+		} finally {
+			this.#transition = undefined;
+			if (!this.#isExiting()) {
+				this.#terminalWrites = new AbortController();
+			}
+
+			this.#notify();
+		}
+	}
+
+	/**
+	 * 校验目标目录及列表后切换默认配置、审批边界和会话运行时
+	 * @param project 最近项目列表中已选择的一项
+	 */
+	async #openProject(project: IRecentProject): Promise<void> {
+		const workspace: ISessionWorkspace = await readSessionWorkspace(project.executionRoot);
+		if (workspace.executionRoot !== project.executionRoot || workspace.gitRoot !== project.gitRoot) {
+			throw new Error("项目目录身份已变化，请从确认后的路径重新启动。");
+		}
+
+		const profiles: ModelProfiles | undefined = await this.#loadProfiles?.(workspace.executionRoot);
+		const sessions: readonly ISessionSummary[] | undefined = await this.#store?.list(workspace);
+		await this.#runtime.close();
+		if (this.#isExiting()) {
+			return;
+		}
+
+		this.#workspaceRoot = workspace.executionRoot;
+		this.#workspaceLookup = undefined;
+		this.#profiles = profiles ?? this.#profiles;
+		this.#inputHistory = readInputHistory(this.#workspaceRoot);
+		this.#approvals = new ApprovalBroker(this.#workspaceRoot, this.#approvalChanged.bind(this));
+		await this.#replaceRuntime("workspace");
+		this.#sessionPicker = sessions;
+	}
+
+	/**
+	 * 按独占会话日志保存标题或归档状态
+	 * @param action 命名或归档操作
+	 * @param argument 用户提供的标题
+	 */
+	async #sessionPreferences(action: "rename" | "archive", argument: string): Promise<void> {
+		if (this.#runtime.sessionId === undefined || this.#runtime.busy || this.#runtime.readOnly) {
+			throw new Error("请在已保存且空闲的可写会话中操作。");
+		}
+
+		if (action === "rename") {
+			if (argument === "" || /[\r\n]/u.test(argument) || argument.includes("\0") || argument.length > 160) {
+				throw new Error("请输入 1–160 个字符的单行标题。");
+			}
+
+			this.#runtime.updatePreferences({ title: argument });
+			this.#sessionNotice = `会话已命名为 ${argument}。`;
+			this.#notify();
+		} else {
+			this.#runtime.updatePreferences({ archived: true });
+			await this.#switchSession("new", "workspace");
+			this.#sessionNotice = "会话已归档。可在 /resume 中切换到归档列表。";
+			this.#notify();
+		}
+	}
+
+	/**
+	 * 运行与独立命令共用的诊断，本地检查是默认操作
+	 * @param argument 显式网关检查选项
+	 */
+	async #diagnose(argument: string): Promise<void> {
+		if (argument !== "" && argument !== "--check-gateway") {
+			throw new Error("用法：/doctor [--check-gateway]。");
+		}
+
+		const runtime: SessionRuntime = this.#runtime;
+		const selection: IModelSelection = this.#modelSelection();
+		const result: Awaited<ReturnType<typeof runDoctor>> = await runDoctor({
+			workspaceRoot: this.#workspaceRoot,
+			stateDirectory: this.#store?.directory ?? "",
+			...(selection.config === undefined ? {} : { config: selection.config }),
+			...(selection.error === undefined ? {} : { configError: selection.error }),
+			checkGateway: argument !== "",
+		});
+		if (runtime === this.#runtime && !this.#isExiting()) {
+			this.#showInformation("诊断", formatDoctorResult(result));
+		}
+	}
+
 	/**
 	 * 保存独立的显示消息，原始模型消息仍由 SessionHistory 管理
 	 * @param role 要记录的消息来源
@@ -703,8 +1297,11 @@ export class TerminalController {
 	 */
 	#createRuntime(scope: TWriteScope, journal?: ISessionJournal, workspace?: ISessionWorkspace): SessionRuntime {
 		const approveHost: THostApprover = this.#approvals.request.bind(this.#approvals);
+		/** 在轮次开始时读取这个运行时已确定的模型配置 */
+		const resolveConfig: () => IOpenAIConfig | undefined = (): IOpenAIConfig | undefined =>
+			this.#modelSelection().config;
 		return new SessionRuntime({
-			config: this.#config, workspaceRoot: this.#workspaceRoot, initialScope: scope, approveHost,
+			resolveConfig, workspaceRoot: this.#workspaceRoot, initialScope: scope, approveHost,
 			...(this.#backend === undefined ? {} : { backend: this.#backend }),
 			...(journal === undefined ? {} : { journal }),
 			...(workspace === undefined ? {} : { workspace }),
@@ -842,6 +1439,15 @@ export class TerminalController {
 		}
 
 		const journal: ISessionJournal = id === undefined ? await store.create(workspace) : await store.open(workspace, id);
+		if (id === undefined && this.#profileOverride !== undefined) {
+			try {
+				journal.append({ type: "session.preferences", preferences: { profile: this.#profileOverride } });
+			} catch (error) {
+				await journal.close();
+				throw error;
+			}
+		}
+
 		await this.#replaceRuntime(scope, journal, workspace);
 	}
 
@@ -866,11 +1472,19 @@ export class TerminalController {
 			const replacement: SessionRuntime = this.#createRuntime(scope, journal, workspace);
 			this.#unsubscribe();
 			this.#runtime = replacement;
+			this.#profileOverride = undefined;
+			this.#activeModel = undefined;
+			this.#usageModel = undefined;
+			this.#failedDraft = undefined;
 			this.#unsubscribe = replacement.subscribe(this.#receive.bind(this));
 			installed = true;
 			this.#sessionPicker = undefined;
 			this.#sessionNotice = undefined;
 			this.#permissionStatus = undefined;
+			this.#lastRevocation = undefined;
+			this.#lastApproval = undefined;
+			this.#dismissedPlan = undefined;
+			this.#choice = undefined;
 			this.#restoreDisplay();
 		} finally {
 			if (!installed) {
@@ -911,8 +1525,13 @@ export class TerminalController {
 		const active: IActiveView | undefined = this.#active;
 		switch (event.type) {
 			case "turn.started":
+				this.#activeModel = this.#modelSelection();
+				this.#failedDraft = undefined;
 				this.#appendText("user", event.prompt);
-				this.#active = { id: event.id, tools: new Map(), confirmed: new Set(), text: "" };
+				this.#active = {
+					id: event.id, tools: new Map(), confirmed: new Set(), text: "", draft: this.#submittedDraft,
+				};
+				this.#submittedDraft = undefined;
 				break;
 			case "token":
 				if (active !== undefined) {
@@ -931,7 +1550,13 @@ export class TerminalController {
 				this.#receiveEffect(event, active);
 				break;
 			case "turn.finished":
+				this.#usageModel = this.#activeModel;
+				this.#activeModel = undefined;
 				this.#active = undefined;
+				if (event.contextExceeded === true && active?.draft !== undefined) {
+					this.#failedDraft = { turnId: event.id, text: active.draft };
+				}
+
 				if (active !== undefined) {
 					const tools: IToolMessage[] = [];
 					for (const tool of active.tools.values()) {

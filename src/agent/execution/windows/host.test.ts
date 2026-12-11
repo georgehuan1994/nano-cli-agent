@@ -65,7 +65,7 @@ async function temporaryDirectory(context: TestContext): Promise<string> {
 	const directory: string = await mkdtemp(join(root, "nano host probe "));
 	/** 清理本测试专用目录 */
 	function cleanup(): Promise<void> {
-		return rm(directory, { recursive: true, force: true });
+		return rm(directory, { recursive: true, force: true, maxRetries: 5 });
 	}
 
 	context.after(cleanup);

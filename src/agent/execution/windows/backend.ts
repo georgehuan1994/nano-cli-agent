@@ -1,5 +1,6 @@
 import { type Dirent, realpathSync } from "node:fs";
 import { mkdtemp, readdir, rmdir, unlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,6 +47,26 @@ function checkWorkspaceOverlap(root: string): IExecutionFailure | undefined {
 	}
 
 	return undefined;
+}
+
+/**
+ * 只读检查工作区命令所需的路径、权限和模块
+ * @param root 当前会话选定的真实执行根
+ */
+export async function windowsWorkspaceUnavailable(root: string): Promise<string | undefined> {
+	try {
+		const overlap: IExecutionFailure | undefined = checkWorkspaceOverlap(root);
+		if (overlap !== undefined) {
+			return overlap.message;
+		}
+
+		await validateWindowsWorkspace(root);
+		createRequire(import.meta.url).resolve("@deepseek-ai/dsh-sandbox-windows-acl");
+		return undefined;
+	} catch (error) {
+		return error instanceof Error && "code" in error && error.code === "MODULE_NOT_FOUND"
+			? "缺少 Windows 工作区隔离依赖。" : describeError(error);
+	}
 }
 
 /**

@@ -11,7 +11,7 @@ import type { GptEncoding } from "gpt-tokenizer/GptEncoding";
 import { DEFAULT_ENCODING, type EncodingName, modelToEncodingMap } from "gpt-tokenizer/mapping";
 
 import type { IOpenAIConfig } from "../../types.js";
-import { filterCompatibleMessages } from "../system/filterMessages.js";
+import { filterCompatibleMessages, portableModelMessage } from "../system/filterMessages.js";
 import { INTERACTIVE_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT } from "../system/prompt.js";
 import type { TurnBudget } from "../turnBudget.js";
 import type { HistoryTurn, IHistoryCheckpoint, IHistoryEntry, IHistoryItem } from "./sessionHistory.js";
@@ -19,6 +19,7 @@ import type { HistoryTurn, IHistoryCheckpoint, IHistoryEntry, IHistoryItem } fro
 const TEXT_OPTIONS: { disallowedSpecial: Set<string> } = { disallowedSpecial: new Set() };
 const LARGE_TOOL_TEXT: number = 32_000;
 const projectedTools: WeakMap<IHistoryEntry, IHistoryEntry> = new WeakMap();
+const portableEntries: WeakMap<IHistoryEntry, IHistoryEntry> = new WeakMap();
 
 interface IEncodingModule {
 	/** 库中所选编码预先绑定的方法与词表 */
@@ -236,6 +237,20 @@ function workingEntry(entry: IHistoryEntry): IHistoryEntry {
 }
 
 /**
+ * 旧轮次可能来自不同的网关，归档仍保留其原始协议结构
+ * @param entry 本次请求所用的旧轮次消息和工具预览
+ */
+function archivedEntry(entry: IHistoryEntry): IHistoryEntry {
+	let available: IHistoryEntry | undefined = portableEntries.get(entry);
+	if (available === undefined) {
+		available = { ...entry, message: portableModelMessage(entry.message) };
+		portableEntries.set(entry, available);
+	}
+
+	return available;
+}
+
+/**
  * 取出归档条目对应的模型消息
  * @param entry 会话内的一条消息
  */
@@ -416,7 +431,17 @@ export class ContextWindow {
 	public async prepare(): Promise<ModelMessage[]> {
 		this.signal?.throwIfAborted();
 
-		const entries: readonly IHistoryEntry[] = this.turn.entries.map(workingEntry);
+		const currentTurn: number = this.turn.currentTurn;
+		/**
+		 * 保留本轮网关产生的配套信息，旧轮次只投影通用历史
+		 * @param entry 当前上下文中的单条消息
+		 */
+		function projectMessage(entry: IHistoryEntry): IHistoryEntry {
+			const working: IHistoryEntry = workingEntry(entry);
+			return entry.turn === currentTurn ? working : archivedEntry(working);
+		}
+
+		const entries: readonly IHistoryEntry[] = this.turn.entries.map(projectMessage);
 
 		// 未配置窗口时不估算 token，也不生成摘要，但超长工具结果仍只发送预览
 		const size: number | undefined = this.config.contextWindow;
@@ -434,7 +459,6 @@ export class ContextWindow {
 		// 超过 80% 才尝试压缩，以 25% 为目标，给后续模型输出和工具结果留空间
 		const high: number = Math.floor(size * 0.8);
 		const low: number = Math.floor(size * 0.25);
-		const currentTurn: number = this.turn.currentTurn;
 
 		// 找到本轮需要持续保留的用户请求
 		const currentUserRequest: IHistoryEntry | undefined = entries.find((e: IHistoryEntry): boolean =>

@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { MAX_FILE_PAGE_BYTES } from "../execution/files.js";
 import type { ExecutionSession } from "../execution/session.js";
 import type { TListFilesResult, TReadFileResult } from "../execution/types.js";
-import { gitWorkspaceEnvironment, type ISessionWorkspace } from "./workspace.js";
+import { findWorkspaceGit, gitWorkspaceEnvironment, type ISessionWorkspace } from "./workspace.js";
 
 /** 复用执行会话的只读文件入口 */
 export type TFileReferenceFiles = Pick<ExecutionSession, "listFiles" | "readFile">;
@@ -254,11 +254,17 @@ async function loadReference(
  * @param signal 关闭选择器时取消列表查询
  */
 async function gitReferencePaths(root: string, signal: AbortSignal): Promise<readonly string[]> {
+	const git: string | undefined = await findWorkspaceGit(root);
+	signal.throwIfAborted();
+	if (git === undefined) {
+		throw new Error("PATH 上找不到工作区以外的 Git。");
+	}
+
 	const options: ExecFileOptionsWithBufferEncoding = {
 		cwd: root, env: gitWorkspaceEnvironment(), signal, windowsHide: true, timeout: 10_000,
 		maxBuffer: 16 * 1024 * 1024, encoding: "buffer",
 	};
-	const stdout: Buffer = (await execGit("git", [
+	const stdout: Buffer = (await execGit(git, [
 		"--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
 	], options)).stdout;
 	const paths: Set<string> = new Set();

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,8 +12,12 @@ import type {
 	TOutputChannel, TPreparedPatch, TResolvedPath, TWriteScope,
 } from "../execution/types.js";
 import { TURN_REQUEST_LIMIT } from "../turnBudget.js";
+import type { IPlanQuestion, IPlanState } from "./plan.js";
 import { SessionRuntime, type TRuntimeEvent } from "./runtime.js";
-import type { ISessionJournal, TSessionEvent, TSessionEventData } from "./store.js";
+import {
+	type ISessionJournal, type ISessionWorkspace, readSessionWorkspace, SessionStore,
+	type TSessionEvent, type TSessionEventData,
+} from "./store.js";
 
 const config: IOpenAIConfig = {
 	apiKey: "fixture-token", baseURL: "https://gateway.example.invalid/v1", modelName: "runtime-fixture",
@@ -453,3 +458,315 @@ void test("SessionRuntime 写入 operation.finished 失败时保留真实改动�
 void test("SessionRuntime 取消后保留 applyPatch 结果并在续接交回模型", { timeout: 8_000 }, retainLateCancellationResult);
 void test("SessionRuntime 记录 request_limit 和已确认的 applyPatch，恢复后用户可继续", resumeAfterRequestLimit);
 void test("SessionRuntime 重跑 execCommand 时重新审批并记录结果，无须调用模型", rerunWithFreshApproval);
+
+type TPlanReply = {
+	/** 提供 SDK 的规划工具名 */
+	readonly tool: "askUser" | "proposePlan" | "readGit" | "getCurrentDateTime";
+	/** SDK 验证的工具调用输入 */
+	readonly input: object;
+} | {
+	/** 普通模型轮次的结束正文 */
+	readonly text: string;
+};
+
+/**
+ * 模拟网关按固定顺序返回结构化工具请求或结束正文
+ * @param context 管理模拟请求的测试
+ * @param replies 逐次请求对应的固定结果
+ * @param endpoints 可选的请求地址记录，用于验证配置切换
+ */
+function planGateway(context: TestContext, replies: readonly TPlanReply[], endpoints?: string[]): string[] {
+	const requests: string[] = [];
+	/**
+	 * 记录完整请求，再从脚本返回当前模型步骤
+	 * @param input SDK 构造的请求目标
+	 * @param init HTTP 请求及 Chat Completions 正文
+	 */
+	async function mockFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+		const request: Request = new Request(input, init);
+		const body: string = await request.text();
+		const reply: TPlanReply | undefined = replies[requests.length];
+		requests.push(body);
+		endpoints?.push(request.url);
+		assert.ok(reply !== undefined, "发生了未计划的模型请求");
+		return "text" in reply ? sse({ role: "assistant", content: reply.text }, "stop") :
+				sse({ role: "assistant", tool_calls: [{
+					index: 0, id: `plan-tool-${String(requests.length)}`, type: "function",
+					function: { name: reply.tool, arguments: JSON.stringify(reply.input) },
+				}] }, "tool_calls");
+	}
+
+	context.mock.method(globalThis, "fetch", mockFetch);
+	return requests;
+}
+
+/**
+ * 在普通临时目录保存问题、已回答快照和后续批准的版本
+ * @param context 设置模拟网关及清理日志
+ */
+async function persistPlanAnswer(context: TestContext): Promise<void> {
+	const root: string = await realpath(await mkdtemp(join(tmpdir(), "nca-plan-")));
+	const tracked: string = join(root, "tracked.txt");
+	await writeFile(tracked, "before\n");
+	const workspace: ISessionWorkspace = { executionRoot: root };
+	const store: SessionStore = new SessionStore(join(root, "state"));
+	const journal: ISessionJournal = await store.create(workspace);
+	const backend: IExecutionBackend = {
+		commands: { start: unexpectedBackend }, resolvePath: unexpectedBackend,
+		files: {
+			listFiles: unexpectedBackend, readFile: unexpectedBackend,
+			searchFiles: unexpectedBackend, preparePatch: unexpectedBackend,
+		},
+	};
+	const requests: string[] = planGateway(context, [
+		{ tool: "askUser", input: { prompt: "选择要改动的文件", options: ["tracked.txt", "docs.md"] } },
+		{ tool: "proposePlan", input: { goal: "更新目标文件", steps: ["修改 tracked.txt"], acceptance: ["比较内容"] } },
+		{ tool: "proposePlan", input: { goal: "缩小改动范围", steps: ["只更新首行"], acceptance: ["比较第一行"] } },
+		{ text: "已完成批准后的实施轮" },
+	]);
+	let runtime: SessionRuntime = new SessionRuntime({
+		config, workspaceRoot: root, journal, backend, initialScope: "host",
+	});
+	try {
+		runtime.enterPlan();
+		assert.equal((await runtime.execution.applyPatch({ patch: patchText })).status, "denied");
+		assert.equal((await runtime.execution.execCommand({ command: "exit 0", description: "检查" })).status, "denied");
+		/** 尝试由用户重跑绕过规划限制 */
+		function tryRerun(): Promise<void> {
+			return runtime.rerunVerification({ turnId: "turn", operationId: "operation" });
+		}
+
+		await assert.rejects(tryRerun, /只允许查看/u);
+		await runtime.startTurn("规划跨文件改动");
+		assert.equal(requests.length, 1);
+		assert.match(requests[0] ?? "", /"name":"readFile"/u);
+		assert.doesNotMatch(requests[0] ?? "", /"name":"(?:applyPatch|execCommand|webSearch)"/u);
+		const originalQuestion: IPlanQuestion | undefined = runtime.plan.question;
+		assert.ok(originalQuestion !== undefined);
+		const questionId: string = originalQuestion.id;
+		assert.equal(journal.events.at(-1)?.version, 3);
+		await runtime.close();
+
+		const reopened: ISessionJournal = await store.open(workspace, journal.id);
+		runtime = new SessionRuntime({ workspaceRoot: root, journal: reopened });
+		assert.deepEqual(runtime.plan.question, originalQuestion);
+		/** 保存答案时模拟模型不可用，运行时必须保留下一步输入 */
+		function answerWithoutModel(): Promise<void> {
+			return runtime.answerPlanQuestion(questionId, "tracked.txt");
+		}
+
+		await assert.rejects(answerWithoutModel, /模型配置不可用/u);
+		assert.deepEqual(runtime.plan.answer, { questionId: originalQuestion.id, text: "tracked.txt" });
+		assert.equal(requests.length, 1);
+		await runtime.close();
+
+		const interrupted: ISessionJournal = await store.open(workspace, journal.id);
+		interrupted.append({ type: "turn.started", turnId: "interrupted-answer", prompt: "tracked.txt" });
+		await interrupted.close();
+		const answered: ISessionJournal = await store.open(workspace, journal.id);
+		runtime = new SessionRuntime({ config, workspaceRoot: root, journal: answered });
+		await assert.rejects(answerWithoutModel, /已回答/u);
+		await runtime.continuePlanAnswer();
+		assert.match(requests[1] ?? "", /"tool_call_id":"plan-tool-1"/u);
+		assert.match(requests[1] ?? "", /"role":"user","content":"tracked\.txt"/u);
+		assert.equal(runtime.plan.answer, undefined);
+		assert.equal(runtime.plan.proposal?.version, 1);
+		runtime.revisePlan(1);
+		/** 尝试批准已经被修订替换的版本 */
+		function approveOld(): Promise<void> {
+			return runtime.approvePlan(1);
+		}
+
+		await assert.rejects(approveOld, /失效/u);
+		await runtime.startTurn("只改第一行");
+		const revised: IPlanState = runtime.plan;
+		assert.equal(revised.proposal?.version, 2);
+		await runtime.approvePlan(2);
+		assert.equal(runtime.plan.active, false);
+		assert.match(requests[3] ?? "", /实施已批准的计划 v2/u);
+		assert.match(requests[3] ?? "", /"name":"getCurrentDateTime"/u);
+		assert.doesNotMatch(requests[3]?.split("\"tools\":")[1] ?? "", /"name":"askUser"/u);
+		assert.equal(await readFile(tracked, "utf8"), "before\n");
+	} finally {
+		await runtime.close();
+		await rm(root, { recursive: true, force: true });
+	}
+}
+
+/**
+ * 在有暂存区和工作树修改的仓库中核对只读工具并拒绝变化后的计划
+ * @param context 设置模拟网关与 Git 临时目录
+ */
+async function rejectPlanAfterBranchChange(context: TestContext): Promise<void> {
+	const root: string = await realpath(await mkdtemp(join(tmpdir(), "nca-plan-git-")));
+	const tracked: string = join(root, "tracked.txt");
+	/**
+	 * 在隔离测试仓库执行 Git 命令
+	 * @param args Git 命令及参数
+	 */
+	function git(...args: string[]): void {
+		execFileSync("git", args, { cwd: root, stdio: "pipe" });
+	}
+
+	const requests: string[] = planGateway(context, [
+		{ tool: "readGit", input: { action: "status" } },
+		{ tool: "proposePlan", input: { goal: "检查 tracked.txt", steps: ["修正首行"], acceptance: ["比较内容"] } },
+	]);
+	const runtime: SessionRuntime = new SessionRuntime({ config, workspaceRoot: root });
+	try {
+		git("init", "--initial-branch=first");
+		await writeFile(tracked, "original\n");
+		git("add", "tracked.txt");
+		git("-c", "user.name=NCA Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial");
+		git("branch", "second");
+		await writeFile(tracked, "staged\n");
+		git("add", "tracked.txt");
+		await writeFile(tracked, "working\n");
+		const indexFile: string = join(root, ".git", "index");
+		const before: Buffer = await readFile(indexFile);
+		runtime.enterPlan();
+		await runtime.startTurn("检查 Git 中的已有改动");
+		assert.deepEqual(await readFile(indexFile), before);
+		assert.equal(await readFile(tracked, "utf8"), "working\n");
+		assert.match(requests[1] ?? "", /tracked\.txt/u);
+		assert.match(requests[1] ?? "", /tool_call_id/u);
+		assert.equal(runtime.plan.proposal?.workspace.branch, "first");
+		git("switch", "second");
+		assert.equal((await readSessionWorkspace(root)).branch, "second");
+		/** 尝试批准基于 first 分支生成的提案 */
+		function approve(): Promise<void> {
+			return runtime.approvePlan(1);
+		}
+
+		await assert.rejects(approve, /现场已变化/u);
+		assert.equal(requests.length, 2);
+		assert.equal(runtime.plan.proposal, undefined);
+		assert.equal(runtime.plan.active, true);
+	} finally {
+		await runtime.close();
+		await rm(root, { recursive: true, force: true });
+	}
+}
+
+void test("Plan 在重启后保存 askUser 回答，拒绝旧版本并批准当前计划", persistPlanAnswer);
+void test("Plan 查询 Git 保留暂存区和工作树字节，切分支后拒绝批准", rejectPlanAfterBranchChange);
+
+/**
+ * 测试取消问题不发请求且当前模式仍可接收新的规划任务
+ * @param context 隔离模型响应和临时执行目录
+ */
+async function cancelPlanQuestion(context: TestContext): Promise<void> {
+	const root: string = await realpath(await mkdtemp(join(tmpdir(), "nca-plan-cancel-")));
+	const requests: string[] = planGateway(context, [
+		{ tool: "askUser", input: { prompt: "需要选择目标", options: [] } },
+		{ tool: "proposePlan", input: { goal: "应用新要求", steps: ["更新说明"], acceptance: ["比较文本"] } },
+	]);
+	const runtime: SessionRuntime = new SessionRuntime({ config, workspaceRoot: root });
+	try {
+		runtime.enterPlan();
+		await runtime.startTurn("规划初始改动");
+		const question: IPlanQuestion | undefined = runtime.plan.question;
+		assert.ok(question !== undefined);
+		await runtime.answerPlanQuestion(question.id);
+		assert.equal(requests.length, 1);
+		assert.deepEqual(runtime.plan, { active: true, revision: 0 });
+		await runtime.startTurn("按新要求重新规划");
+		assert.equal(requests.length, 2);
+		assert.equal(runtime.plan.proposal?.goal, "应用新要求");
+	} finally {
+		await runtime.close();
+		await rm(root, { recursive: true, force: true });
+	}
+}
+
+/**
+ * 在模型轮次开始后切换 profile，验证本轮和下一轮各自使用稳定配置
+ * @param context 隔离两组模型配置和临时执行目录
+ */
+async function freezeTurnProfile(context: TestContext): Promise<void> {
+	const root: string = await realpath(await mkdtemp(join(tmpdir(), "nca-profile-turn-")));
+	const next: IOpenAIConfig = {
+		...config, baseURL: "https://next.example.invalid/v1", modelName: "next-profile-model",
+	};
+	const endpoints: string[] = [];
+	const requests: string[] = planGateway(context, [
+		{ tool: "getCurrentDateTime", input: {} }, { text: "原轮结束" }, { text: "新轮结束" },
+	], endpoints);
+	let selected: IOpenAIConfig = config;
+	/** 读取已经选中的下一轮配置 */
+	function resolveConfig(): IOpenAIConfig {
+		return selected;
+	}
+
+	const runtime: SessionRuntime = new SessionRuntime({ resolveConfig, workspaceRoot: root });
+	/**
+	 * 模拟用户在当前轮次发送后立即切换模型
+	 * @param event 终端看到的调度事件
+	 */
+	function switchProfile(event: TRuntimeEvent): void {
+		if (event.type === "turn.started" && selected === config) {
+			selected = next;
+			runtime.updatePreferences({ profile: "next" });
+		}
+	}
+
+	const unsubscribe: () => void = runtime.subscribe(switchProfile);
+	try {
+		await runtime.startTurn("请查询当前时间");
+		assert.equal(runtime.preferences.profile, "next");
+		await runtime.startTurn("使用新配置");
+		assert.deepEqual(endpoints, [
+			`${config.baseURL}/chat/completions`, `${config.baseURL}/chat/completions`, `${next.baseURL}/chat/completions`,
+		]);
+		assert.match(requests[0] ?? "", /"model":"runtime-fixture"/u);
+		assert.match(requests[1] ?? "", /"model":"runtime-fixture"/u);
+		assert.match(requests[2] ?? "", /"model":"next-profile-model"/u);
+		assert.match(requests[2] ?? "", /原轮结束/u);
+	} finally {
+		unsubscribe();
+		await runtime.close();
+		await rm(root, { recursive: true, force: true });
+	}
+}
+
+void test("Plan 取消 askUser 时清除待答卡并等待新输入", cancelPlanQuestion);
+void test("SessionRuntime 切换 profile 时保持当轮网关和下一轮历史", freezeTurnProfile);
+
+/**
+ * 将超出较小模型窗口的轮次标识交还给界面恢复草稿
+ * @param context 隔离不应触发的模型请求
+ */
+async function reportContextExceeded(context: TestContext): Promise<void> {
+	const root: string = await realpath(await mkdtemp(join(tmpdir(), "nca-small-window-")));
+	const requests: string[] = planGateway(context, []);
+	const runtime: SessionRuntime = new SessionRuntime({
+		config: { ...config, contextWindow: 128 }, workspaceRoot: root,
+	});
+	let startedId: string | undefined;
+	let failed: Extract<TRuntimeEvent, { type: "turn.finished" }> | undefined;
+	/**
+	 * 保存提交时及发生上下文错误时的视图事件
+	 * @param event 来自同一模型轮次的运行时通知
+	 */
+	function observe(event: TRuntimeEvent): void {
+		if (event.type === "turn.started") {
+			startedId = event.id;
+		} else if (event.type === "turn.finished") {
+			failed = event;
+		}
+	}
+
+	const unsubscribe: () => void = runtime.subscribe(observe);
+	try {
+		await runtime.startTurn("使用较小窗口发送请求");
+		assert.equal(requests.length, 0);
+		assert.ok(startedId !== undefined);
+		assert.partialDeepStrictEqual(failed, { id: startedId, status: "failed", contextExceeded: true });
+	} finally {
+		unsubscribe();
+		await runtime.close();
+		await rm(root, { recursive: true, force: true });
+	}
+}
+
+void test("SessionRuntime 的 ContextWindow 超限将提交轮次编号交回界面恢复草稿", reportContextExceeded);

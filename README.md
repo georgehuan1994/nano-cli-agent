@@ -27,6 +27,8 @@ Nano CLI Agent（`nca`）是一个全屏终端助手。它通过 OpenAI 兼容�
 
 进入要处理的项目目录后运行 `nca`。Windows ZIP 默认打开独立 Windows Terminal。要留在当前终端，运行 `nca --inline`。用源码体验时，在仓库根目录按开发指南安装依赖后运行 `pnpm start`。[从源码启动](docs/development.md#本地开发与调试)
 
+也可以用 `nca -C <path>` 选择工作区。用 `--profile <name>` 指定已配置的模型，进入会话后用 `/model` 切换下一轮模型，用 `/settings` 核对配置来源。[模型 profile](docs/usage.md#在多个模型之间切换)
+
 ### 试一条任务
 
 以本仓库为例，在 nca 的输入框中发送这条消息。
@@ -34,3 +36,5 @@ Nano CLI Agent（`nca`）是一个全屏终端助手。它通过 OpenAI 兼容�
 > 请运行 `pnpm test`，告诉我实际执行的命令、退出码和失败用例。
 
 等运行结束，在输入框键入 `/review` 打开「验证」。按 ←、→ 选择测试命令，终端会立即显示目录、退出码和日志。按 Tab 切换到「改动」，也可以直接用 `/diff` 打开 Git 差异。看完按 Esc 回到对话。[审阅改动和验证](docs/usage.md#审阅改动和验证)
+
+要先规划跨文件改动，键入 `/plan`，再发送目标。可以回答澄清问题、修订计划，最后选「批准并实施」。用 `/projects` 浏览最近工作区，用 `/doctor` 检查本地环境。[规划与提问](docs/usage.md#规划与提问)

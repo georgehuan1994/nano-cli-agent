@@ -1,6 +1,6 @@
 # Nano CLI Agent 使用手册
 
-Nano CLI Agent（nca）在终端里协助你阅读项目、修改文件和运行验证命令。启动目录决定本次会话的工作区。先进入要处理的目录，再启动 nca。
+Nano CLI Agent（nca）在终端里协助你阅读项目、修改文件和运行验证命令。在目标目录运行 `nca`，也可以在当前终端用 `nca -C <path>` 指定执行目录。
 
 ## 安装与配置
 
@@ -57,6 +57,14 @@ fi
 
 启动后输入 `/status` 核对模型、推理档位、工作区和写入范围。若配置了网页搜索，状态面板会显示搜索可用，模型使用搜索工具时会给出结果和来源。遇到 HTTP 401 时检查搜索专用密钥。[DeepSeek 搜索文档](https://api-docs.deepseek.com/zh-cn/guides/search/)
 
+### 在多个模型之间切换
+
+需要切换网关、模型或上下文窗口时，将 `config.example.json` 复制到用户配置目录并命名为 `config.json`。Windows 使用 `%USERPROFILE%\.nano-cli-agent`，Linux 使用 `${XDG_CONFIG_HOME:-$HOME/.config}/nano-cli-agent`。将 `apiKeyEnv` 指向保存该网关密钥的环境变量，例如 `NCA_PRIMARY_API_KEY`，并在终端环境或入口使用的 `.env` 中设置其值。[命名 profile 示例](../config.example.json)
+
+每个 profile 使用 `baseURL` 指定 Chat Completions 网关，`modelName` 指定模型 ID，`contextWindow` 以 token 为单位。交互模型需要将 `capabilities.toolCalling` 设为 `true`。模型若不接受推理档位参数，将 `capabilities.reasoningEffort` 设为 `false`。项目可以在工作树根目录的 `.nca.json` 指定默认名称，例如 `{"defaultProfile":"primary"}`。普通目录使用执行根。
+
+优先顺序为会话中选择的 profile、`nca --profile <name>`、`NCA_PROFILE`、项目默认、用户 `config.json` 的 `defaultProfile`、原有 `OPENAI_*` 配置。`/model` 打开选择器，也可直接输入 `/model <name>`。切换从下一轮生效，保留对话和会话中的作业。精确恢复会话会沿用选过的 profile，选择「使用启动配置」可清除会话内的选择。切换到较小窗口后，nca 会按需压缩较早对话，窗口仍不足时保留草稿并提示。`/settings` 可以检查已生效和待生效的设置、配置来源及网页搜索状态。
+
 ## 完成第一项任务
 
 如果在已按项目说明安装依赖和构建的 Nano CLI Agent 检出中试用，可先验证助手能执行命令和回报结果。
@@ -71,6 +79,14 @@ fi
 2. 本轮结束后输入 `/review`。用 ←、→ 选择 `git diff --check` 的记录，直接查看命令、目录、退出码和日志。通过的命令应有实际退出码 `0`。
 3. 按 Tab 切换到「改动」，选中 `README.md` 查看差异。要补充反馈，用 ↑、↓ 移到目标行，按 `C` 写批注，按 Enter 保存。再次按 Enter 将批注带回对话草稿。也可按 Esc 直接回到对话。
 4. 需要稍后接着做时，在对话中用 `/status` 记下会话 ID，再用 `/exit` 退出。之后从同一工作目录恢复该会话。
+
+## 规划与提问
+
+1. 在空闲会话输入 `/plan`，然后发送任务目标。Plan 可以读取和搜索文件、查阅会话历史以及查询本地 Git，工作区保持只读。
+2. 出现提问时用方向键选答案，或选「自由输入」后编辑回答。Enter 发送，选「取消问题」可继续补充需求。按 Esc 暂时关闭卡片，再输入 `/exit` 可带着待答问题退出。恢复同一个会话时会重新显示问题，也可以用 `/plan` 返回卡片。
+3. 用 PgUp、PgDn 浏览计划正文和验收项。选「修订」后输入修改意见，或按方向键选「批准并实施」，从当前版本开始执行。检查到分支或提交已变化时，先重新规划再批准。实施时需要宿主权限的操作仍会显示审批。
+
+可以用 `/plan exit` 离开规划模式。若上一轮交回的作业仍在运行，可在 `/review` 停止作业，再进入 Plan。
 
 ## 引用文件
 
@@ -121,7 +137,7 @@ fi
 
 ## 恢复会话
 
-第一条消息发送后才会创建持久化会话。用 `/status` 查看完整会话 ID。退出后，从此前启动 nca 的同一实际目录恢复。即使属于同一个 Git 仓库，不同的启动目录或 Git worktree 也有各自的会话列表。
+发送第一条消息或进入 Plan 时会创建持久化会话。用 `/status` 查看完整会话 ID。退出后，使用相同的执行目录恢复会话，也可以用 `nca -C <path> resume` 指定目录。同一 Git 仓库里的不同执行目录或 Git worktree 各有自己的会话列表。
 
 | 入口 | 浏览最近会话 | 精确恢复 |
 | --- | --- | --- |
@@ -131,6 +147,8 @@ fi
 | 源码入口 | `pnpm start resume` | `pnpm start resume <id>` |
 
 会话列表按最近活动排序。用方向键选择后，按 Enter 恢复。恢复首屏展示原始请求、已确认操作、待核实事项和上次验证。用 `/review` 核对命令结果，用 `/diff` 查看当前文件差异，再发送新消息继续。重新执行旧命令需要新的明确操作。原进程结束后，其作业和宿主授权随之结束。若另一个终端仍持有会话，可只读查看已保存记录。让占用会话的终端退出，再重新打开该会话即可继续写入。
+
+用 `/rename <title>` 为当前会话命名。打开 `/resume` 后按 `/` 可按标题筛选，Enter 或 Esc 结束筛选编辑，再用方向键选择。`/archive` 归档并返回空白会话，之后可在 `/resume` 按 `A` 查看归档，选中后按 `U` 取消归档。用 `/projects` 浏览近期执行目录，选择后可恢复该目录的会话。切换目录会回收原会话的作业并以 `workspace` 权限打开目标。
 
 每个交互轮次最多发起 30 次模型请求，包括摘要请求，活动时间上限为 15 分钟。等待人工审批期间暂停计算活动时间。触及上限后，先看已确认的改动和待核实事项，再发送新消息将任务继续下去。已经交回的后台作业仍可查看和停止。
 
@@ -142,7 +160,7 @@ fi
 
 ## 工作区与宿主授权
 
-默认写入范围是 `workspace`，作用于命令和补丁。会话执行根由启动时所在目录的真实路径决定。每轮开始时读取当前 Git 工作树根目录的 `AGENTS.md`，普通目录则读取执行根目录下的同名文件。更新规则后会从下一轮生效。可在 `/status` 查看实际采用的规则路径。
+默认写入范围是 `workspace`，作用于命令和补丁。会话执行根使用启动目录或 `-C <path>` 的真实路径。相对 `-C` 路径从调用命令的目录解析，`.env` 沿用当前启动方式的配置来源。每轮开始时读取当前 Git 工作树根目录的 `AGENTS.md`，普通目录则读取执行根目录下的同名文件。更新规则后会从下一轮生效。可在 `/status` 查看实际采用的规则路径。
 
 | 平台 | `workspace` 下的本地执行 |
 | --- | --- |
@@ -162,6 +180,8 @@ fi
 | 拒绝 | 拒绝当前宿主请求。 |
 | `nca --write-scope host` | 启动时选择 `host`。Windows ZIP 当前终端写作 `nca --inline --write-scope host`。 |
 | `/permissions workspace` | 恢复工作区限制，撤销会话宿主权限，并停止所有仍在运行的宿主作业，包括仅本次批准启动的作业。 |
+
+用 `/permissions` 查看操作模式、写入范围、最近审批和撤权结果。用 `/doctor` 查看 Node、Git、本地执行、会话目录、配置和 VS Code 的检查结果。配置损坏时也可直接运行 `nca doctor`。运行 `/doctor --check-gateway` 或 `nca doctor --check-gateway` 会额外向当前网关发起一次连通检查。
 
 ## 常见问题
 
@@ -189,6 +209,8 @@ fi
 | 浏览可恢复的会话 | `nca resume` | `nca --inline resume` | `pnpm start resume` |
 | 按 ID 恢复 | `nca resume <id>` | `nca --inline resume <id>` | `pnpm start resume <id>` |
 | 以宿主权限启动 | `nca --write-scope host` | `nca --inline --write-scope host` | `pnpm start --write-scope host` |
+| 选择执行目录 | `nca -C "./my project"` | `nca --inline -C "./my project"` | `pnpm start -C "./my project"` |
+| 本地诊断 | `nca doctor` | `nca --inline doctor` | `pnpm start doctor` |
 | 查看启动参数 | `nca --help` | `nca --inline --help` | `pnpm start --help` |
 
 ### 在 nca 输入框里操作
@@ -199,11 +221,17 @@ fi
 | --- | --- |
 | `/help` | 查看按键和命令。 |
 | `/status` | 核对实际目录、`AGENTS.md`、模型、会话 ID、权限和可用配置。 |
-| `/permissions` | 查看当前写入范围。 |
+| `/permissions` | 查看操作模式、写入范围和宿主审批结果。 |
 | `/permissions workspace` | 收回宿主授权并停止该会话的宿主作业。 |
+| `/plan`、`/plan exit` | 进入或离开 Plan，重新打开已保存的提问或计划。 |
+| `/model [name]` | 选择下一轮要使用的命名 profile。 |
+| `/settings` | 查看当前及待生效的模型配置和来源。 |
+| `/projects` | 选择最近使用的执行目录。 |
 | `/home` | 跳到对话开头。 |
 | `/new` | 在当前目录打开新会话，从 `workspace` 权限开始。 |
 | `/resume`、`/resume <id>` | 浏览当前目录的会话，或用完整 ID 精确恢复。 |
+| `/rename <title>`、`/archive` | 为当前会话命名或归档。 |
+| `/doctor [--check-gateway]` | 检查本地环境，可显式检测网关连接。 |
 | `/diff` | 打开终端审阅的「改动」页，查看当前 Git 差异和添加行内评论。 |
 | `/review` | 打开终端审阅的「验证」页，查看实际命令、退出码和日志。 |
 | `/exit` | 退出 nca。直接输入 `exit` 或 `quit` 也可使用。 |

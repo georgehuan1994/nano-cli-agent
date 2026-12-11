@@ -9,10 +9,12 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
 import {
-	type IFutureSessionIdentity, type ISessionEvent, needsSessionVersionTwo, parseSessionEvent,
+	type IFutureSessionIdentity, type ISessionEvent, needsSessionVersionThree, needsSessionVersionTwo, parseSessionEvent,
+	readSessionPreferences,
 	SessionEventOrder, SessionFormatVersionError,
 	type TSessionEventData,
 } from "./events.js";
+import type { IPlanState } from "./plan.js";
 import type { ISessionWorkspace } from "./workspace.js";
 
 export type { ISessionEvent, ISessionEvent as TSessionEvent, TSessionEventData } from "./events.js";
@@ -45,6 +47,17 @@ export interface ISessionSummary {
 	readonly branch?: string | undefined;
 	/** 有未结束的轮次，或最近一轮失败、取消 */
 	readonly incomplete: boolean;
+	/** 归档的会话仅在列表的归档视图显示 */
+	readonly archived?: true;
+}
+
+export interface IRecentProject {
+	/** 按真实路径区分的最近执行根 */
+	readonly executionRoot: string;
+	/** Git 项目对应的真实工作树根 */
+	readonly gitRoot?: string | undefined;
+	/** 该执行根最近一条会话活动的 UTC ISO 8601 时间 */
+	readonly updatedAt: string;
 }
 
 interface IParsedLog {
@@ -249,14 +262,22 @@ async function readLog(directory: string, id: string): Promise<IParsedLog | unde
 }
 
 /**
+ * 提取当前或较新日志中可确认的会话归属
+ * @param log 日志前缀及可识别的会话身份
+ */
+function savedWorkspace(log: IParsedLog): ISessionWorkspace | undefined {
+	const created: TSessionEventData | undefined = log.events[0]?.data;
+	return created?.type === "session.created" ? created.workspace
+		: log.futureIdentity?.workspace;
+}
+
+/**
  * 判定现有会话是否和当前执行根与工作树匹配
  * @param log 日志前缀及可识别的会话身份
  * @param requested 当前 CLI 的执行根和 Git 元数据
  */
 function matchesWorkspace(log: IParsedLog, requested: ISessionWorkspace): boolean {
-	const created: TSessionEventData | undefined = log.events[0]?.data;
-	const saved: ISessionWorkspace | undefined = created?.type === "session.created" ? created.workspace
-		: log.futureIdentity?.workspace;
+	const saved: ISessionWorkspace | undefined = savedWorkspace(log);
 	// 分支和 HEAD 可变化，两个真实目录是工作区隔离的依据
 	return saved?.executionRoot === requested.executionRoot && saved.gitRoot === requested.gitRoot;
 }
@@ -278,8 +299,15 @@ function summarize({ events, futureIdentity, futureVersion }: IParsedLog): ISess
 	let title: string | undefined;
 	let lastTurn: string | undefined;
 	let lastTurnCompleted: boolean = true;
+	let plan: IPlanState | undefined;
 	for (const { data } of events) {
-		if (data.type === "turn.started") {
+		if (data.type === "plan.changed") {
+			plan = data.plan;
+		} else if (data.type === "turn.started") {
+			if (data.approvedPlan !== undefined) {
+				plan = undefined;
+			}
+
 			if (data.rerunOf !== undefined) {
 				openTurns.add(data.turnId);
 				continue;
@@ -293,18 +321,24 @@ function summarize({ events, futureIdentity, futureVersion }: IParsedLog): ISess
 			if (data.turnId === lastTurn) {
 				lastTurnCompleted = data.status === "completed";
 			}
+
+			plan = data.plan ?? plan;
 		}
 	}
 
 	// 旧版可能在打开界面时只写入身份事件，这类日志没有可以续接的用户输入
-	if (title === undefined && futureVersion !== true) {
+	if (title === undefined && futureVersion !== true && plan?.active !== true) {
 		return undefined;
 	}
 
+	const { title: namedTitle, archived }: ReturnType<typeof readSessionPreferences> = readSessionPreferences(events);
 	return {
-		id: first.sessionId, title: title === undefined ? "较新版本的会话" : title === "" ? "新会话" : title,
+		id: first.sessionId, title: namedTitle ?? (title === undefined && futureVersion === true ? "较新版本的会话"
+			: title === undefined || title === "" ? "新会话" : title),
 		updatedAt: events.at(-1)?.at ?? first.at,
-		branch: first.data.workspace.branch, incomplete: title === undefined || openTurns.size > 0 || !lastTurnCompleted,
+		branch: first.data.workspace.branch, incomplete: title === undefined || plan?.active === true ||
+			openTurns.size > 0 || !lastTurnCompleted,
+		...(archived === true ? { archived: true } : {}),
 	};
 }
 
@@ -372,8 +406,9 @@ class SessionJournal implements ISessionJournal {
 			throw new Error("会话创建记录只能写在日志开头。");
 		}
 
-		const version: ISessionEvent["version"] = this.#records.at(-1)?.version === 2 || needsSessionVersionTwo(data)
-			? 2 : 1;
+		const previousVersion: ISessionEvent["version"] | undefined = this.#records.at(-1)?.version;
+		const version: ISessionEvent["version"] = previousVersion === 3 || needsSessionVersionThree(data) ? 3
+			: previousVersion === 2 || needsSessionVersionTwo(data) ? 2 : 1;
 		const line: string = JSON.stringify({ version, sessionId: this.id, seq, at: new Date().toISOString(), data });
 		const stored: ISessionEvent = parseSessionEvent(line);
 		const bytes: Buffer = Buffer.from(`${line}\n`);
@@ -451,6 +486,11 @@ export class SessionStore {
 	 */
 	public constructor(stateDirectory: string = defaultDirectory()) {
 		this.#directory = resolve(stateDirectory);
+	}
+
+	/** 返回供诊断核对的绝对状态目录 */
+	public get directory(): string {
+		return this.#directory;
 	}
 
 	/**
@@ -536,34 +576,69 @@ export class SessionStore {
 	 * @param workspace 当前执行根及工作树身份
 	 */
 	public async list(workspace: ISessionWorkspace): Promise<ISessionSummary[]> {
-		let entries: Dirent[];
-		try {
-			entries = await readdir(this.#directory, { withFileTypes: true });
-		} catch (error) {
-			if (hasCode(error, "ENOENT")) {
-				return [];
-			}
-
-			throw error;
-		}
-
 		const summaries: ISessionSummary[] = [];
-		for (const entry of entries) {
-			if (!entry.isDirectory() || !uuidPattern.test(entry.name)) {
-				continue;
-			}
-
-			const log: IParsedLog | undefined = await readLog(join(this.#directory, entry.name), entry.name);
-			if (log === undefined || !matchesWorkspace(log, workspace)) {
-				continue;
-			}
-
-			const summary: ISessionSummary | undefined = summarize(log);
+		for await (const log of this.#listLogs()) {
+			const summary: ISessionSummary | undefined = matchesWorkspace(log, workspace) ? summarize(log) : undefined;
 			if (summary !== undefined) {
 				summaries.push(summary);
 			}
 		}
 
 		return summaries.sort(compareActivity);
+	}
+
+	/** 按每个执行根最新的会话活动重建最近项目 */
+	public async recentProjects(): Promise<IRecentProject[]> {
+		const roots: Map<string, IRecentProject> = new Map();
+		for await (const log of this.#listLogs()) {
+			const workspace: ISessionWorkspace | undefined = savedWorkspace(log);
+			const summary: ISessionSummary | undefined = summarize(log);
+			if (workspace === undefined || summary === undefined) {
+				continue;
+			}
+
+			const { executionRoot, gitRoot }: ISessionWorkspace = workspace;
+			const previous: IRecentProject | undefined = roots.get(executionRoot);
+			if (previous === undefined || previous.updatedAt < summary.updatedAt) {
+				roots.set(executionRoot, { executionRoot, gitRoot, updatedAt: summary.updatedAt });
+			}
+		}
+
+		/**
+		 * 按最近使用时间显示项目，时间相同时按路径排序
+		 * @param left 左侧项目
+		 * @param right 右侧项目
+		 */
+		function compareProjects(left: IRecentProject, right: IRecentProject): number {
+			return left.updatedAt === right.updatedAt ? left.executionRoot.localeCompare(right.executionRoot)
+				: right.updatedAt.localeCompare(left.updatedAt);
+		}
+
+		return [...roots.values()].sort(compareProjects);
+	}
+
+	/** 遍历当前目录可恢复的会话日志快照 */
+	async * #listLogs(): AsyncGenerator<IParsedLog> {
+		let entries: Dirent[];
+		try {
+			entries = await readdir(this.#directory, { withFileTypes: true });
+		} catch (error) {
+			if (hasCode(error, "ENOENT")) {
+				return;
+			}
+
+			throw error;
+		}
+
+		for (const entry of entries) {
+			if (!entry.isDirectory() || !uuidPattern.test(entry.name)) {
+				continue;
+			}
+
+			const log: IParsedLog | undefined = await readLog(join(this.#directory, entry.name), entry.name);
+			if (log !== undefined) {
+				yield log;
+			}
+		}
 	}
 }

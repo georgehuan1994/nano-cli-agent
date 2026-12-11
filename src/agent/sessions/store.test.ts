@@ -3,7 +3,7 @@ import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_pr
 import { once } from "node:events";
 import { appendFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import type { IHistoryCommit } from "../context/sessionHistory.js";
@@ -13,6 +13,7 @@ import { type ISessionReview, sessionReview } from "./review.js";
 import {
 	type ISessionJournal, type ISessionWorkspace, readSessionWorkspace, SessionStore, type TSessionEventData,
 } from "./store.js";
+import { findWorkspaceGit } from "./workspace.js";
 
 interface IStoreFixture {
 	/** 夹具的唯一临时目录 */
@@ -233,15 +234,15 @@ async function keepDamagedLog(context: TestContext): Promise<void> {
 
 	const [created, started, finished]: string[] = (await readFile(log, "utf8")).trimEnd().split("\n");
 	assert.ok(created !== undefined && started !== undefined && finished !== undefined);
-	const future: string = started.replace("\"version\":1", "\"version\":3");
+	const future: string = started.replace("\"version\":1", "\"version\":4");
 	const badReference: string = JSON.stringify({
 		...writer.events[1], data: { type: "operation.finished", turnId: "one", operationId: "missing", result: {} },
 	});
 	const inputs: readonly [string, RegExp][] = [
 		[`${created}\nmissing-json\n${finished}\n`, /第 2 行损坏/u],
 		[`${created}\n${badReference}\n${finished}\n`, /第 2 行损坏/u],
-		[`${created}\n${future}\n${finished}\n`, /较新的版本 3/u],
-		[`${created}\n${future}`, /较新的版本 3/u],
+		[`${created}\n${future}\n${finished}\n`, /较新的版本 4/u],
+		[`${created}\n${future}`, /较新的版本 4/u],
 	];
 	for (const [simulatedLog, reason] of inputs) {
 		await writeFile(log, simulatedLog, "utf8");
@@ -267,12 +268,12 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	await writer.close();
 	const log: string = join(state, writer.id, "events.jsonl");
 	const original: string = await readFile(log, "utf8");
-	const future: string = original.replace("\"version\":1", "\"version\":3");
+	const future: string = original.replace("\"version\":1", "\"version\":4");
 	await writeFile(log, future, "utf8");
 	const reader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
 		assert.deepEqual(reader.events, []);
-		assert.match(reader.readOnlyReason ?? "", /较新的版本 3/u);
+		assert.match(reader.readOnlyReason ?? "", /较新的版本 4/u);
 		assert.equal(await readFile(log, "utf8"), future);
 		assert.equal((await store.list(workspace))[0]?.id, writer.id);
 		await assert.rejects(store.open({ executionRoot: join(workspace.executionRoot, "other") }, writer.id), /不属于/u);
@@ -284,13 +285,13 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	await assert.rejects(store.open(workspace, writer.id), /无法读取/u);
 	assert.deepEqual(await store.list(workspace), []);
 
-	const mixed: string = `${original}${JSON.stringify({ version: 3, seq: 2, sessionId: writer.id })}\n`;
+	const mixed: string = `${original}${JSON.stringify({ version: 4, seq: 2, sessionId: writer.id })}\n`;
 	await writeFile(log, mixed, "utf8");
 	assert.equal((await store.list(workspace))[0]?.id, writer.id);
 	const mixedReader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
 		assert.deepEqual(mixedReader.events, writer.events);
-		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 3/u);
+		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 4/u);
 		assert.equal(await readFile(log, "utf8"), mixed);
 	} finally {
 		await mixedReader.close();
@@ -397,6 +398,96 @@ async function identifyGitWorkspace(context: TestContext): Promise<void> {
 	assert.deepEqual(linked, { executionRoot: subdir, gitRoot: worktree, branch: undefined, head: main.head });
 }
 
+/**
+ * 跳过执行根和相对 PATH 中的假程序，只按确认过的绝对目录启动
+ * @param context 创建和清理独立 PATH 夹具
+ */
+async function locateGitOutsideWorkspace(context: TestContext): Promise<void> {
+	const { root, workspace }: IStoreFixture = await createFixture(context);
+	const name: string = process.platform === "win32" ? "git.exe" : "git";
+	const trusted: string = join(root, "Git bin");
+	const nested: string = join(workspace.executionRoot, "nested");
+	await mkdir(trusted);
+	await mkdir(nested);
+	await mkdir(join(workspace.executionRoot, ".git"));
+	await writeFile(join(workspace.executionRoot, name), "workspace sentinel", { mode: 0o755 });
+	await writeFile(join(trusted, name), "PATH sentinel", { mode: 0o755 });
+	const result: string | undefined = await findWorkspaceGit(nested, {
+		PATH: [".", workspace.executionRoot, `"${trusted}"`].join(delimiter),
+	});
+	assert.equal(result, await realpath(join(trusted, name)));
+	const untrusted: NodeJS.ProcessEnv = { PATH: [".", workspace.executionRoot].join(delimiter) };
+	assert.equal(await findWorkspaceGit(nested, untrusted), undefined);
+}
+
+/**
+ * 从同一日志恢复命名、归档和按执行根聚合的列表
+ * @param context 测试临时文件的清理上下文
+ */
+async function restoreSessionPreferences(context: TestContext): Promise<void> {
+	const { root, workspace, store }: IStoreFixture = await createFixture(context);
+	const first: ISessionJournal = await store.create(workspace);
+	/**
+	 * 找到改名归档后仍持续使用原标识的会话
+	 * @param item 列表返回的会话摘要
+	 */
+	function findSession(item: Awaited<ReturnType<SessionStore["list"]>>[number]): boolean {
+		return item.id === first.id;
+	}
+
+	try {
+		first.append({ type: "turn.started", turnId: "turn", prompt: "原始标题" });
+		assert.equal(first.append({
+			type: "session.preferences", preferences: { title: "跨平台标题", archived: true },
+		}).version, 3);
+		first.append({ type: "turn.finished", turnId: "turn", status: "cancelled", text: "已取消" });
+		assert.equal(first.events.at(-1)?.version, 3);
+	} finally {
+		await first.close();
+	}
+
+	const firstRoot: ISessionJournal = await store.create(workspace);
+	try {
+		firstRoot.append({ type: "turn.started", turnId: "first", prompt: "同一个项目" });
+	} finally {
+		await firstRoot.close();
+	}
+
+	const other: ISessionWorkspace = { executionRoot: join(root, "other") };
+	await mkdir(other.executionRoot);
+	const otherRoot: ISessionJournal = await store.create(other);
+	try {
+		otherRoot.append({ type: "turn.started", turnId: "second", prompt: "不同项目" });
+	} finally {
+		await otherRoot.close();
+	}
+
+	assert.deepEqual(await store.list(other), [{
+		id: otherRoot.id, title: "不同项目", updatedAt: otherRoot.events.at(-1)?.at, incomplete: true, branch: undefined,
+	}]);
+	assert.partialDeepStrictEqual((await store.list(workspace)).find(findSession), { title: "跨平台标题", archived: true });
+	const recent: Awaited<ReturnType<SessionStore["recentProjects"]>> = await store.recentProjects();
+	const recentRoots: Set<string> = new Set();
+	for (const project of recent) {
+		recentRoots.add(project.executionRoot);
+	}
+
+	assert.deepEqual(recentRoots, new Set([workspace.executionRoot, other.executionRoot]));
+	assert.equal(recent.length, 2);
+	const reopened: ISessionJournal = await store.open(workspace, first.id);
+	try {
+		reopened.append({ type: "session.preferences", preferences: { archived: false } });
+	} finally {
+		await reopened.close();
+	}
+
+	const active: Awaited<ReturnType<SessionStore["list"]>>[number] | undefined = (await store.list(workspace))
+		.find(findSession);
+	assert.ok(active);
+	assert.equal(active.title, "跨平台标题");
+	assert.equal(active.archived, undefined);
+}
+
 const gitAvailable: boolean = spawnSync("git", ["--version"], { stdio: "ignore", windowsHide: true }).status === 0;
 void test("SessionStore 恢复完整消息和晚到的 job.finished，并隔离执行根", restoreSession);
 void test("SessionStore 隐藏只有 session.created 的旧会话，保留已开始的中断和失败会话", omitLegacyEmptySession);
@@ -405,4 +496,6 @@ void test("SessionStore 发现损坏 JSONL 或较新版本时保留原日志并�
 void test("SessionStore 根据兼容的 session.created 身份只读打开未来版本", openFutureSession);
 void test("SessionStore 拒绝重复终态、无效操作引用和缺少 history 的成功轮次", rejectInvalidOrder);
 void test("SessionStore 在独立进程强退后释放 IPC 并接续下一条事件", releaseAfterCrash);
+void test("SessionStore 用 v3 日志恢复标题和归档并按执行根去重最近项目", restoreSessionPreferences);
 void test("readSessionWorkspace 区分普通目录、Git 分支和链接 worktree", { skip: !gitAvailable }, identifyGitWorkspace);
+void test("findWorkspaceGit 忽略当前执行根及 PATH 的相对目录", locateGitOutsideWorkspace);

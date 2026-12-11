@@ -1,5 +1,6 @@
 import type { IExecutionReport } from "../execution/types.js";
-import type { IVerificationSource } from "./events.js";
+import type { ISessionPreferences, IVerificationSource } from "./events.js";
+import { initialPlanState, type IPlanState } from "./plan.js";
 import type { TSessionEvent, TSessionEventData } from "./store.js";
 
 type TFinishedTurn = Extract<TSessionEventData, { type: "turn.finished" }>;
@@ -41,12 +42,18 @@ export interface ISessionRecovery {
 	readonly turns: readonly IRecordedTurn[];
 	/** 最近一条实际作业结算的 ISO 时间 */
 	readonly lastJobAt: string | undefined;
+	/** 当前规划模式和可继续的提问 */
+	readonly plan: IPlanState;
+	/** 用户写入的会话偏好 */
+	readonly preferences: ISessionPreferences;
 }
 
 /** 将恢复和实时事件归入同一组按轮次与操作编号索引的事实 */
 export class SessionRecords {
 	readonly #turns: Map<string, IRecordedTurn> = new Map();
 	#lastJobAt: string | undefined;
+	#plan: IPlanState = initialPlanState;
+	#preferences: ISessionPreferences = {};
 
 	/**
 	 * 从已校验的日志前缀开始记录
@@ -60,7 +67,18 @@ export class SessionRecords {
 
 	/** 读取当前收集到的轮次以及最近的作业结算时间 */
 	public snapshot(): ISessionRecovery {
-		return { turns: [...this.#turns.values()], lastJobAt: this.#lastJobAt };
+		return { turns: [...this.#turns.values()], lastJobAt: this.#lastJobAt, plan: this.plan,
+			preferences: this.preferences };
+	}
+
+	/** 返回当前规划快照，无需复制历史轮次 */
+	public get plan(): IPlanState {
+		return this.#plan;
+	}
+
+	/** 返回当前会话偏好，无需复制历史轮次 */
+	public get preferences(): ISessionPreferences {
+		return this.#preferences;
 	}
 
 	/**
@@ -73,7 +91,21 @@ export class SessionRecords {
 			return;
 		}
 
+		if (data.type === "session.preferences") {
+			this.#preferences = { ...this.#preferences, ...data.preferences };
+			return;
+		}
+
+		if (data.type === "plan.changed") {
+			this.#plan = data.plan;
+			return;
+		}
+
 		if (data.type === "turn.started") {
+			if (data.approvedPlan !== undefined) {
+				this.#plan = { active: false, revision: data.approvedPlan.version };
+			}
+
 			this.#turns.set(data.turnId, {
 				id: data.turnId, prompt: data.prompt, effects: new Map(),
 				...(data.rerunOf === undefined ? {} : { rerunOf: data.rerunOf }),
@@ -90,6 +122,10 @@ export class SessionRecords {
 			case "turn.finished":
 				turn.finish = data;
 				turn.finishAt = at;
+				if (data.plan !== undefined) {
+					this.#plan = data.plan;
+				}
+
 				break;
 			case "operation.started":
 				turn.effects.set(data.operationId, { id: data.operationId, tool: data.tool, target: data.target });
@@ -158,6 +194,11 @@ export function unsettledEffect(effect: IRecordedEffect): boolean {
  * @param recovery 已恢复的会话事实
  */
 export function recoveryContext(recovery: ISessionRecovery): string | undefined {
+	// 待处理的 Plan 答案已有可信副本，直接续接可避免重复拼接未完成轮的输入
+	if (recovery.plan.answer !== undefined) {
+		return undefined;
+	}
+
 	const pending: string[] = [];
 	const turns: readonly IRecordedTurn[] = recovery.turns;
 	for (let index: number = turns.length - 1; index >= 0 && pending.length < 24; index--) {

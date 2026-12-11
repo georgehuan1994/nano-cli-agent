@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { win32 } from "node:path";
 
+import { localChildEnvironment } from "../../localEnvironment.js";
 import type { IExecutionFailure, ILaunchRequest, TInputMode } from "../types.js";
 
 export interface IWindowsInvocation {
@@ -106,22 +107,23 @@ function executableDirectories(environment: NodeJS.ProcessEnv, root: string): st
 export function windowsChildEnvironment(
 	root: string, scratch: string, environment: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
+	const source: NodeJS.ProcessEnv = localChildEnvironment(environment);
 	const child: Record<string, string> = {};
 	for (const key of inheritedKeys) {
-		const value: string | undefined = environment[key];
+		const value: string | undefined = source[key];
 		if (value !== undefined) {
 			child[key] = value;
 		}
 	}
 
-	const windows: string = systemRoot(environment);
+	const windows: string = systemRoot(source);
 	const system32: string = win32.join(windows, "System32");
 	child["SystemRoot"] = windows;
 	child["ComSpec"] = win32.join(system32, "cmd.exe");
 	child["PATHEXT"] ??= ".COM;.EXE;.BAT;.CMD";
 	// 将 Nano 正在使用的 Node 放在前面，保证子命令按同一运行时启动
 	child["Path"] = [...new Set([
-		win32.dirname(process.execPath), system32, windows, ...executableDirectories(environment, root),
+		win32.dirname(process.execPath), system32, windows, ...executableDirectories(source, root),
 	])].join(";");
 	child["TEMP"] = scratch;
 	child["TMP"] = scratch;
@@ -133,7 +135,7 @@ export function windowsChildEnvironment(
  * @param root 启动时确认的工作区
  * @param environment 可信调用者的环境
  */
-function findShell(root: string, environment: NodeJS.ProcessEnv): IWindowsProgram | undefined {
+export function findShell(root: string, environment: NodeJS.ProcessEnv): IWindowsProgram | undefined {
 	const directories: string[] = executableDirectories(environment, root);
 	const programFiles: string | undefined = environment["ProgramW6432"] ?? environment["ProgramFiles"];
 	if (programFiles !== undefined) {

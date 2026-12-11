@@ -1,5 +1,7 @@
 import type { OpenAIChatLanguageModelOptions } from "@ai-sdk/openai";
 
+export type TReasoningEffort = NonNullable<OpenAIChatLanguageModelOptions["reasoningEffort"]>;
+
 export interface IOpenAIConfig {
 	/** OpenAI API 网关地址 */
 	baseURL: string;
@@ -9,8 +11,8 @@ export interface IOpenAIConfig {
 	searchApiKey?: string | undefined;
 	/** 模型名称 */
 	modelName: string;
-	/** 推理强度 */
-	reasoningEffort: NonNullable<OpenAIChatLanguageModelOptions["reasoningEffort"]>;
+	/** 推理强度，模型不支持该参数时省略 */
+	reasoningEffort?: TReasoningEffort | undefined;
 	/** 上下文窗口大小，单位为 token */
 	contextWindow?: number | undefined;
 }

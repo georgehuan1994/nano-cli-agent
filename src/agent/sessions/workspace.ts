@@ -1,6 +1,11 @@
 import { execFile } from "node:child_process";
-import { realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, realpath, stat } from "node:fs/promises";
+import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
+
+import { localChildEnvironment } from "../localEnvironment.js";
+import { findProjectRoot } from "../system/projectInstructions.js";
 
 export interface ISessionWorkspace {
 	/** CLI 固定的执行目录，使用真实绝对路径 */
@@ -17,25 +22,84 @@ const execGit: typeof execFile.__promisify__ = promisify(execFile);
 
 /** 让查询以当前工作树为准，忽略父进程传入的 Git 路径和配置 */
 export function gitWorkspaceEnvironment(): NodeJS.ProcessEnv {
-	const env: NodeJS.ProcessEnv = { ...process.env };
+	const env: NodeJS.ProcessEnv = localChildEnvironment();
 	for (const key of Object.keys(env)) {
 		if (key.toUpperCase().startsWith("GIT_")) {
 			env[key] = undefined;
 		}
 	}
 
+	// 只读查询缺少 Git 对象时明确失败，禁止远程懒加载及凭据询问
+	env["GIT_NO_LAZY_FETCH"] = "1";
+	env["GIT_ALLOW_PROTOCOL"] = "";
+	env["GIT_TERMINAL_PROMPT"] = "0";
 	return env;
 }
 
 /**
+ * 以 PATH 的绝对目录定位 Git，跳过当前工作区中甚至通过链接暴露的程序
+ * @param root 已解析的工作区或 Git 根目录
+ * @param env 用户进程环境
+ */
+export async function findWorkspaceGit(
+	root: string, env: NodeJS.ProcessEnv = process.env,
+): Promise<string | undefined> {
+	let worktree: string;
+	try {
+		// 从子目录启动时也排除工作树上层目录中的程序
+		worktree = await findProjectRoot(root);
+	} catch {
+		return undefined;
+	}
+
+	/**
+	 * 找到平台保留任意大小写的 PATH 键
+	 * @param key 环境变量的原始名称
+	 */
+	function isPathKey(key: string): boolean {
+		return process.platform === "win32" ? key.toUpperCase() === "PATH" : key === "PATH";
+	}
+
+	const pathKey: string | undefined = Object.keys(env).find(isPathKey);
+	const path: string = pathKey === undefined ? "" : env[pathKey] ?? "";
+	const executable: string = process.platform === "win32" ? "git.exe" : "git";
+	for (const entry of path.split(delimiter)) {
+		const directory: string = entry.replace(/^"|"$/gu, "");
+		if (!isAbsolute(directory)) {
+			continue;
+		}
+
+		try {
+			const candidate: string = await realpath(join(directory, executable));
+			const withinWorkspace: string = relative(worktree, candidate);
+			if (withinWorkspace !== ".." && !withinWorkspace.startsWith(`..${sep}`) && !isAbsolute(withinWorkspace)) {
+				continue;
+			}
+
+			if ((await stat(candidate)).isFile()) {
+				await access(candidate, constants.X_OK);
+				return candidate;
+			}
+		} catch {
+			// PATH 上的多余条目很常见，继续查找可实际执行的 Git
+		}
+	}
+
+	return undefined;
+}
+
+/**
  * 从明确的执行根查询本地 Git 元数据
+ * @param git 已定位的 Git 程序绝对路径
  * @param root 已解析的执行根
  * @param args Git 内置只读命令及参数
  * @param signal 用于取消本次 Git 查询的信号
  */
-async function gitValue(root: string, args: readonly string[], signal?: AbortSignal): Promise<string | undefined> {
+async function gitValue(
+	git: string, root: string, args: readonly string[], signal?: AbortSignal,
+): Promise<string | undefined> {
 	try {
-		const { stdout }: { stdout: string } = await execGit("git", [...args], {
+		const { stdout }: { stdout: string } = await execGit(git, ["--no-optional-locks", ...args], {
 			cwd: root, env: gitWorkspaceEnvironment(), windowsHide: true, timeout: 3_000, encoding: "utf8", signal,
 		});
 		const value: string = stdout.replace(/\r?\n$/u, "");
@@ -56,16 +120,18 @@ async function gitValue(root: string, args: readonly string[], signal?: AbortSig
 export async function readSessionWorkspace(executionRoot: string, signal?: AbortSignal): Promise<ISessionWorkspace> {
 	signal?.throwIfAborted();
 	const root: string = await realpath(executionRoot);
+	const git: string | undefined = await findWorkspaceGit(root);
 	signal?.throwIfAborted();
-	const gitRootValue: string | undefined = await gitValue(root, ["rev-parse", "--show-toplevel"], signal);
+	const gitRootValue: string | undefined = git === undefined ? undefined
+		: await gitValue(git, root, ["rev-parse", "--show-toplevel"], signal);
 	signal?.throwIfAborted();
-	if (gitRootValue === undefined) {
+	if (git === undefined || gitRootValue === undefined) {
 		return { executionRoot: root };
 	}
 
 	const [gitRoot, branch, head]: [string, string | undefined, string | undefined] = await Promise.all([
-		realpath(gitRootValue), gitValue(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal),
-		gitValue(root, ["rev-parse", "--verify", "HEAD"], signal),
+		realpath(gitRootValue), gitValue(git, root, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal),
+		gitValue(git, root, ["rev-parse", "--verify", "HEAD"], signal),
 	]);
 	signal?.throwIfAborted();
 	return { executionRoot: root, gitRoot, branch, head };

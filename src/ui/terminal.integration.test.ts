@@ -1108,6 +1108,167 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 	}
 }
 
+/** 在真实终端中恢复待答卡，修订并批准当前 Plan，再拒绝实施轮的宿主操作 */
+async function planConpty(): Promise<void> {
+	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nano-m3-conpty-"));
+	const workspace: string = join(scratch, "workspace");
+	const stateRoot: string = join(scratch, "profile", ".nano-cli-agent", "state");
+	const requests: IChatBody[] = [];
+	let failure: unknown;
+	/**
+	 * 向 SDK 返回一条带稳定 ID 的规划或宿主工具调用
+	 * @param response 回环网关当前的 SSE 响应
+	 * @param id 用于核对恢复后调用和结果配对的编号
+	 * @param name 将由本轮模式校验的工具名
+	 * @param input 工具的实际调用参数
+	 */
+	function callTool(response: ServerResponse, id: string, name: string, input: object): void {
+		sendChat(response, { role: "assistant", tool_calls: [{
+			index: 0, id, type: "function", function: { name, arguments: JSON.stringify(input) },
+		}] }, false);
+	}
+
+	/**
+	 * 校验恢复阶段给模型的消息，并按用户操作返回对应的计划版本
+	 * @param request 回环网关接到的请求
+	 * @param response 提供模型结果的流
+	 */
+	async function respond(request: IncomingMessage, response: ServerResponse): Promise<void> {
+		const data: IChatBody = await readChat(request);
+		requests.push(data);
+		const last: IChatMessage | undefined = data.messages.at(-1);
+		if (last?.content === "m3-plan") {
+			callTool(response, "m3-ask", "askUser", { prompt: "m3-question-marker", options: ["m3-alpha", "m3-beta"] });
+		} else if (last?.content === "m3-beta") {
+			assert.equal(data.messages.at(-2)?.tool_call_id, "m3-ask");
+			assert.equal(data.messages.at(-3)?.tool_calls?.[0]?.id, "m3-ask");
+			callTool(response, "m3-propose1", "proposePlan", {
+				goal: "m3-plan-first", steps: ["prepare changes"], acceptance: ["run checks"],
+			});
+		} else if (last?.content === "m3-revise") {
+			callTool(response, "m3-propose2", "proposePlan", {
+				goal: "m3-plan-revised", steps: ["prepare changes"], acceptance: ["verify before finishing"],
+			});
+		} else if (last?.role === "user" && last.content?.startsWith("实施已批准的计划 v2") === true) {
+			assert.match(last.content, /m3-plan-revised/u);
+			callTool(response, "m3-host", "execCommand", {
+				command: "Write-Output 'fixture should remain denied'", description: "m3-host-approval",
+				inputMode: "pty", hostReason: "需要验证当前审批入口",
+			});
+		} else if (last?.tool_call_id === "m3-host") {
+			assert.match(last.content ?? "", /denied/u);
+			sendChat(response, { role: "assistant", content: "m3-implementation-denied" }, true);
+		} else {
+			assert.fail(`M3 收到未预期的请求：${JSON.stringify(last)}`);
+		}
+	}
+
+	/**
+	 * 在模型夹具失败时保留原始异常，便于定位终端超时
+	 * @param request 当前网关请求
+	 * @param response 异常时终止的响应
+	 */
+	function handle(request: IncomingMessage, response: ServerResponse): void {
+		/**
+		 * 保留第一条能解释网关中断的错误
+		 * @param error 夹具断言或请求处理异常
+		 */
+		function fail(error: unknown): void {
+			failure ??= error;
+			response.destroy();
+		}
+
+		void respond(request, response).catch(fail);
+	}
+
+	const server: Server = createServer(handle);
+	let active: IConpty | undefined;
+	try {
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address: ReturnType<Server["address"]> = server.address();
+		const port: number | undefined = typeof address === "object" ? address?.port : undefined;
+		assert.ok(port !== undefined);
+		await mkdir(workspace);
+		active = await startConpty(invocation(workspace, scratch, port));
+		await active.waitFor("Ask nca", 0, 20_000);
+		await active.press("/plan\r");
+		await active.waitFor("输入规划目标");
+		await active.press("m3-plan\r");
+		await active.waitFor("m3-question-marker");
+		const id: string = await waitForFirstSession(stateRoot);
+		const questionEvent: ISessionEvent["data"] | undefined = (await readFixtureEvents(stateRoot, id)).at(-1)?.data;
+		assert.ok(questionEvent?.type === "turn.finished" && questionEvent.plan?.question !== undefined);
+		const questionId: string = questionEvent.plan.question.id;
+		assert.equal(existsSync(join(workspace, ".nano-cli-agent-history.jsonl")), false);
+		assert.equal(requests.length, 1);
+		const dismissStart: number = active.offset();
+		await active.press("\u001b");
+		await active.waitFor("返回提问或计划", dismissStart);
+		await exitConpty(active);
+
+		active = await startConpty(invocation(workspace, scratch, port, undefined, "resume", id));
+		await active.waitFor("m3-question-marker", 0, 20_000);
+		await active.waitFor("PgUp/PgDn 正文");
+		assert.equal(requests.length, 1);
+		const questionSelection: number = active.offset();
+		await active.press("\u001b[B");
+		// 差分渲染只更新选中标记，答案由随后收到的模型请求核对
+		await active.waitFor("›", questionSelection);
+		await active.press("\r");
+		await active.waitFor("m3-plan-first");
+		await active.press("\r");
+		const logPath: string = join(stateRoot, id, "events.jsonl");
+		const revisionSignal: AbortSignal = AbortSignal.timeout(7_000);
+		while (!/"type":"plan\.changed","plan":\{"active":true,"revision":1\}/u.test(await readFile(logPath, "utf8"))) {
+			await delay(30, undefined, { signal: revisionSignal });
+		}
+
+		await active.press("m3-revise\r");
+		await active.waitFor("m3-plan-revised");
+		const approvalSelection: number = active.offset();
+		await active.press("\u001b[B");
+		await active.waitFor("›", approvalSelection);
+		await active.press("\r");
+		await active.waitFor("› 3. No, and tell nca");
+		await active.press("\r");
+		await active.waitFor("m3-implementation-denied");
+		await waitForCompletedTurn(stateRoot, "m3-implementation-denied");
+		await exitConpty(active);
+
+		const events: readonly ISessionEvent[] = await readFixtureEvents(stateRoot, id);
+		const answers: string[] = [];
+		const approved: number[] = [];
+		for (const { data } of events) {
+			if (data.type === "plan.changed" && data.plan.answer !== undefined) {
+				answers.push(data.plan.answer.questionId);
+			} else if (data.type === "turn.started" && data.approvedPlan !== undefined) {
+				approved.push(data.approvedPlan.version);
+			}
+		}
+
+		assert.deepEqual(answers, [questionId]);
+		assert.deepEqual(approved, [2]);
+		assert.equal(requests.length, 5);
+	} catch (error) {
+		if (failure !== undefined) {
+			throw new AggregateError([error, failure], "回环网关执行 M3 脚本失败", { cause: error });
+		}
+
+		throw error;
+	} finally {
+		try {
+			await active?.job.stop();
+		} finally {
+			server.closeAllConnections();
+			server.close();
+			if (await realpath(scratch) === scratch) {
+				await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+			}
+		}
+	}
+}
+
 if (installedBin === undefined) {
 	void test("OpenTUI 在真实 ConPTY 上取消、批准、输入并撤销宿主作业",
 		{ skip: !hasConpty }, interactiveSourceConpty);
@@ -1124,6 +1285,7 @@ if (installedBin === undefined) {
 		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "before-result"));
 	void test("M1b ConPTY 在工具结果后断开网关，续接保留已确认的退出码",
 		fixtureOptions, selfDevelopmentBaseline.bind(undefined, "after-result"));
+	void test("M3 ConPTY 恢复 askUser 并修订和批准 Plan，拒绝实施轮的宿主操作", fixtureOptions, planConpty);
 } else {
 	void test("Windows 安装命令验证 workspace 边界、宿主审批与 ConPTY 回收",
 		{ timeout: 60_000 }, interactiveInstalledConpty.bind(undefined, "host"));

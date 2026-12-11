@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { isAbsolute, relative, sep } from "node:path";
 
 import {
-	bold, BoxRenderable, dim, type RenderContext, ScrollBoxRenderable, type StyledText, t, TextRenderable,
+	bold, BoxRenderable, dim, type KeyEvent, type RenderContext, ScrollBoxRenderable, type StyledText, t, TextRenderable,
 } from "@opentui/core";
 
 import type { ISessionSummary } from "../agent/sessions/store.js";
@@ -197,13 +197,19 @@ export class TerminalSessionPicker {
 	public readonly view: BoxRenderable;
 	private readonly theme: ITerminalTheme;
 	private readonly rows: TextRenderable[] = [];
+	private readonly filter: TextRenderable;
 	private readonly empty: TextRenderable;
 	private readonly details: TextRenderable;
 	private readonly notice: TextRenderable;
 	private readonly hint: TextRenderable;
+	private source: readonly ISessionSummary[] = [];
 	private items: readonly ISessionSummary[] = [];
+	private archived: boolean = false;
+	private filtering: boolean = false;
+	private query: string = "";
 	private index: number = 0;
 	private pageSize: number = 1;
+	private height: number = 0;
 
 	/**
 	 * 建立按可见行复用的选择面板
@@ -219,6 +225,10 @@ export class TerminalSessionPicker {
 		this.view.add(new TextRenderable(context, {
 			content: t`${bold("恢复当前目录的会话")}`, fg: theme.text, height: 1, flexShrink: 0,
 		}));
+		this.filter = new TextRenderable(context, {
+			fg: theme.text, width: "100%", height: 1, flexShrink: 0, truncate: true,
+		});
+		this.view.add(this.filter);
 		for (let slot: number = 0; slot < 8; slot++) {
 			const row: TextRenderable = new TextRenderable(context, {
 				height: 2, width: "100%", flexShrink: 0, wrapMode: "none", truncate: true, visible: false,
@@ -255,9 +265,8 @@ export class TerminalSessionPicker {
 	 * @param height 分配给会话选择器的行数
 	 */
 	public resize(height: number): void {
-		const pageSize: number = Math.max(1, Math.min(this.rows.length, Math.floor((height - 5) / 2)));
-		if (this.pageSize !== pageSize) {
-			this.pageSize = pageSize;
+		if (this.height !== height) {
+			this.height = height;
 			this.draw();
 		}
 	}
@@ -268,14 +277,79 @@ export class TerminalSessionPicker {
 	 * @param notice 当前选择器需要展示的恢复提醒
 	 */
 	public show(items: readonly ISessionSummary[] | undefined, notice: string | undefined): void {
+		const reopening: boolean = !this.view.visible;
 		this.view.visible = items !== undefined;
 		this.notice.visible = notice !== undefined;
 		this.notice.content = notice === undefined ? "" : safeTerminalText(notice);
-		if (items !== undefined && items !== this.items) {
-			this.items = items;
-			this.index = 0;
-			this.draw();
+		if (items !== undefined && (reopening || items !== this.source)) {
+			const selected: string | undefined = reopening ? undefined : this.selected?.id;
+			if (reopening) {
+				this.archived = false;
+				this.filtering = false;
+				this.query = "";
+			}
+
+			this.source = items;
+			this.applyFilter(selected);
 		}
+	}
+
+	/**
+	 * 处理标题编辑和归档视图切换，导航键继续由终端处理
+	 * @param key 当前终端独占的按键
+	 */
+	public handleFilterKey(key: KeyEvent): boolean {
+		if (key.ctrl || key.meta || key.option || key.super === true || key.hyper === true) {
+			return false;
+		}
+
+		if (this.filtering) {
+			if (key.name === "escape" || key.name === "return") {
+				this.filtering = false;
+				this.draw();
+			} else if (key.name === "backspace") {
+				this.query = Array.from(this.query).slice(0, -1).join("");
+				this.applyFilter();
+			} else if (key.sequence !== "" && /^[^\p{Cc}\p{Cs}]+$/u.test(key.sequence)) {
+				this.addFilterText(key.sequence);
+			} else {
+				return false;
+			}
+
+			return true;
+		}
+
+		if (key.repeated === true) {
+			return false;
+		}
+
+		if (key.name === "/") {
+			this.filtering = true;
+			this.draw();
+			return true;
+		}
+
+		if (key.name.toLowerCase() === "a") {
+			this.archived = !this.archived;
+			this.applyFilter();
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * 在标题筛选时接收正常文本或粘贴内容
+	 * @param text 终端交付的待筛选输入
+	 */
+	public addFilterText(text: string): boolean {
+		if (!this.view.visible || !this.filtering) {
+			return false;
+		}
+
+		this.query = Array.from(this.query + safeTerminalText(text).replace(/\s+/gu, " ")).slice(0, 100).join("");
+		this.applyFilter();
+		return true;
 	}
 
 	/**
@@ -292,8 +366,42 @@ export class TerminalSessionPicker {
 		}
 	}
 
+	/**
+	 * 依据标题子串及归档状态重建列表
+	 * @param selected 更新前需要保留的会话 ID
+	 */
+	private applyFilter(selected?: string): void {
+		const query: string = this.query.trim().toLowerCase();
+		const archived: boolean = this.archived;
+		/**
+		 * 显示归档状态和标题都匹配的会话
+		 * @param entry 可恢复会话的摘要
+		 */
+		function matches(entry: ISessionSummary): boolean {
+			return (entry.archived === true) === archived && sessionLabel(entry.title).toLowerCase().includes(query);
+		}
+
+		/**
+		 * 找到刷新前保持选中的会话
+		 * @param entry 过滤后的会话候选
+		 */
+		function isSelected(entry: ISessionSummary): boolean {
+			return entry.id === selected;
+		}
+
+		this.items = this.source.filter(matches);
+		this.index = Math.max(0, this.items.findIndex(isSelected));
+		this.draw();
+	}
+
 	/** 绘制可见窗口、时间和当前项的完整标识 */
 	private draw(): void {
+		const status: string = this.archived ? "已归档" : "未归档";
+		this.filter.visible = this.archived || this.filtering || this.query !== "";
+		this.filter.content = `${status} · 标题筛选 ${this.query === "" ? "全部" : this.query}${this.filtering ? "▏" : ""}`;
+		this.filter.fg = this.filtering ? this.theme.text : this.theme.muted;
+		const padding: number = this.filter.visible ? 6 : 5;
+		this.pageSize = Math.max(1, Math.min(this.rows.length, Math.floor((this.height - padding) / 2)));
 		const first: number = Math.max(0, Math.min(this.index - Math.floor(this.pageSize / 2),
 			this.items.length - this.pageSize));
 		for (const [slot, row] of this.rows.entries()) {
@@ -314,8 +422,11 @@ export class TerminalSessionPicker {
 
 		const selected: ISessionSummary | undefined = this.selected;
 		this.empty.visible = selected === undefined;
+		this.empty.content = this.query !== "" ? "没有匹配标题的会话"
+			: this.archived ? "当前目录暂无归档会话" : "当前目录暂无可恢复的会话";
 		this.details.visible = selected !== undefined;
 		this.details.content = selected === undefined ? "" : `ID ${safeTerminalText(selected.id)}`;
-		this.hint.content = selected === undefined ? "Esc 返回" : "↑/↓ 选择 · Enter 恢复 · Esc 返回";
+		this.hint.content = this.filtering ? "Enter 完成筛选 · Esc 结束编辑"
+			: `↑/↓ 选择 · Enter 恢复${this.archived ? " · U 取消归档" : ""} · / 筛选 · A 切换归档 · Esc 返回`;
 	}
 }

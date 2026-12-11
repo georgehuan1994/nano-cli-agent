@@ -81,6 +81,7 @@ class LocalController implements TTerminalController {
 	public referenceFailure: string | undefined;
 	public referenceGate: Promise<void> | undefined;
 	public readonly decisions: IDecision[] = [];
+	public readonly selections: [string, number, string | undefined][] = [];
 	public readonly reruns: [string, string][] = [];
 	public cancellations: number = 0;
 	public readonly terminals: Map<string, LocalPty> = new Map<string, LocalPty>();
@@ -180,6 +181,23 @@ class LocalController implements TTerminalController {
 	/** 关闭恢复列表并把输入权交回编辑器 */
 	public dismissSessionPicker(): void {
 		this.update({ sessionPicker: undefined });
+	}
+
+	/**
+	 * 记录键盘处理后的计划、问答或项目选项
+	 * @param id 用户确认的画面编号
+	 * @param index 面板中的选项位置
+	 * @param answer 自由输入的答复
+	 */
+	public choose(id: string, index: number, answer?: string): Promise<void> {
+		this.selections.push([id, index, answer]);
+		this.update({ choice: undefined });
+		return Promise.resolve();
+	}
+
+	/** 关闭当前本地面板并把焦点还给对话 */
+	public dismissChoice(): void {
+		this.update({ choice: undefined });
 	}
 
 	/** 记录真实退出快捷键 */
@@ -1184,6 +1202,43 @@ async function selectFileReference(): Promise<void> {
 	}
 }
 
+/** 检查 Plan 卡的自由输入、可见确认和对话草稿恢复 */
+async function planChoiceInput(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 24, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		assert.ok(editor instanceof TextareaRenderable);
+		await fixture.mockInput.pasteBracketedText("原有草稿");
+		app.update({ planning: true, planBlocked: true, choice: {
+			id: "question-42", title: "Plan · 等待回答", text: "请选择排序规则", options: ["按时间", "自由输入", "取消问题"],
+			freeTextIndex: 1,
+		} });
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.selections, []);
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /请选择排序规则/u);
+		fixture.mockInput.pressArrow("down");
+		fixture.mockInput.pressEnter();
+		await fixture.mockInput.pasteBracketedText("保留中文🙂");
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.deepEqual(app.selections, [["question-42", 1, "保留中文🙂"]]);
+		assert.equal(editor.plainText, "原有草稿");
+
+		app.update({ planBlocked: false, failedDraft: { turnId: "round-1", text: "预算不足的输入" } });
+		assert.equal(editor.plainText, "原有草稿");
+		editor.setText("");
+		app.update({ failedDraft: { turnId: "round-2", text: "再次核对预算" } });
+		assert.equal(editor.plainText, "再次核对预算");
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+void test("OpenTUI Plan 卡只确认已显示的选项，自由回答不覆盖对话草稿", planChoiceInput);
 void test("OpenTUI @ 文件选择在 Unicode 光标插入引用并保留过期草稿", selectFileReference);
 void test("OpenTUI 首页提供命令与快捷键帮助，窄屏审批返回后保留草稿", startAndHelp);
 void test("OpenTUI 在亮色窄屏显示欢迎页，操作入口可点击并随新会话恢复", welcomeActions);
