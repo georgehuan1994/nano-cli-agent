@@ -29,7 +29,7 @@ Linux 发布包只携带示例配置。运行时优先读取当前进程的环�
 
 ### Windows
 
-安装目录为 `%USERPROFILE%\.nano-cli-agent\install`，安装程序会把 `nca` 加入用户 PATH。若此前通过安装包使用 `agi`，升级会将它替换为 `nca`。启动需要 Windows Terminal，并启用 `wt.exe` 应用执行别名。
+安装目录为 `%USERPROFILE%\.nano-cli-agent\install`，安装程序会把 `nca` 加入用户 PATH。若此前通过安装包使用 `agi`，升级会将它替换为 `nca`。普通 `nca` 使用 Windows Terminal 的 `wt.exe` 应用执行别名打开独立窗口。要在当前终端运行 ZIP 安装版，使用 `nca --inline`。恢复会话可用 `nca --inline resume [id]`，退出码返回调用终端。
 
 安装包携带构建时的 `.env`。启动时优先读取进程环境变量，再读取随当前版本安装的配置文件。含有有效密钥的 ZIP 应私下保存和传递。
 
@@ -40,7 +40,8 @@ Linux 发布包只携带示例配置。运行时优先读取当前进程的环�
 | 环境变量 | 用途 |
 | --- | --- |
 | `OPENAI_BASE_URL` | OpenAI 兼容网关地址，保留 `/v1` 等前缀，也接受完整的 `/chat/completions` 地址。 |
-| `OPENAI_API_KEY` | 网关的 Bearer 密钥。调用网页搜索时，该密钥也会发送给 DeepSeek。 |
+| `OPENAI_API_KEY` | 模型网关的 Bearer 密钥。 |
+| `DEEPSEEK_SEARCH_API_KEY` | DeepSeek Search API 的密钥，选填。留空时网页搜索不可用。 |
 | `OPENAI_MODEL` | 网关识别的模型 ID。 |
 | `OPENAI_REASONING_EFFORT` | 可选，默认 `medium`。支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，实际可用值由模型和网关决定。 |
 | `OPENAI_CONTEXT_WINDOW` | 可选，填写模型实际上下文窗口的 token 数，启用本地估算和滚动摘要。 |
@@ -58,6 +59,8 @@ Linux 发布包只携带示例配置。运行时优先读取当前进程的环�
 | 打开快捷键帮助或会话状态 | 空白输入区按 `?`，或输入 `/help`、`/status`。 |
 | 查找命令 | 在空白输入区键入 `/`，用 ↑ / ↓ 选择、Enter 执行、Tab 补全。 |
 | 新开或恢复会话 | `/new` 新开会话，`/resume` 用方向键选择会话并按 Enter 恢复，`/resume <id>` 直接恢复。 |
+| 审阅改动和验证 | `/review` 打开审阅，Tab 切换轮次和工作树，方向键选中条目，Enter 查看详情。 |
+| 引用文件 | 在输入处键入 `@`，输入路径关键词，Enter 预览，再按 Enter 插入引用。 |
 | 发送消息或插入换行 | Enter 或 Shift+Enter。支持粘贴多行文本，忙碌时保留未发送的草稿。 |
 | 浏览输入历史 | ↑ / ↓。返回最新位置可恢复未提交的草稿。 |
 | 查看已执行的工具 | 空白输入区按 Ctrl+O 展开或收起当轮或最近一轮的工具详情。Alt+↑ / ↓ 选择单条记录，Alt+Enter 展开或收起。 |
@@ -67,15 +70,23 @@ Linux 发布包只携带示例配置。运行时优先读取当前进程的环�
 
 已发送的输入保存在启动目录的 `.nano-cli-agent-history.jsonl`，以便下次启动时使用方向键回翻。文件为明文，已由 Git 忽略。删除它即可清除跨会话的输入历史。当前会话的回复和工具结果可通过 `searchHistory` 和 `readHistoryItem` 回查。启用上下文窗口估算后，输入超过窗口的 80% 时会调用当前模型摘要较早的轮次。原记录仍可回查，摘要请求按网关的用量规则计费。
 
-网页搜索使用独立的 DeepSeek Search API，并展示查询结果和来源。搜索返回 HTTP 401 时，可核对同一个 `OPENAI_API_KEY` 是否也支持 DeepSeek 官方搜索。 [DeepSeek 搜索文档](https://api-docs.deepseek.com/zh-cn/guides/search/)
+配置 `DEEPSEEK_SEARCH_API_KEY` 后，网页搜索会展示查询结果和来源。可用 `/status` 查看搜索是否已启用。搜索返回 HTTP 401 时，请检查搜索密钥。 [DeepSeek 搜索文档](https://api-docs.deepseek.com/zh-cn/guides/search/)
+
+### 审阅与引用
+
+`/review` 显示已确认的补丁、待核实事项和验证日志。工作树视图列出暂存、未暂存和未跟踪的改动，按 `G` 刷新。选中条目后可按 `P` 在 VS Code 打开项目，按 `O` 打开文件，或按 `C` 复制路径。选中已结算的原始命令，按 `R` 核对命令、目录、输入模式和权限范围，再按 Enter 确认重跑。重跑经过当前会话的权限流程，并留下独立记录。选中仍在运行的后台作业时，按 `S` 可以停止。
+
+文件引用可直接编辑，例如 `@"src/ui/terminal.ts":L30-L60`。Git 目录从工作树根解析，普通目录从执行根解析。发送时会重新读取所选行段，并将摘录及来源发给模型。文件缺失、行号失效或内容超出预算时，输入框保留草稿以便修正。
+
+每个交互轮次最多发起 30 次模型请求，包括历史摘要，并在活动时间达到 15 分钟时停止。宿主审批等待单独计时。达到上限后可发送新消息续接，已交回的后台作业仍可查看和停止。
 
 ### 恢复会话
 
 `nca` 在当前执行目录打开欢迎页，发送第一条消息时才保存会话。`nca resume` 显示该目录最近活动的已开始会话，`nca resume <id>` 直接打开指定会话。源码入口使用 `pnpm start resume [id]`。保存后可从 `/status` 查看会话 ID。不同执行目录和 Git worktree 分开记录。
 
-恢复后可查看原请求、已确认的操作和待核实事项。发送新消息后才会请求模型，旧工具调用会作为历史供核对。后台作业和宿主授权的有效期随原运行进程结束。另一个终端持有会话时，当前终端可以只读查看已保存的记录。
+恢复后可查看原请求、已确认的操作、待核实事项和上次运行的验证证据。发送新消息后才会请求模型，旧工具调用会作为历史供核对。后台作业和宿主授权的有效期随原运行进程结束。另一个终端持有会话时，当前终端可以只读查看已保存的记录。
 
-会话日志是本机明文，包含对话和执行结果。Windows 保存在 `%USERPROFILE%\.nano-cli-agent\state`，Linux 保存在 `$XDG_STATE_HOME/nano-cli-agent`，未设置时使用 `~/.local/state/nano-cli-agent`。每个会话目录中的 `events.jsonl` 保存已记录的事件。日志尾行因意外退出被截断时，下一次获得写入权的进程会先备份尾行再修复。
+会话日志是本机明文，包含对话、发送的文件摘录和执行结果。Windows 保存在 `%USERPROFILE%\.nano-cli-agent\state`，Linux 保存在 `$XDG_STATE_HOME/nano-cli-agent`，未设置时使用 `~/.local/state/nano-cli-agent`。每个会话目录中的 `events.jsonl` 保存已记录的事件。新版可继续写入已有会话，旧版遇到新版事件时可只读查看可识别的记录前缀。日志尾行因意外退出被截断时，下一次获得写入权的进程会先备份尾行再修复。
 
 ## 工作区与宿主授权
 
@@ -121,7 +132,7 @@ pnpm start
 | --- | --- |
 | Windows npm `.tgz` | 本地运行 `pnpm test:package:windows`，从干净安装验证真实 TUI 和本地执行。可加 `--require-standard-account` 要求使用普通账户。仓库中的 Windows 包端到端工作流目前停用。 |
 | Windows ZIP | 用普通账户解压发布包、运行 `install.cmd`、重开终端，并用 `nca` 验证 Windows Terminal 启动和会话恢复。 |
-| Linux `tar.gz` | 以普通用户运行 `pnpm test:package:linux`，覆盖干净安装、同一包重复安装、真实 TUI、会话恢复、权限、PTY 和进程回收。隔离后端不可用时可加 `--allow-unavailable` 验收降级路径。 |
+| Linux `tar.gz` | 以普通用户运行 `pnpm test:package:linux`，覆盖干净安装、同一包重复安装、真实 TUI、会话恢复、审阅证据、权限、PTY 和进程回收。隔离后端不可用时可加 `--allow-unavailable` 验收降级路径。 |
 | 从源码直接安装 | 运行 `pnpm build:install`，再通过用户 PATH 启动 `nca`，核对实际加载的版本和会话恢复。 |
 
 验证旧版升级时，从已安装的旧版保存一条会话，再安装候选版，核对网关配置和会话恢复。记录旧版与候选版的版本或提交、所用安装入口、账户类型和结果。 [当前候选验收记录](docs/nca-coding-agent-implementation-plan.md#当前候选验收记录)

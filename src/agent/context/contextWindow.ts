@@ -13,6 +13,7 @@ import { DEFAULT_ENCODING, type EncodingName, modelToEncodingMap } from "gpt-tok
 import type { IOpenAIConfig } from "../../types.js";
 import { filterCompatibleMessages } from "../system/filterMessages.js";
 import { INTERACTIVE_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT } from "../system/prompt.js";
+import type { TurnBudget } from "../turnBudget.js";
 import type { HistoryTurn, IHistoryCheckpoint, IHistoryEntry, IHistoryItem } from "./sessionHistory.js";
 
 const TEXT_OPTIONS: { disallowedSpecial: Set<string> } = { disallowedSpecial: new Set() };
@@ -53,6 +54,57 @@ function describeTools(tools: ToolSet): string {
 	}
 
 	return JSON.stringify(definitions);
+}
+
+/**
+ * 估算一条序列化消息和协议字段的 token 数
+ * @param message 发送给模型的消息
+ * @param encoding 当前模型的本地编码器
+ */
+function messageWeight(message: ModelMessage, encoding: GptEncoding): number {
+	return encoding.countTokens(JSON.stringify(message), TEXT_OPTIONS) + 4;
+}
+
+/**
+ * 估算每一步都会发送的系统提示和工具声明
+ * @param systemPrompt 当前轮次固定的系统提示
+ * @param tools 发送给模型的工具声明
+ * @param encoding 当前模型的本地编码器
+ */
+function fixedWeight(systemPrompt: string, tools: ToolSet, encoding: GptEncoding): number {
+	return messageWeight({ role: "system", content: systemPrompt }, encoding)
+		+ encoding.countTokens(describeTools(tools), TEXT_OPTIONS) + 4;
+}
+
+/**
+ * 检查不能随历史压缩而移除的输入
+ * @param weight 系统提示、工具声明和必选消息的总 token 数
+ * @param budget 单次请求允许使用的输入 token 数
+ */
+function checkPinnedWeight(weight: number, budget: number): void {
+	if (weight > budget) {
+		throw new ContextWindowError("当前用户输入、系统提示和工具声明已超过输入预算，请缩短输入或检查窗口配置。");
+	}
+}
+
+/**
+ * 提交前预检系统提示、工具声明和包含引用的用户消息，不发送模型请求
+ * @param config 本轮模型和上下文窗口设置
+ * @param tools 本轮声明的工具
+ * @param systemPrompt 本轮固定的系统提示
+ * @param input 实际交给模型的用户输入
+ */
+export async function checkInputFits(
+	config: IOpenAIConfig, tools: ToolSet, systemPrompt: string, input: string,
+): Promise<void> {
+	if (config.contextWindow === undefined) {
+		return;
+	}
+
+	const encoding: GptEncoding = await loadEncoding(config.modelName);
+	const weight: number = fixedWeight(systemPrompt, tools, encoding)
+		+ messageWeight({ role: "user", content: input }, encoding);
+	checkPinnedWeight(weight, Math.floor(config.contextWindow * 0.8));
 }
 
 /**
@@ -203,6 +255,7 @@ export class ContextWindow {
 	private readonly systemPrompt: string;
 	private readonly signal: AbortSignal | undefined;
 	private readonly onSummaryUsage: ((usage: LanguageModelUsage) => void) | undefined;
+	private readonly budget: TurnBudget | undefined;
 	private state: IHistoryCheckpoint;
 	private readLimit: number = 16_000;
 	private encoding: GptEncoding | undefined;
@@ -218,11 +271,12 @@ export class ContextWindow {
 	 * @param abortSignal 用户取消本轮请求时中止摘要
 	 * @param onSummaryUsage 获得摘要请求的实际用量后通知调用方
 	 * @param systemPrompt 主模型本轮固定的完整系统提示
+	 * @param budget 与普通模型请求共享的轮次预算
 	 */
 	public constructor(
 		config: IOpenAIConfig, tools: ToolSet, model: LanguageModel, turn: HistoryTurn,
 		abortSignal?: AbortSignal, onSummaryUsage?: (usage: LanguageModelUsage) => void,
-		systemPrompt: string = INTERACTIVE_SYSTEM_PROMPT,
+		systemPrompt: string = INTERACTIVE_SYSTEM_PROMPT, budget?: TurnBudget,
 	) {
 		this.config = config;
 		this.tools = tools;
@@ -231,6 +285,7 @@ export class ContextWindow {
 		this.systemPrompt = systemPrompt;
 		this.signal = abortSignal;
 		this.onSummaryUsage = onSummaryUsage;
+		this.budget = budget;
 		this.state = turn.checkpoint;
 	}
 
@@ -253,7 +308,7 @@ export class ContextWindow {
 	private weight(message: ModelMessage, encoding: GptEncoding): number {
 		let weight: number | undefined = this.weights.get(message);
 		if (weight === undefined) {
-			weight = encoding.countTokens(JSON.stringify(message), TEXT_OPTIONS) + 4;
+			weight = messageWeight(message, encoding);
 			this.weights.set(message, weight);
 		}
 
@@ -288,10 +343,12 @@ export class ContextWindow {
 		const model: LanguageModel = this.model;
 		const signal: AbortSignal | undefined = this.signal;
 		const onUsage: typeof this.onSummaryUsage = this.onSummaryUsage;
+		const turnBudget: TurnBudget | undefined = this.budget;
 
 		/** 把 "已有摘要" + "当前批次" 发给模型，生成摘要，清空 batch，并把返回的摘要交给下一批接着更新 */
 		async function flush(): Promise<void> {
 			signal?.throwIfAborted();
+			turnBudget?.consumeRequest();
 			try {
 				const result: Awaited<ReturnType<typeof generateText>> = await generateText({
 					model, system: SUMMARY_SYSTEM_PROMPT,
@@ -370,8 +427,7 @@ export class ContextWindow {
 		// 主对话的系统提示和工具声明每一步都要发送，但它们的 token 开销只需计算一次
 		if (this.encoding === undefined) {
 			this.encoding = await loadEncoding(this.config.modelName);
-			this.fixedTokens = this.weight({ role: "system", content: this.systemPrompt }, this.encoding)
-				+ this.encoding.countTokens(describeTools(this.tools), TEXT_OPTIONS) + 4;
+			this.fixedTokens = fixedWeight(this.systemPrompt, this.tools, this.encoding);
 		}
 
 		const encoding: GptEncoding = this.encoding;
@@ -399,9 +455,7 @@ export class ContextWindow {
 		}
 
 		// 必须保留的内容本身就放不下时，压缩其他历史也没有用
-		if (pinnedWeight > high) {
-			throw new ContextWindowError("当前用户输入、系统提示和工具声明已超过输入预算，请缩短输入或检查窗口配置。");
-		}
+		checkPinnedWeight(pinnedWeight, high);
 
 		// through 是从开头已被摘要覆盖的消息条数，suffix 从第一条未覆盖的消息开始
 		// 比如 through = 5，表示前 5 条记录进入了摘要覆盖范围，entries.slice(5) 就是还直接发给模型的消息

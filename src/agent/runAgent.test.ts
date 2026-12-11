@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test, type TestContext } from "node:test";
+import { type Mock, test, type TestContext } from "node:test";
 
 import { Laminar, LaminarAttributes } from "@lmnr-ai/lmnr";
 import type { ModelMessage } from "ai";
@@ -9,10 +9,13 @@ import type { IOpenAIConfig } from "../types.js";
 import { type HistoryTurn, SessionHistory } from "./context/sessionHistory.js";
 import { type IRunResult, runAgent, type TToolEvent } from "./runAgent.js";
 import type { IProjectInstructions } from "./system/projectInstructions.js";
+import { TurnBudget, TurnBudgetError } from "./turnBudget.js";
 
+const searchKey: string = "test-search-key";
 const config: IOpenAIConfig = {
 	baseURL: "https://gateway.example.com/v1",
 	apiKey: "test-gateway-key",
+	searchApiKey: searchKey,
 	modelName: "test-model",
 	reasoningEffort: "medium",
 };
@@ -66,6 +69,113 @@ function streamCompletion(delta: object, finishReason: string): Response {
 	return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
 		headers: { "Content-Type": "text/event-stream" },
 	});
+}
+
+/**
+ * 验证未配置搜索时模型仍可回答，请求中也没有搜索声明
+ * @param context 拦截所有网络请求的测试上下文
+ */
+async function runWithoutSearchCredential(context: TestContext): Promise<void> {
+	/**
+	 * 检查网关请求，并返回无需网络搜索的答复
+	 * @param input 请求目标
+	 * @param init 请求选项
+	 */
+	async function mockFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+		const request: Request = new Request(input, init);
+		assert.equal(request.url, `${config.baseURL}/chat/completions`);
+		const body: IChatRequest = await request.json() as IChatRequest;
+		assert.doesNotMatch(JSON.stringify(body.tools), /webSearch/);
+		assert.match(String(body.messages[0]?.content), /Web search is unavailable/);
+		return streamCompletion({ role: "assistant", content: "可以回答本地问题" }, "stop");
+	}
+
+	/** 丢弃测试的流式输出 */
+	function onToken(): void {}
+
+	const mocked: Mock<typeof fetch> = context.mock.method(globalThis, "fetch", mockFetch);
+	const response: IRunResult = await runAgent({ ...config, searchApiKey: undefined }, messages, { onToken });
+	assert.equal(response.text, "可以回答本地问题");
+	assert.equal(mocked.mock.callCount(), 1);
+}
+
+/**
+ * 验证活动时间到期会中止正在等待的网关请求并保留预算原因
+ * @param context 拦截网关请求的测试上下文
+ */
+async function cancelAtActivityLimit(context: TestContext): Promise<void> {
+	let now: number = 0;
+	let expire: (() => void) | undefined;
+	let gatewayStarted: ((signal: AbortSignal) => void) | undefined;
+	/**
+	 * 保存用于通知测试网关请求已经开始的回调
+	 * @param resolve 网关请求开始时交付取消信号
+	 */
+	function captureGateway(resolve: (signal: AbortSignal) => void): void {
+		gatewayStarted = resolve;
+	}
+
+	const gateway: Promise<AbortSignal> = new Promise(captureGateway);
+	/** 返回假时钟的当前毫秒数 */
+	function readTime(): number {
+		return now;
+	}
+
+	/**
+	 * 记录到期回调，网关开始请求后由测试触发
+	 * @param deadline 预算到期的回调
+	 */
+	function schedule(deadline: () => void): () => void {
+		expire = deadline;
+		/** 清除当前已登记的回调 */
+		function clearDeadline(): void {
+			expire = undefined;
+		}
+
+		return clearDeadline;
+	}
+
+	/**
+	 * 模拟请求在预算信号被取消前一直处于等待状态
+	 * @param input 请求目标
+	 * @param init 请求选项
+	 */
+	function mockFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+		const request: Request = new Request(input, init);
+		/**
+		 * 将模拟响应挂起到网关收到取消信号
+		 * @param resolve 模拟请求不主动返回结果
+		 * @param reject 信号中止时结束响应
+		 */
+		function waitForAbort(resolve: (response: Response) => void, reject: (error: unknown) => void): void {
+			/** 用真实请求收到的信号结束模拟响应 */
+			function abortResponse(): void {
+				reject(request.signal.reason);
+			}
+
+			request.signal.addEventListener("abort", abortResponse, { once: true });
+		}
+
+		const response: Promise<Response> = new Promise(waitForAbort);
+		assert.ok(gatewayStarted);
+		gatewayStarted(request.signal);
+		return response;
+	}
+
+	/** 收到取消前没有可显示内容 */
+	function onToken(): void {}
+
+	context.mock.method(globalThis, "fetch", mockFetch);
+	const budget: TurnBudget = new TurnBudget({ now: readTime, schedule, maxActiveMs: 100 });
+	const pending: Promise<IRunResult> = runAgent(config, messages, { onToken, budget });
+	const signal: AbortSignal = await gateway;
+	const rejected: Promise<void> = assert.rejects(pending, { reason: "activity_limit" });
+	assert.ok(expire);
+	now = 100;
+	expire();
+	await rejected;
+	assert.equal(signal.aborted, true);
+	assert.deepEqual(budget.finish(), { requests: 1, activeMs: 100, approvalWaitMs: 0, reason: "activity_limit" });
 }
 
 /**
@@ -123,6 +233,7 @@ async function readToolMessage(requests: Request[]): Promise<string> {
 	const [first, search, second]: Request[] = requests;
 	assert.ok(first && search && second);
 	assert.equal(first.url, `${config.baseURL}/chat/completions`);
+	assert.equal(first.headers.get("Authorization"), `Bearer ${config.apiKey}`);
 	const firstBody: IChatRequest = await first.json() as IChatRequest;
 	assert.partialDeepStrictEqual(firstBody.tools, [{
 		type: "function",
@@ -132,7 +243,7 @@ async function readToolMessage(requests: Request[]): Promise<string> {
 		},
 	}]);
 	assert.equal(search.url, searchURL);
-	assert.equal(search.headers.get("Authorization"), `Bearer ${config.apiKey}`);
+	assert.equal(search.headers.get("Authorization"), `Bearer ${searchKey}`);
 	assert.equal(second.url, first.url);
 	const body: IChatRequest = await second.json() as IChatRequest;
 	assert.notEqual(body.tool_choice, "none");
@@ -226,7 +337,7 @@ async function explainUnauthorizedSearch(context: TestContext): Promise<void> {
 	const content: string = await readToolMessage(requests);
 	assert.match(content, /401/);
 	assert.match(content, /DeepSeek/i);
-	assert.match(content, /OPENAI_API_KEY/);
+	assert.match(content, /DEEPSEEK_SEARCH_API_KEY/);
 	assert.ok(!content.includes(config.apiKey));
 	assert.equal(events[0]?.type, "tool-call");
 	assert.equal(events[1]?.type, "tool-error");
@@ -444,6 +555,19 @@ async function recoverAfterCompaction(context: TestContext): Promise<void> {
 	// 先用宽松预算写入完整历史，再让小窗口通过同一个网关生成摘要
 	await runAgent(config, session, "继续分析", { onToken, projectInstructions });
 	const beforeFailure: HistoryTurn = session.begin([]);
+	const summaryOnly: TurnBudget = new TurnBudget({ maxRequests: 1 });
+	currentInput = "这轮摘要占用唯一请求";
+	try {
+		await assert.rejects(runAgent(limited, session, currentInput, {
+			onToken, projectInstructions, budget: summaryOnly,
+		}), TurnBudgetError);
+		assert.equal(summaryOnly.snapshot().requests, 1);
+		assert.equal(summaryOnly.snapshot().reason, "request_limit");
+		assert.equal(summaryTurns.delete(currentInput), true);
+	} finally {
+		summaryOnly.finish();
+	}
+
 	rejectSummary = true;
 	await assert.rejects(runAgent(limited, session, "这轮摘要应失败", { onToken, projectInstructions }), /摘要/);
 	const afterFailure: HistoryTurn = session.begin([]);
@@ -572,6 +696,8 @@ async function traceWithoutPayloads(context: TestContext): Promise<void> {
 }
 
 void test("runAgent 将 webSearch 的版本和 URL 交回模型生成流式答复", searchAndAnswer);
+void test("runAgent 未配置 DeepSeek Search 凭据时仅保留聊天与现有工具", runWithoutSearchCredential);
+void test("runAgent 触发 activity_limit 时取消在途 Chat Completions 并返回预算原因", cancelAtActivityLimit);
 void test("runAgent 保留 webSearch 调用顺序和第二条 URL 供下一轮直接追问", followUpOnSearch);
 void test("runAgent 在 webSearch 返回 HTTP 401 后转发鉴权错误并继续答复", explainUnauthorizedSearch);
 void test("runAgent 在 webSearch 期间取消时中止本轮请求", cancelDuringSearch);

@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import type { IHistoryCommit } from "../context/sessionHistory.js";
-import type { IExecutionReport } from "../execution/types.js";
+import type { IExecutionReport, ILaunchRequest } from "../execution/types.js";
+import { recoverSession } from "./recovery.js";
+import { type ISessionReview, sessionReview } from "./review.js";
 import {
 	type ISessionJournal, type ISessionWorkspace, readSessionWorkspace, SessionStore, type TSessionEventData,
 } from "./store.js";
@@ -55,6 +57,10 @@ async function restoreSession(context: TestContext): Promise<void> {
 		startedAt: 1, status: "exited", startCursor: 0, endCursor: 0, durationMs: 15.5, exitCode: 0,
 		output: { startCursor: 0, nextCursor: 0, endCursor: 0, expired: false, truncated: false, chunks: [] },
 	};
+	const request: ILaunchRequest = {
+		workspaceRoot: workspace.executionRoot, cwd: workspace.executionRoot, description: report.description,
+		scope: report.scope, inputMode: report.inputMode, action: { kind: "command", command: "pnpm test" },
+	};
 	const history: IHistoryCommit = {
 		serial: 1, turn: 1, checkpoint: { summary: "", through: 0 }, entries: [{
 			id: "m1", turn: 1, message: { role: "user", content: "测试\n中文标题" },
@@ -65,7 +71,7 @@ async function restoreSession(context: TestContext): Promise<void> {
 		first.append({ type: "turn.started", turnId: "turn-1", prompt: "测试\n中文标题" });
 		first.append({
 			type: "operation.started", turnId: "turn-1", operationId: "exec-1", tool: "execCommand",
-			target: { cwd: workspace.executionRoot, command: "pnpm test" },
+			target: { tool: "execCommand", request },
 		});
 		first.append({ type: "turn.finished", turnId: "turn-1", status: "completed", text: "已运行", history });
 		first.append({ type: "job.finished", turnId: "turn-1", operationId: "exec-1", result: report });
@@ -85,7 +91,18 @@ async function restoreSession(context: TestContext): Promise<void> {
 		assert.deepEqual(second.events[3]?.data, {
 			type: "turn.finished", turnId: "turn-1", status: "completed", text: "已运行", history,
 		});
-		assert.equal(second.append({ type: "turn.started", turnId: "turn-2", prompt: "继续" }).seq, 7);
+		const review: ISessionReview = sessionReview(recoverSession(second.events), new Set(["turn-1"]), undefined);
+		assert.partialDeepStrictEqual(review.current?.verifications, [{
+			label: "pnpm test", cwd: workspace.executionRoot, status: "passed", previousRun: true, exitCode: 0,
+			endedAt: second.events[4]?.at,
+		}]);
+		assert.equal(second.events[0]?.version, 1);
+		const continued: ReturnType<ISessionJournal["append"]> = second.append({
+			type: "turn.started", turnId: "turn-2", prompt: "继续",
+			references: [{ path: "检查 文件.txt", startLine: 1, endLine: 2, resolvedThroughLine: 2, truncated: false }],
+		});
+		assert.equal(continued.seq, 7);
+		assert.equal(continued.version, 2);
 	} finally {
 		await second.close();
 	}
@@ -216,15 +233,15 @@ async function keepDamagedLog(context: TestContext): Promise<void> {
 
 	const [created, started, finished]: string[] = (await readFile(log, "utf8")).trimEnd().split("\n");
 	assert.ok(created !== undefined && started !== undefined && finished !== undefined);
-	const future: string = started.replace("\"version\":1", "\"version\":2");
+	const future: string = started.replace("\"version\":1", "\"version\":3");
 	const badReference: string = JSON.stringify({
 		...writer.events[1], data: { type: "operation.finished", turnId: "one", operationId: "missing", result: {} },
 	});
 	const inputs: readonly [string, RegExp][] = [
 		[`${created}\nmissing-json\n${finished}\n`, /第 2 行损坏/u],
 		[`${created}\n${badReference}\n${finished}\n`, /第 2 行损坏/u],
-		[`${created}\n${future}\n${finished}\n`, /较新的版本 2/u],
-		[`${created}\n${future}`, /较新的版本 2/u],
+		[`${created}\n${future}\n${finished}\n`, /较新的版本 3/u],
+		[`${created}\n${future}`, /较新的版本 3/u],
 	];
 	for (const [simulatedLog, reason] of inputs) {
 		await writeFile(log, simulatedLog, "utf8");
@@ -250,12 +267,12 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	await writer.close();
 	const log: string = join(state, writer.id, "events.jsonl");
 	const original: string = await readFile(log, "utf8");
-	const future: string = original.replace("\"version\":1", "\"version\":2");
+	const future: string = original.replace("\"version\":1", "\"version\":3");
 	await writeFile(log, future, "utf8");
 	const reader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
 		assert.deepEqual(reader.events, []);
-		assert.match(reader.readOnlyReason ?? "", /较新的版本 2/u);
+		assert.match(reader.readOnlyReason ?? "", /较新的版本 3/u);
 		assert.equal(await readFile(log, "utf8"), future);
 		assert.equal((await store.list(workspace))[0]?.id, writer.id);
 		await assert.rejects(store.open({ executionRoot: join(workspace.executionRoot, "other") }, writer.id), /不属于/u);
@@ -267,13 +284,13 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	await assert.rejects(store.open(workspace, writer.id), /无法读取/u);
 	assert.deepEqual(await store.list(workspace), []);
 
-	const mixed: string = `${original}${JSON.stringify({ version: 2, seq: 2, sessionId: writer.id })}\n`;
+	const mixed: string = `${original}${JSON.stringify({ version: 3, seq: 2, sessionId: writer.id })}\n`;
 	await writeFile(log, mixed, "utf8");
 	assert.equal((await store.list(workspace))[0]?.id, writer.id);
 	const mixedReader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
 		assert.deepEqual(mixedReader.events, writer.events);
-		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 2/u);
+		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 3/u);
 		assert.equal(await readFile(log, "utf8"), mixed);
 	} finally {
 		await mixedReader.close();

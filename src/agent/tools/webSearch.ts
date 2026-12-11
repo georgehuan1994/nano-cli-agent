@@ -72,7 +72,7 @@ function limitSnippet(result: IWebSearchResult): IWebSearchResult {
  */
 function httpError(status: number): Error {
 	if (status === 401) {
-		return new Error("DeepSeek 搜索鉴权失败（HTTP 401），请检查 OPENAI_API_KEY 是否可用于 DeepSeek。");
+		return new Error("DeepSeek 搜索鉴权失败（HTTP 401），请检查 DEEPSEEK_SEARCH_API_KEY。");
 	}
 
 	if (status === 429) {

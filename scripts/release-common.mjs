@@ -9,7 +9,7 @@ export const repo = realpathSync.native(fileURLToPath(new URL("../", import.meta
 export function releaseEnvironment() {
 	const env = { ...process.env };
 	for (const name of Object.keys(env)) {
-		if (/^(OPENAI_|LMNR_|DOTENV_|NODE_OPTIONS$|LD_)/u.test(name)) {
+		if (/^(OPENAI_|DEEPSEEK_SEARCH_API_KEY$|LMNR_|DOTENV_|NODE_OPTIONS$|LD_)/iu.test(name)) {
 			delete env[name];
 		}
 	}

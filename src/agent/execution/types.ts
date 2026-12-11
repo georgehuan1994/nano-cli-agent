@@ -53,6 +53,8 @@ export interface IExecutionCallContext {
 	toolCallId?: string | undefined;
 	/** 调用所在轮次的取消信号 */
 	abortSignal?: AbortSignal | undefined;
+	/** 可信本地重跑保持原有的工作区权限，即使当前会话已获宿主授权 */
+	workspaceOnly?: true | undefined;
 }
 
 export interface IExecutionFailure {

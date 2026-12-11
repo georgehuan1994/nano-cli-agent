@@ -15,23 +15,27 @@ export interface ISessionWorkspace {
 
 const execGit: typeof execFile.__promisify__ = promisify(execFile);
 
-/**
- * 从明确的执行根查询本地 Git 元数据
- * @param root 已解析的执行根
- * @param args Git 内置只读命令及参数
- */
-async function gitValue(root: string, args: readonly string[]): Promise<string | undefined> {
+/** 让查询以当前工作树为准，忽略父进程传入的 Git 路径和配置 */
+export function gitWorkspaceEnvironment(): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...process.env };
-	// 当前目录决定会话归属，父进程临时指定的 Git 目录不能覆盖它
 	for (const key of Object.keys(env)) {
 		if (key.toUpperCase().startsWith("GIT_")) {
 			env[key] = undefined;
 		}
 	}
 
+	return env;
+}
+
+/**
+ * 从明确的执行根查询本地 Git 元数据
+ * @param root 已解析的执行根
+ * @param args Git 内置只读命令及参数
+ */
+async function gitValue(root: string, args: readonly string[]): Promise<string | undefined> {
 	try {
 		const { stdout }: { stdout: string } = await execGit("git", [...args], {
-			cwd: root, env, windowsHide: true, timeout: 3_000, encoding: "utf8",
+			cwd: root, env: gitWorkspaceEnvironment(), windowsHide: true, timeout: 3_000, encoding: "utf8",
 		});
 		const value: string = stdout.replace(/\r?\n$/u, "");
 		return value === "" ? undefined : value;

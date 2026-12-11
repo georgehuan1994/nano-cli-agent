@@ -144,11 +144,14 @@ export class TerminalGuide {
 			const details: string = safeTerminalText([
 				`Model:       ${state.model}${state.reasoningEffort === undefined ? "" : ` (${state.reasoningEffort})`}`,
 				`Directory:   ${state.workspaceRoot}`,
+				...(state.sessionId === undefined ? [] : [
+					`Session:     ${state.sessionId}${state.sessionReadOnly === true ? " (read-only)" : ""}`,
+				]),
 				`AGENTS.md:   ${state.projectInstructions}`,
 				`Permissions: ${state.scope}${state.executionAvailable ? "" : " (local execution unavailable)"}`,
 				`Context:     ${state.contextWindow === undefined ? "not configured" : String(state.contextWindow)}`,
-				...(state.sessionId === undefined ? [] : [
-					`Session:     ${state.sessionId}${state.sessionReadOnly === true ? " (read-only)" : ""}`,
+				...(state.searchAvailable === undefined ? [] : [
+					`Web search:  ${state.searchAvailable ? "available" : "unavailable (DEEPSEEK_SEARCH_API_KEY)"}`,
 				]),
 				...(usage === "" ? [] : [usage]),
 				...(state.permissionStatus === undefined ? [] : [state.permissionStatus]),

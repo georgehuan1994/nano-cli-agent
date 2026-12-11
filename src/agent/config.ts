@@ -39,6 +39,10 @@ function parseReasoningEffort(value: string | undefined): IOpenAIConfig["reasoni
 	return effort;
 }
 
+/**
+ * 读取模型网关和可选的网页搜索配置
+ * @param env 启动时加载的环境变量
+ */
 export function readOpenAIConfig(env: NodeJS.ProcessEnv): IOpenAIConfig {
 	const endpoint: URL | undefined = URL.parse(requireEnv(env, "OPENAI_BASE_URL")) ?? undefined;
 	if (
@@ -59,9 +63,11 @@ export function readOpenAIConfig(env: NodeJS.ProcessEnv): IOpenAIConfig {
 	}
 
 	const { OPENAI_CONTEXT_WINDOW: contextWindow, OPENAI_REASONING_EFFORT: reasoningEffort }: NodeJS.ProcessEnv = env;
+	const searchApiKey: string | undefined = env["DEEPSEEK_SEARCH_API_KEY"]?.trim();
 	return {
 		baseURL: `${endpoint.origin}${path}`,
 		apiKey,
+		...(searchApiKey === undefined || searchApiKey === "" ? {} : { searchApiKey }),
 		modelName: requireEnv(env, "OPENAI_MODEL"),
 		reasoningEffort: parseReasoningEffort(reasoningEffort),
 		contextWindow: parseContextWindow(contextWindow),

@@ -30,20 +30,20 @@ const timeTools: ToolSet = {
 
 /**
  * 为模型提供业务工具，并根据当前会话附上历史和本地执行工具
- * @param apiKey 网关与 DeepSeek Search API 共用的密钥
+ * @param searchApiKey DeepSeek Search API 的密钥，缺少时不注册网页搜索
  * @param turn 当前轮次的档案，包含历轮记录和本轮已暂存的消息
  * @param pageLimit 在回查工具执行时读取当前步骤允许的返回码点数
  * @param executionSession 本轮使用的执行会话，后端可用时才注册本地工具
  */
 export function createTools(
-	apiKey: string,
+	searchApiKey: string | undefined,
 	turn?: HistoryTurn,
 	pageLimit?: () => number,
 	executionSession?: TExecutionToolSession,
 ): ToolSet {
 	return {
 		...timeTools,
-		webSearch: createWebSearchTool(apiKey),
+		...(searchApiKey === undefined ? {} : { webSearch: createWebSearchTool(searchApiKey) }),
 		...(turn === undefined ? {} : createHistoryTools(turn, pageLimit)),
 		...(executionSession?.available === true ? createExecutionTools(executionSession) : {}),
 	};

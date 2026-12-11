@@ -3,8 +3,10 @@ import type { OpenAIChatLanguageModelOptions } from "@ai-sdk/openai";
 export interface IOpenAIConfig {
 	/** OpenAI API 网关地址 */
 	baseURL: string;
-	/** 模型网关和 DeepSeek 网页搜索共用的 Bearer 密钥 */
+	/** 模型网关的 Bearer 密钥 */
 	apiKey: string;
+	/** DeepSeek 网页搜索的独立密钥，缺少时关闭网页搜索 */
+	searchApiKey?: string | undefined;
 	/** 模型名称 */
 	modelName: string;
 	/** 推理强度 */

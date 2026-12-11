@@ -53,7 +53,19 @@ function isString(value) {
 }
 
 /**
- * 在独立终端恢复真实工作目录并使用随安装包提供的模型配置
+ * 在当前进程加载 CLI，继承终端流并读取安装版配置
+ * @param cwd 用户调用时所在的工作目录
+ * @param args 传给 CLI 的原始参数
+ */
+async function startCli(cwd, args) {
+	process.chdir(cwd);
+	process.env.DOTENV_CONFIG_PATH = fileURLToPath(new URL("./.env", import.meta.url));
+	process.argv.splice(1, process.argv.length - 1, fileURLToPath(cliEntry), ...args);
+	await import(cliEntry.href);
+}
+
+/**
+ * 从独立终端开窗时传递的负载中恢复工作目录和参数
  * @param payload 上一级入口传给终端的编码参数
  */
 async function startSession(payload) {
@@ -62,13 +74,10 @@ async function startSession(payload) {
 		throw new Error("Nano 终端启动参数无效。");
 	}
 
-	process.chdir(cwd);
-	process.env.DOTENV_CONFIG_PATH = fileURLToPath(new URL("./.env", import.meta.url));
-	process.argv.splice(1, process.argv.length - 1, fileURLToPath(cliEntry), ...args);
-	await import(cliEntry.href);
+	await startCli(cwd, args);
 }
 
-/** 分发外层窗口启动与新窗口内的 Nano 会话 */
+/** 分发独立窗口、当前终端和新窗口内的 Nano 会话 */
 async function main() {
 	if (process.platform !== "win32" || process.arch !== "x64") {
 		throw new Error("nca 启动入口需要 Windows x64。");
@@ -77,6 +86,8 @@ async function main() {
 	const args = process.argv.slice(2);
 	if (args[0] === sessionFlag && args.length === 2) {
 		await startSession(args[1]);
+	} else if (args[0] === "--inline") {
+		await startCli(process.cwd(), args.slice(1));
 	} else {
 		await openTerminal(args);
 	}

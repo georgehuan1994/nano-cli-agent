@@ -6,16 +6,21 @@ import {
 	TextAttributes, TextRenderable,
 } from "@opentui/core";
 
+import { hasFileReferences, type IFileReferenceInput } from "../agent/sessions/fileReferences.js";
+import type { IVerificationEvidence } from "../agent/sessions/review.js";
 import type { ITokenUsageInfo } from "../types.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
 import type { ITerminalState, TerminalController } from "./controller.js";
+import { copyReviewPath, openReviewInVSCode } from "./reviewEditor.js";
 import {
 	commandMatches, commandNames, parseTerminalCommand, terminalCommands, type TTerminalAction, type TTerminalCommand,
 } from "./terminalCommands.js";
+import { TerminalFilePicker } from "./terminalFilePicker.js";
 import { TerminalPane } from "./terminalPane.js";
 import {
 	displayDirectory, sessionHeader, TerminalGuide, TerminalSessionPicker, type TGuidePage,
 } from "./terminalPanels.js";
+import { restoredReviewText, TerminalReview } from "./terminalReview.js";
 import { type ITerminalTheme, readTerminalTheme, terminalTheme } from "./terminalTheme.js";
 import { safeTerminalText, TerminalTranscript } from "./terminalTranscript.js";
 import { shortenTerminalPath, TerminalWelcome, type TWelcomeAction } from "./terminalWelcome.js";
@@ -23,8 +28,9 @@ import { shortenTerminalPath, TerminalWelcome, type TWelcomeAction } from "./ter
 /** 渲染器只持有交互所需的控制器接口 */
 export type TTerminalController = Pick<TerminalController,
 	"snapshot" | "subscribe" | "inputHistory" | "submit" | "cancelTurn" | "requestExit" |
-	"decideApproval" | "attachTerminal" | "dismissSessionPicker"
->;
+	"decideApproval" | "attachTerminal" | "dismissSessionPicker" | "fileReferencePaths" |
+	"previewFileReference" | "prepareFileReferences"
+> & Partial<Pick<TerminalController, "rerunVerification" | "stopVerificationJob">>;
 
 interface IApprovalChoice {
 	/** 提交给控制器的授权决定 */
@@ -147,11 +153,14 @@ class TerminalView {
 	private readonly layout: BoxRenderable;
 	private readonly guide: TerminalGuide;
 	private readonly picker: TerminalSessionPicker;
+	private readonly review: TerminalReview;
+	private readonly restoredReview: TextRenderable;
 	private readonly transcript: TerminalTranscript;
 	private readonly welcome: TerminalWelcome;
 	private readonly terminal: TerminalPane;
 	private readonly composer: BoxRenderable;
 	private readonly editor: TextareaRenderable;
+	private readonly filePicker: TerminalFilePicker;
 	private readonly commandMenu: BoxRenderable;
 	private readonly commandRows: TextRenderable[] = [];
 	private readonly dock: BoxRenderable;
@@ -170,6 +179,7 @@ class TerminalView {
 	private inputBlocked: boolean = false;
 	private approvalId: string | undefined;
 	private paintedApprovalId: string | undefined;
+	private paintedRerun: IVerificationEvidence | undefined;
 	private guidePage: TGuidePage | undefined;
 	private matches: readonly TTerminalCommand[] = [];
 	private commandInput: string = "";
@@ -178,6 +188,9 @@ class TerminalView {
 	private composerHeight: number = 3;
 	private historyIndex: number | undefined;
 	private unsent: IDraft | undefined;
+	private fileAnchor: IDraft | undefined;
+	private preparingReferences: AbortController | undefined;
+	private referenceError: string | undefined;
 	private columns: number = 1;
 	private dockRows: number = 1;
 	private footerText: string = "";
@@ -211,6 +224,10 @@ class TerminalView {
 		this.layout = new BoxRenderable(context, { id: "nano", height: "100%", flexDirection: "column" });
 		this.guide = new TerminalGuide(context, theme);
 		this.picker = new TerminalSessionPicker(context, theme);
+		this.review = new TerminalReview(context, theme);
+		this.restoredReview = new TextRenderable(context, {
+			id: "restored-review", width: "100%", flexShrink: 0, maxHeight: 4, truncate: true, fg: theme.muted,
+		});
 		this.transcript = new TerminalTranscript(context, theme, sessionHeader());
 		this.welcome = new TerminalWelcome(context, theme, this.runWelcomeAction.bind(this));
 		this.terminal = new TerminalPane(
@@ -237,6 +254,10 @@ class TerminalView {
 			content: t`${bold("›")} `, fg: theme.accent, width: 2, flexShrink: 0,
 		}));
 		this.composer.add(this.editor);
+		this.filePicker = new TerminalFilePicker(context, theme, {
+			fileReferencePaths: controller.fileReferencePaths.bind(controller),
+			previewFileReference: controller.previewFileReference.bind(controller),
+		});
 		this.commandMenu = new BoxRenderable(context, {
 			id: "command-menu", flexShrink: 0, flexDirection: "column", overflow: "hidden",
 			visible: false,
@@ -261,10 +282,13 @@ class TerminalView {
 		this.layout.add(this.transcript.root);
 		this.layout.add(this.welcome.root);
 		this.layout.add(this.terminal.view);
+		this.layout.add(this.restoredReview);
 		this.layout.add(this.dock);
 		this.dock.add(this.guide.view);
 		this.dock.add(this.commandMenu);
+		this.dock.add(this.filePicker.view);
 		this.dock.add(this.picker.view);
+		this.dock.add(this.review.view);
 		this.layout.add(this.composer);
 		this.layout.add(this.footer);
 		this.layout.add(this.activity);
@@ -334,6 +358,8 @@ class TerminalView {
 		}
 
 		this.disposed = true;
+		this.closeFilePicker();
+		this.cancelReferencePreparation();
 		this.unsubscribe();
 		clearInterval(this.ticker);
 		this.clearConfirmation();
@@ -346,6 +372,7 @@ class TerminalView {
 		this.renderer.off(CliRenderEvents.BLUR, this.onFocusChange);
 		this.renderer.off(CliRenderEvents.FOCUSED_RENDERABLE, this.onFocusChange);
 		this.terminal.dispose();
+		this.review.close();
 		this.screen.destroyRecursively();
 	}
 
@@ -367,7 +394,7 @@ class TerminalView {
 			this.resetConversation(state);
 		}
 
-		const busy: boolean = state.streamingText !== undefined;
+		const busy: boolean = state.streamingText !== undefined || state.reviewRunning === true;
 		if (busy !== this.busy) {
 			this.busy = busy;
 			this.clearConfirmation();
@@ -411,6 +438,10 @@ class TerminalView {
 	 */
 	private resetConversation(state: ITerminalState): void {
 		this.guidePage = undefined;
+		this.closeFilePicker();
+		this.cancelReferencePreparation();
+		this.referenceError = undefined;
+		this.review.close();
 		this.editor.setText("");
 		this.historyIndex = undefined;
 		this.unsent = undefined;
@@ -426,10 +457,24 @@ class TerminalView {
 	private updateInputMode(state: ITerminalState): void {
 		const approving: boolean = state.approval !== undefined;
 		const switching: boolean = state.sessionSwitching === true;
+		if (approving || switching || state.sessionPicker !== undefined) {
+			this.closeFilePicker();
+			this.cancelReferencePreparation();
+		}
+
 		this.picker.show(!approving && !switching ? state.sessionPicker : undefined, state.sessionNotice);
+		const canReview: boolean = !approving && !switching && !this.picker.view.visible;
+		this.review.update(state.review, state.workspaceRoot, canReview, this.renderer.height - this.composerHeight - 5);
+		const restored: NonNullable<ITerminalState["review"]>["restored"] = state.review?.restored;
+		this.restoredReview.visible = restored !== undefined && canReview && !this.review.view.visible
+			&& (state.review?.current === undefined || state.review.current.id === restored.id);
+		if (restored !== undefined && this.restoredReview.visible) {
+			this.restoredReview.content = restoredReviewText(restored, state.workspaceRoot);
+		}
+
 		this.composer.visible = !approving;
 
-		const blocked: boolean = approving || switching || this.picker.view.visible;
+		const blocked: boolean = approving || switching || this.picker.view.visible || this.review.view.visible;
 		if (this.inputBlocked !== blocked) {
 			this.clearConfirmation();
 			this.inputBlocked = blocked;
@@ -451,15 +496,19 @@ class TerminalView {
 		this.dockRows = Math.max(1, this.renderer.height - terminalRows - this.composerHeight - 5);
 		this.guide.resize(this.columns, this.dockRows);
 		this.picker.resize(this.renderer.height - this.composerHeight - 2);
-		this.commandMenu.visible = !this.inputBlocked && !this.terminal.focused && this.matches.length > 0;
+		this.filePicker.resize(this.dockRows);
+		this.commandMenu.visible = !this.inputBlocked && !this.terminal.focused && !this.filePicker.view.visible
+			&& this.matches.length > 0;
 		if (this.commandMenu.visible) {
 			this.renderCommandMenu();
 		}
 
 		this.guide.show(!this.inputBlocked && !this.terminal.focused && !this.commandMenu.visible
+			&& !this.filePicker.view.visible
 			? this.guidePage : undefined, state, tokenLine(state.usage, state.contextWindow));
 		this.dock.visible = this.approval.visible || this.picker.view.visible || this.commandMenu.visible
-			|| this.guide.view.visible;
+			|| this.filePicker.view.visible
+			|| this.guide.view.visible || this.review.view.visible;
 	}
 
 	/**
@@ -488,12 +537,20 @@ class TerminalView {
 		}
 
 		const lines: string[] = [];
+		if (this.referenceError !== undefined) {
+			lines.push(safeTerminalText(this.referenceError));
+		} else if (this.preparingReferences !== undefined) {
+			lines.push("正在核对文件引用…");
+		}
+
 		if (state.sessionSwitching === true) {
 			lines.push("正在切换会话…");
 		} else if (this.confirmation !== undefined) {
 			lines.push(confirmationHint[this.confirmation]);
 		} else if (state.sessionReadOnly === true) {
 			lines.push("会话只读 · /new 新建 · /resume 切换");
+		} else if (state.reviewRunning === true) {
+			lines.push("正在重新验证 · Ctrl+C 取消");
 		} else if (state.streamingText !== undefined && !this.terminal.focused) {
 			const unsent: string = this.editor.plainText.trim() === "" ? "运行中" : "Draft not sent";
 			lines.push(`${unsent} · Esc ×2 中断 · Ctrl+C 取消`);
@@ -560,6 +617,12 @@ class TerminalView {
 	/** 更新编辑草稿影响的菜单、输入框高度和底栏 */
 	private updateDraft(): void {
 		this.clearConfirmation();
+		this.cancelReferencePreparation();
+		this.referenceError = undefined;
+		if (this.fileAnchor !== undefined && this.fileAnchor.text !== this.editor.plainText) {
+			this.closeFilePicker();
+		}
+
 		this.resizeComposer();
 		this.updateCommandMatches();
 		const state: ITerminalState = this.controller.snapshot();
@@ -615,6 +678,106 @@ class TerminalView {
 		}
 	}
 
+	/** 取消与已修改草稿或已切换会话绑定的读取 */
+	private cancelReferencePreparation(): void {
+		this.preparingReferences?.abort();
+		this.preparingReferences = undefined;
+	}
+
+	/** 关闭文件选择器，保留用户当前的原稿和光标 */
+	private closeFilePicker(): void {
+		this.fileAnchor = undefined;
+		this.filePicker.close();
+	}
+
+	/**
+	 * 在光标处开始选择文件，关闭时保留普通 @ 字符
+	 * @param key 用户输入的字符
+	 */
+	private openFilePicker(key: KeyEvent): boolean {
+		if (key.sequence !== "@" || key.ctrl || extraModifiers(key) || !freshPress(key) || this.inputBlocked) {
+			return false;
+		}
+
+		const offset: number = this.editor.editBuffer.cellOffsetToStringIndex(this.editor.cursorOffset);
+		const previous: string = this.editor.plainText.slice(Math.max(0, offset - 1), offset);
+		if (/[\w.-]/u.test(previous)) {
+			return false;
+		}
+
+		this.editor.insertText("@");
+		this.fileAnchor = { text: this.editor.plainText, cursor: this.editor.cursorOffset };
+		this.guidePage = undefined;
+		this.filePicker.open();
+		this.refresh();
+		return true;
+	}
+
+	/**
+	 * 用确认的引用替换光标处刚输入的 @，其余原稿原样保留
+	 * @param reference 选择器返回的可编辑引用
+	 */
+	private insertFileReference(reference: string): void {
+		const anchor: IDraft | undefined = this.fileAnchor;
+		this.closeFilePicker();
+		if (anchor !== undefined && this.editor.plainText === anchor.text) {
+			const offset: number = this.editor.editBuffer.cellOffsetToStringIndex(anchor.cursor);
+			const suffix: string = /^[\w-]/u.test(anchor.text.slice(offset)) ? " " : "";
+			this.editor.setSelection(anchor.cursor - 1, anchor.cursor);
+			this.editor.insertText(reference + suffix);
+		}
+
+		this.refresh();
+	}
+
+	/**
+	 * 解析引用成功后才清除草稿，读文件失败时保留原文和光标
+	 * @param draft 提交时的原始文本
+	 * @param sessionId 提交时所处的会话
+	 */
+	private async verifyDraftReferences(draft: string, sessionId: string | undefined): Promise<void> {
+		const preparation: AbortController = new AbortController();
+		this.preparingReferences = preparation;
+		this.referenceError = undefined;
+		this.refresh();
+		try {
+			const result: IFileReferenceInput | undefined =
+				await this.controller.prepareFileReferences(draft, preparation.signal);
+			const current: ITerminalState = this.controller.snapshot();
+			if (!preparation.signal.aborted && draft === this.editor.plainText && sessionId === current.sessionId &&
+				!this.inputBlocked && current.streamingText === undefined && current.reviewRunning !== true &&
+				current.sessionReadOnly !== true &&
+				!current.exitRequested) {
+				this.preparingReferences = undefined;
+				this.sendDraft(draft, result);
+			}
+		} catch (error) {
+			if (!preparation.signal.aborted && draft === this.editor.plainText) {
+				this.referenceError = error instanceof Error ? error.message : "无法核对文件引用。";
+			}
+		} finally {
+			if (this.preparingReferences === preparation) {
+				this.preparingReferences = undefined;
+			}
+
+			this.refresh();
+		}
+	}
+
+	/**
+	 * 发送已确认的文本并清除编辑器和历史导航状态
+	 * @param draft 用户的原始文本
+	 * @param references 发送给模型的已解析引用，普通输入时省略
+	 */
+	private sendDraft(draft: string, references?: IFileReferenceInput): void {
+		this.guidePage = undefined;
+		this.editor.setText("");
+		this.updateDraft();
+		this.historyIndex = undefined;
+		this.unsent = undefined;
+		void this.controller.submit(draft, references);
+	}
+
 	/** 保留忙碌期间的草稿，除非用户提交的是本地指令 */
 	private submitDraft(): void {
 		const draft: string = this.editor.plainText;
@@ -625,6 +788,15 @@ class TerminalView {
 
 		const command: ReturnType<typeof parseTerminalCommand> = parseTerminalCommand(draft);
 		const action: TTerminalAction | undefined = command?.action;
+		if (action === "review") {
+			this.editor.setText("");
+			this.updateDraft();
+			this.guidePage = undefined;
+			this.review.open();
+			this.refresh();
+			return;
+		}
+
 		if (action === "home" || action === "help" || action === "status") {
 			this.editor.setText("");
 			this.updateDraft();
@@ -639,16 +811,20 @@ class TerminalView {
 			return;
 		}
 
-		if ((state.streamingText !== undefined || state.sessionReadOnly === true) && command === undefined) {
+		if ((state.streamingText !== undefined || state.reviewRunning === true || state.sessionReadOnly === true)
+			&& command === undefined) {
 			return;
 		}
 
-		this.guidePage = undefined;
-		this.editor.setText("");
-		this.updateDraft();
-		this.historyIndex = undefined;
-		this.unsent = undefined;
-		void this.controller.submit(draft);
+		if (command === undefined && hasFileReferences(draft)) {
+			if (this.preparingReferences === undefined) {
+				void this.verifyDraftReferences(draft, state.sessionId);
+			}
+
+			return;
+		}
+
+		this.sendDraft(draft);
 	}
 
 	/**
@@ -669,6 +845,113 @@ class TerminalView {
 			if (id !== undefined) {
 				void this.controller.submit(`/resume ${id}`);
 			}
+		}
+	}
+
+	/**
+	 * 在审阅中处理范围、详情和用户主动触发的操作
+	 * @param key 当前终端解析的按键
+	 * @param state 最新会话和执行状态
+	 * @param escape 是否在请求关闭当前面板
+	 * @param interrupt 是否在请求取消正在进行的操作
+	 */
+	private reviewKey(key: KeyEvent, state: ITerminalState, escape: boolean, interrupt: boolean): void {
+		consume(key);
+		if (interrupt && freshPress(key) && (state.streamingText !== undefined || state.reviewRunning === true)) {
+			this.controller.cancelTurn();
+			return;
+		}
+
+		const pending: IVerificationEvidence | undefined = this.review.confirmation;
+		if ((escape || interrupt) && freshPress(key)) {
+			if (pending === undefined) {
+				this.closePanel();
+			} else {
+				this.review.cancelRerun();
+			}
+
+			return;
+		}
+
+		if (plainKey(key) && (key.name === "up" || key.name === "down" || key.name === "pageup"
+			|| key.name === "pagedown")) {
+			this.review.move(key.name === "up" || key.name === "pageup" ? -1 : 1,
+				key.name === "pageup" || key.name === "pagedown");
+			return;
+		}
+
+		if (!freshPress(key)) {
+			return;
+		}
+
+		if (pending !== undefined) {
+			// 同批到达的按键不能在命令首次绘制之前确认执行
+			if (plainKey(key) && key.name === "return" && this.paintedRerun === pending) {
+				this.review.cancelRerun();
+				void this.runReviewVerification(pending);
+			}
+
+			return;
+		}
+
+		if (key.name === "tab" && !key.ctrl && !extraModifiers(key)) {
+			this.review.cycle(key.shift ? -1 : 1);
+		} else if (plainKey(key)) {
+			this.reviewAction(key.name, state);
+		}
+	}
+
+	/**
+	 * 将用户按下的单键映射到清单操作
+	 * @param name 无组合修饰的按键名
+	 * @param state 当前会话和运行状态
+	 */
+	private reviewAction(name: string, state: ITerminalState): void {
+		const path: string | undefined = this.review.path;
+		const evidence: IVerificationEvidence | undefined = this.review.evidence;
+		if (name === "return") {
+			this.review.toggleDetail();
+		} else if (name === "g") {
+			this.review.reload();
+		} else if (name === "p" || name === "o") {
+			void this.reviewFeedback(openReviewInVSCode(this.review.projectRoot, name === "p" ? undefined : path));
+		} else if (name === "c" && path !== undefined) {
+			void this.reviewFeedback(copyReviewPath(this.renderer, path));
+		} else if (name === "s" && evidence?.jobId !== undefined) {
+			const result: string | undefined = this.controller.stopVerificationJob?.(evidence.jobId);
+			if (result !== undefined) {
+				this.review.report(result);
+			}
+		} else if (name === "r" && evidence?.canRerun === true) {
+			if (state.sessionReadOnly === true || state.streamingText !== undefined || state.reviewRunning === true) {
+				this.review.report("当前会话暂时无法重新运行验证。");
+			} else {
+				this.review.requestRerun(evidence);
+			}
+		}
+	}
+
+	/**
+	 * 提交用户已确认的验证操作，由控制器处理真实执行和权限
+	 * @param evidence 确认页对应的原始证据
+	 */
+	private async runReviewVerification(evidence: IVerificationEvidence): Promise<void> {
+		try {
+			await this.controller.rerunVerification?.(evidence.turnId, evidence.operationId);
+		} catch (error) {
+			this.review.report(error instanceof Error ? error.message : "无法重新运行该验证。");
+		}
+	}
+
+	/**
+	 * 等待显示层外部操作并把结果显示在面板中
+	 * @param action 用户刚发出的打开或复制请求
+	 */
+	private async reviewFeedback(action: Promise<string>): Promise<void> {
+		try {
+			this.review.report(await action);
+		} catch (error) {
+			this.review.report(error instanceof Error ? error.message : "无法完成审阅操作。");
 		}
 	}
 
@@ -759,6 +1042,8 @@ class TerminalView {
 	private closePanel(): boolean {
 		if (this.picker.view.visible) {
 			this.controller.dismissSessionPicker();
+		} else if (this.review.view.visible) {
+			this.review.close();
 		} else if (this.commandMenu.visible) {
 			this.matches = [];
 		} else if (this.guide.view.visible) {
@@ -860,6 +1145,38 @@ class TerminalView {
 			return;
 		}
 
+		if (this.review.view.visible) {
+			this.reviewKey(key, state, escape, interrupt);
+			return;
+		}
+
+		if ((escape || interrupt) && this.preparingReferences !== undefined) {
+			consume(key);
+			if (freshPress(key)) {
+				this.cancelReferencePreparation();
+				this.refresh();
+			}
+
+			return;
+		}
+
+		if (this.filePicker.view.visible) {
+			consume(key);
+			if (escape || interrupt) {
+				if (freshPress(key)) {
+					this.closeFilePicker();
+					this.refresh();
+				}
+			} else {
+				const reference: string | undefined = this.filePicker.handleKey(key);
+				if (reference !== undefined) {
+					this.insertFileReference(reference);
+				}
+			}
+
+			return;
+		}
+
 		if (!this.picker.view.visible && plainKey(key) && (key.name === "f6" || key.name === "f7")) {
 			consume(key);
 			if (freshPress(key)) {
@@ -886,7 +1203,7 @@ class TerminalView {
 		if (escape || interrupt) {
 			consume(key);
 			if (freshPress(key)) {
-				const busy: boolean = state.streamingText !== undefined;
+				const busy: boolean = state.streamingText !== undefined || state.reviewRunning === true;
 				if (escape) {
 					this.handleEscape(busy);
 				} else {
@@ -909,6 +1226,11 @@ class TerminalView {
 	 * @param key 终端解析的按键
 	 */
 	private composerKey(key: KeyEvent): void {
+		if (this.openFilePicker(key)) {
+			consume(key);
+			return;
+		}
+
 		if (key.name === "/" && plainKey(key) && this.editor.plainText === "") {
 			consume(key);
 			this.editor.setText("/");
@@ -998,12 +1320,16 @@ class TerminalView {
 		this.onFocusChange();
 		if (this.inputBlocked) {
 			consume(paste);
+		} else if (this.filePicker.view.visible) {
+			consume(paste);
+			this.filePicker.appendQuery(Buffer.from(paste.bytes).toString("utf8"));
 		}
 	};
 
 	/** 审批内容至少出现在一帧后才能接受确认 */
 	private readonly onFrame: () => void = (): void => {
 		this.paintedApprovalId = this.approvalId;
+		this.paintedRerun = this.review.view.visible ? this.review.confirmation : undefined;
 		if (!this.inputBlocked && !this.terminal.focused) {
 			if (this.updateCommandMatches()) {
 				this.updateDraft();

@@ -1,4 +1,5 @@
 import type { IExecutionReport } from "../execution/types.js";
+import type { IVerificationSource } from "./events.js";
 import type { TSessionEvent, TSessionEventData } from "./store.js";
 
 type TFinishedTurn = Extract<TSessionEventData, { type: "turn.finished" }>;
@@ -14,6 +15,10 @@ export interface IRecordedEffect {
 	result?: unknown;
 	/** 实际后台作业退出后的结果 */
 	settlement?: IExecutionReport;
+	/** 工具已确认返回的 UTC 时间 */
+	resultAt?: string;
+	/** 后台作业结算的 UTC 时间 */
+	settlementAt?: string;
 }
 
 export interface IRecordedTurn {
@@ -21,10 +26,14 @@ export interface IRecordedTurn {
 	readonly id: string;
 	/** 当时用户实际发送的文字 */
 	readonly prompt: string;
+	/** 用户确认直跑时关联的已有操作 */
+	readonly rerunOf?: IVerificationSource;
 	/** 按意图持久化顺序排列的操作 */
 	readonly effects: Map<string, IRecordedEffect>;
 	/** 已同步写入的轮次终态 */
 	finish?: TFinishedTurn;
+	/** 终态写入的 UTC 时间 */
+	finishAt?: string;
 }
 
 export interface ISessionRecovery {
@@ -34,32 +43,53 @@ export interface ISessionRecovery {
 	readonly lastJobAt: string | undefined;
 }
 
-/**
- * 只读取日志事实，将晚到的工具或作业结果归入它原来所属的轮次
- * @param events 已通过格式检查的事件前缀
- */
-export function recoverSession(events: readonly TSessionEvent[]): ISessionRecovery {
-	const turns: Map<string, IRecordedTurn> = new Map();
-	let lastJobAt: string | undefined;
-	for (const event of events) {
-		const { data }: TSessionEvent = event;
+/** 将恢复和实时事件归入同一组按轮次与操作编号索引的事实 */
+export class SessionRecords {
+	readonly #turns: Map<string, IRecordedTurn> = new Map();
+	#lastJobAt: string | undefined;
+
+	/**
+	 * 从已校验的日志前缀开始记录
+	 * @param events 磁盘读取到的完整事件
+	 */
+	public constructor(events: readonly TSessionEvent[]) {
+		for (const event of events) {
+			this.record(event.data, event.at);
+		}
+	}
+
+	/** 读取当前收集到的轮次以及最近的作业结算时间 */
+	public snapshot(): ISessionRecovery {
+		return { turns: [...this.#turns.values()], lastJobAt: this.#lastJobAt };
+	}
+
+	/**
+	 * 保留已发生的操作，晚到的结果继续归入原操作
+	 * @param data 可信边界确认的事实
+	 * @param at 实际记录事件的 UTC 时间
+	 */
+	public record(data: TSessionEventData, at: string): void {
 		if (data.type === "session.created") {
-			continue;
+			return;
 		}
 
 		if (data.type === "turn.started") {
-			turns.set(data.turnId, { id: data.turnId, prompt: data.prompt, effects: new Map() });
-			continue;
+			this.#turns.set(data.turnId, {
+				id: data.turnId, prompt: data.prompt, effects: new Map(),
+				...(data.rerunOf === undefined ? {} : { rerunOf: data.rerunOf }),
+			});
+			return;
 		}
 
-		const turn: IRecordedTurn | undefined = turns.get(data.turnId);
+		const turn: IRecordedTurn | undefined = this.#turns.get(data.turnId);
 		if (turn === undefined) {
-			continue;
+			return;
 		}
 
 		switch (data.type) {
 			case "turn.finished":
 				turn.finish = data;
+				turn.finishAt = at;
 				break;
 			case "operation.started":
 				turn.effects.set(data.operationId, { id: data.operationId, tool: data.tool, target: data.target });
@@ -68,6 +98,7 @@ export function recoverSession(events: readonly TSessionEvent[]): ISessionRecove
 				const effect: IRecordedEffect | undefined = turn.effects.get(data.operationId);
 				if (effect !== undefined) {
 					effect.result = data.result;
+					effect.resultAt = at;
 				}
 
 				break;
@@ -77,15 +108,22 @@ export function recoverSession(events: readonly TSessionEvent[]): ISessionRecove
 				const effect: IRecordedEffect | undefined = turn.effects.get(data.operationId);
 				if (effect !== undefined) {
 					effect.settlement = data.result;
-					lastJobAt = event.at;
+					effect.settlementAt = at;
+					this.#lastJobAt = at;
 				}
 
 				break;
 			}
 		}
 	}
+}
 
-	return { turns: [...turns.values()], lastJobAt };
+/**
+ * 从磁盘快照恢复各轮操作及晚到的结算
+ * @param events 已通过格式检查的事件前缀
+ */
+export function recoverSession(events: readonly TSessionEvent[]): ISessionRecovery {
+	return new SessionRecords(events).snapshot();
 }
 
 /**
@@ -124,6 +162,10 @@ export function recoveryContext(recovery: ISessionRecovery): string | undefined 
 	const turns: readonly IRecordedTurn[] = recovery.turns;
 	for (let index: number = turns.length - 1; index >= 0 && pending.length < 24; index--) {
 		const turn: IRecordedTurn | undefined = turns[index];
+		if (turn?.rerunOf !== undefined) {
+			continue;
+		}
+
 		if (turn === undefined || turn.finish?.status === "completed") {
 			break;
 		}
@@ -145,7 +187,7 @@ export function recoveryContext(recovery: ISessionRecovery): string | undefined 
 	}
 
 	return pending.length === 0 ? undefined : [
-		"从上次退出恢复的记录如下。它们仅提供现场信息，请先核对待核实事项，避免直接重复执行。",
+		"未完成轮次的记录如下。它们仅提供现场信息，请先核对待核实事项，避免直接重复执行。",
 		...pending,
 	].join("\n");
 }

@@ -143,6 +143,7 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 	let transcript = "";
 	let serverError;
 	let requestCount = 0;
+	const state = join(env.XDG_STATE_HOME, "nano-cli-agent");
 	/**
 	 * 记录夹具故障并结束当前请求
 	 * @param request 回环请求
@@ -227,6 +228,51 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 	}
 
 	/**
+	 * 以实际落盘的答复确认轮次已经结束，避免依赖终端增量重绘重复显示的文字
+	 * @param text 固定网关返回的唯一完整答复
+	 */
+	function waitForTurn(text) {
+		/** 读取当前唯一的已开始会话，忽略仍在写入的最后一行 */
+		async function match() {
+			if (serverError) {
+				throw serverError;
+			}
+
+			try {
+				const [id] = await readdir(state);
+				if (id === undefined) {
+					return false;
+				}
+
+				const events = await readFile(join(state, id, "events.jsonl"), "utf8");
+				for (const line of events.slice(0, events.lastIndexOf("\n")).split("\n")) {
+					if (line === "") {
+						continue;
+					}
+
+					const { data } = JSON.parse(line);
+					if (data.type === "turn.finished" && data.status === "completed" && data.text === text) {
+						return true;
+					}
+				}
+			} catch (error) {
+				if (error.code !== "ENOENT") {
+					throw error;
+				}
+			}
+
+			return false;
+		}
+
+		/** 返回缺失回执时的诊断 */
+		function describe() {
+			return `未等到轮次结算 ${text}\n${stripVTControlCharacters(transcript).slice(-1500)}`;
+		}
+
+		return waitFor(match, describe);
+	}
+
+	/**
 	 * 等到 CLI 进程安全关闭并恢复外层终端
 	 * @param session 本次真实终端进程与退出状态
 	 */
@@ -243,31 +289,31 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 		const child = session.child;
 		await waitForText("Nano");
 		child.stdin.write("read fixture\r");
-		await waitForText("read-fixture-ok");
+		await waitForTurn("read-fixture-ok");
 		child.stdin.write("check workspace\r");
 		if (unavailable) {
-			await waitForText(`${sandboxMarker}-unavailable`);
+			await waitForTurn(`${sandboxMarker}-unavailable`);
 		} else {
-			await waitForText(`${sandboxMarker}-exited-0`);
+			await waitForTurn(`${sandboxMarker}-exited-0`);
 			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "written in workspace");
 			const outside = join(workspace, "..", "outside.txt");
 			assert.equal(await readFile(outside, "utf8"), "outside sentinel");
 
 			child.stdin.write("patch workspace\r");
-			await waitForText("patch-workspace-applied");
+			await waitForTurn("patch-workspace-applied");
 			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "patched in workspace");
 			child.stdin.write("patch conflict\r");
-			await waitForText("patch-conflict-conflict");
+			await waitForTurn("patch-conflict-conflict");
 			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "patched in workspace");
 
 			child.stdin.write("check hard timeout\r");
-			await waitForText("check-hard-timeout-timed_out");
+			await waitForTurn("check-hard-timeout-timed_out");
 			assert.equal(processPresent("nano-linux-timeout-child"), false);
 			const denied = transcript.length;
 			child.stdin.write("deny terminal\r");
 			await waitForText("No, and tell nca", denied);
 			child.stdin.write("\r");
-			await waitForText("deny-terminal-denied", denied);
+			await waitForTurn("deny-terminal-denied");
 
 			const approved = transcript.length;
 			child.stdin.write("run terminal\r");
@@ -311,7 +357,6 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 
 		await closeTerminal(session);
 
-		const state = join(env.XDG_STATE_HOME, "nano-cli-agent");
 		const [id, ...otherSessions] = await readdir(state);
 		assert.match(id, /^[0-9a-f-]{36}$/u);
 		assert.deepEqual(otherSessions, []);
@@ -327,6 +372,15 @@ async function verifyTerminal(bin, workspace, env, unavailable) {
 
 		session = startTerminal("exact", id);
 		await waitForText(lastReply);
+		const reviewStart = transcript.length;
+		session.child.stdin.write("/review\r");
+		await waitForText("当前轮", reviewStart);
+		if (!unavailable) {
+			await waitForText(/上次运行.*已停止/u, reviewStart);
+		}
+
+		session.child.stdin.write("\x1b");
+		await delay(120);
 		await closeTerminal(session);
 		assert.equal(requestCount, checkpoint, "恢复会话不应再次向网关请求或重放工具");
 	} finally {

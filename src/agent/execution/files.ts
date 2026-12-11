@@ -72,7 +72,7 @@ class BinaryFileError extends Error {
 /** 限制单独一行所消耗的解析内存 */
 const MAX_LINE_UNITS: number = 4 * 1024 * 1024;
 /** 限制一次文本读取返回给模型的文本量 */
-const MAX_PAGE_BYTES: number = 16 * 1024;
+export const MAX_FILE_PAGE_BYTES: number = 16 * 1024;
 
 /**
  * 对比较键使用确定性顺序，不依赖进程的语言环境
@@ -246,7 +246,7 @@ async function readPage(
 				}
 
 				const bytes: number = Buffer.byteLength(line.text);
-				if (lines.length >= limit || (lines.length > 0 && used + bytes > MAX_PAGE_BYTES)) {
+				if (lines.length >= limit || (lines.length > 0 && used + bytes > MAX_FILE_PAGE_BYTES)) {
 					return { status: "ok", path: actual, lines, nextLine: line.line };
 				}
 

@@ -413,10 +413,36 @@ async function interactiveInstalledConpty(): Promise<void> {
 	await interactiveConpty(await realpath(installedBin));
 }
 
+/**
+ * 等待匹配的完整轮次落盘，避免依赖终端重复绘制常驻页脚
+ * @param stateRoot 夹具独占的状态目录
+ * @param response 本轮 SSE 终态的唯一正文
+ */
+async function waitForCompletedTurn(stateRoot: string, response: string): Promise<void> {
+	const [id]: string[] = await readdir(stateRoot);
+	assert.ok(id !== undefined);
+	const path: string = join(stateRoot, id, "events.jsonl");
+	const signal: AbortSignal = AbortSignal.timeout(7_000);
+	for (;;) {
+		const log: string = await readFile(path, "utf8");
+		const intact: string[] = log.slice(0, log.lastIndexOf("\n")).split("\n");
+		const last: string | undefined = intact.at(-1);
+		if (last !== undefined && last !== "") {
+			const { data }: ISessionEvent = parseSessionEvent(last);
+			if (data.type === "turn.finished" && data.status === "completed" && data.text === response) {
+				return;
+			}
+		}
+
+		await delay(30, undefined, { signal });
+	}
+}
+
 /** 通过真实 ConPTY 验证取消窗口、草稿保留及两次独立按键退出 */
 async function keyboardConpty(): Promise<void> {
 	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nano-keys-conpty-"));
 	const workspace: string = join(scratch, "workspace");
+	const stateRoot: string = join(scratch, "profile", ".nano-cli-agent", "state");
 	const requests: string[] = [];
 
 	/**
@@ -487,7 +513,7 @@ async function keyboardConpty(): Promise<void> {
 		const sendDraft: number = active.offset();
 		await active.press("\r");
 		await active.waitFor("retained-draft-received", sendDraft);
-		await active.waitFor("for shortcuts", sendDraft);
+		await waitForCompletedTurn(stateRoot, "retained-draft-received");
 		assert.deepEqual(requests, ["keyboard-escape-probe", "keyboard-ctrl-probe", "keyboard-retained-draft"]);
 
 		// Kitty CSI-u 显式区分 Ctrl+C 的按下、重复和释放，重复不能消费确认
@@ -518,6 +544,7 @@ async function projectRulesConpty(): Promise<void> {
 	const scratch: string = await mkdtemp(join(await realpath(tmpdir()), "nca-rules-"));
 	const repository: string = join(scratch, "checkout");
 	const workspace: string = join(repository, "execution-child");
+	const stateRoot: string = join(scratch, ".nano-cli-agent", "state");
 	const branch: string = "conpty-welcome-branch";
 	const rulesPath: string = join(repository, "AGENTS.md");
 	const rootMarker: string = "从工作树根加载的规则 NCA-M1A";
@@ -592,7 +619,7 @@ async function projectRulesConpty(): Promise<void> {
 		const requestStart: number = active.offset();
 		await active.press("m1a-rules-check\r");
 		await active.waitFor("NCA-RULES-RESPONSE-1", requestStart);
-		await active.waitFor("for shortcuts", requestStart);
+		await waitForCompletedTurn(stateRoot, "NCA-RULES-RESPONSE-1");
 		assert.equal(requests.length, 1);
 		const messages: IChatMessage[] = requests[0]?.messages ?? [];
 		assert.equal(messages.at(-1)?.content, "m1a-rules-check");
@@ -605,6 +632,7 @@ async function projectRulesConpty(): Promise<void> {
 		const followupStart: number = active.offset();
 		await active.press("m1a-rules-refresh\r");
 		await active.waitFor("NCA-RULES-RESPONSE-2", followupStart);
+		await waitForCompletedTurn(stateRoot, "NCA-RULES-RESPONSE-2");
 		assert.equal(requests.length, 2);
 		const followup: IChatMessage[] = requests[1]?.messages ?? [];
 		assert.equal(followup.at(-1)?.content, "m1a-rules-refresh");

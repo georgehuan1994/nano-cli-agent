@@ -344,7 +344,8 @@ export class ExecutionSession {
 		context?: IExecutionCallContext,
 	): Promise<TExecutionResult> {
 		const inputMode: ILaunchRequest["inputMode"] = input.inputMode ?? "none";
-		const scope: TWriteScope = inputMode === "pty" || input.hostReason !== undefined ? "host" : this.#scope;
+		const scope: TWriteScope = inputMode === "pty" || input.hostReason !== undefined ? "host"
+			: context?.workspaceOnly === true ? "workspace" : this.#scope;
 		const { cwd, description, hostReason, yieldTimeMs, timeoutMs }: IExecCommandInput | IRunCodeInput = input;
 		/**
 		 * 绑定实际 cwd 与内容后再等待授权

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { type ISessionRecovery, recoverSession, recoveryContext } from "./recovery.js";
+import { type ISessionReview, sessionReview } from "./review.js";
 import { type ISessionJournal, type ISessionWorkspace, SessionStore } from "./store.js";
 
 /** 并行工具逆序结束时，按意图顺序恢复各自结果和待核实事项 */
@@ -32,7 +33,9 @@ async function recoverParallelOperations(): Promise<void> {
 		});
 		writer.append({ type: "turn.finished", turnId, status: "cancelled", text: "用户取消" });
 		writer.append({
-			type: "operation.finished", turnId, operationId: "first", result: { status: "conflict", applied: ["first.txt"] },
+			type: "operation.finished", turnId, operationId: "first", result: {
+				status: "conflict", applied: ["first.txt"], conflicts: [{ path: "conflict.txt", message: "文件已变化" }],
+			},
 		});
 		await writer.close();
 
@@ -43,6 +46,12 @@ async function recoverParallelOperations(): Promise<void> {
 		assert.match(context, /first\.txt.*已记录结果.*conflict/u);
 		assert.match(context, /second\.txt.*已记录结果.*applied/u);
 		assert.match(context, /third\.txt.*待核实，缺少最终结果/u);
+		const review: ISessionReview = sessionReview(recovery, new Set([turnId]), undefined);
+		assert.deepEqual(review.restored?.changes, [
+			{ path: "first.txt", state: "applied" }, { path: "conflict.txt", state: "conflict", message: "文件已变化" },
+			{ path: "second.txt", state: "applied" },
+		]);
+		assert.partialDeepStrictEqual(review.restored.uncertain, [{ operationId: "third" }]);
 	} finally {
 		await writer?.close();
 		await resumed?.close();

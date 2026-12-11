@@ -9,7 +9,8 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
 import {
-	type IFutureSessionIdentity, type ISessionEvent, parseSessionEvent, SessionEventOrder, SessionFormatVersionError,
+	type IFutureSessionIdentity, type ISessionEvent, needsSessionVersionTwo, parseSessionEvent,
+	SessionEventOrder, SessionFormatVersionError,
 	type TSessionEventData,
 } from "./events.js";
 import type { ISessionWorkspace } from "./workspace.js";
@@ -279,6 +280,11 @@ function summarize({ events, futureIdentity, futureVersion }: IParsedLog): ISess
 	let lastTurnCompleted: boolean = true;
 	for (const { data } of events) {
 		if (data.type === "turn.started") {
+			if (data.rerunOf !== undefined) {
+				openTurns.add(data.turnId);
+				continue;
+			}
+
 			title ??= Array.from(data.prompt.trim().replace(/\s+/gu, " ")).slice(0, 80).join("");
 			lastTurn = data.turnId;
 			openTurns.add(data.turnId);
@@ -366,7 +372,9 @@ class SessionJournal implements ISessionJournal {
 			throw new Error("会话创建记录只能写在日志开头。");
 		}
 
-		const line: string = JSON.stringify({ version: 1, sessionId: this.id, seq, at: new Date().toISOString(), data });
+		const version: ISessionEvent["version"] = this.#records.at(-1)?.version === 2 || needsSessionVersionTwo(data)
+			? 2 : 1;
+		const line: string = JSON.stringify({ version, sessionId: this.id, seq, at: new Date().toISOString(), data });
 		const stored: ISessionEvent = parseSessionEvent(line);
 		const bytes: Buffer = Buffer.from(`${line}\n`);
 		this.#order.record(stored.data);

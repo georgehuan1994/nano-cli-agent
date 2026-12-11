@@ -12,13 +12,14 @@ import {
 
 import type { IOpenAIConfig, ITokenUsageInfo } from "../types.js";
 import { createOpenAIModel } from "./config.js";
-import { ContextWindow, ContextWindowError } from "./context/contextWindow.js";
+import { checkInputFits, ContextWindow, ContextWindowError } from "./context/contextWindow.js";
 import { type HistoryTurn, type IHistoryCommit, SessionHistory } from "./context/sessionHistory.js";
 import type { ExecutionSession } from "./execution/session.js";
 import { filterCompatibleMessages } from "./system/filterMessages.js";
 import type { IProjectInstructions } from "./system/projectInstructions.js";
 import { buildInteractiveSystemPrompt } from "./system/prompt.js";
 import { createTools } from "./tools/registry.js";
+import { type TurnBudget, TurnBudgetError } from "./turnBudget.js";
 
 /** 工具调用及其执行结果或错误 */
 export type TToolEvent = Extract<TextStreamPart<ToolSet>, { type: "tool-call" | "tool-result" | "tool-error" }>;
@@ -34,6 +35,8 @@ interface IRunOptions {
 	executionSession?: ExecutionSession;
 	/** 在本轮开始时读取并固定的项目规则 */
 	projectInstructions?: IProjectInstructions;
+	/** 交互轮次共享的主模型、摘要和活动时间预算 */
+	budget?: TurnBudget;
 	/** 成功答复发布前持久化消息组和摘要，失败时不提交内存历史 */
 	beforeCommit?: (record: IHistoryCommit, result: IRunResult) => void;
 }
@@ -43,6 +46,23 @@ export interface IRunResult {
 	text: string;
 	/** token 用量 */
 	usage: ITokenUsageInfo;
+}
+
+/**
+ * 在保存文件引用前检查实际给模型的请求能否进入上下文
+ * @param config 本轮模型和可用凭据
+ * @param prompt 含已读取引用及恢复上下文的模型输入
+ * @param projectInstructions 本轮固定的根级规则
+ * @param executionSession 提供本地工具的执行会话
+ */
+export function checkInteractiveInput(
+	config: IOpenAIConfig, prompt: string, projectInstructions: IProjectInstructions | undefined,
+	executionSession: ExecutionSession,
+): Promise<void> {
+	const turn: HistoryTurn = new SessionHistory().begin(prompt);
+	const tools: ToolSet = createTools(config.searchApiKey, turn, undefined, executionSession);
+	const systemPrompt: string = buildInteractiveSystemPrompt(projectInstructions, config.searchApiKey !== undefined);
+	return checkInputFits(config, tools, systemPrompt, prompt);
 }
 
 /**
@@ -94,11 +114,18 @@ export async function runAgent(
 		options = runOptions;
 	}
 
-	const { abortSignal: callerSignal }: IRunOptions = options;
+	const { abortSignal: callerSignal, budget }: IRunOptions = options;
 	const turnLifetime: AbortController = new AbortController();
-	const abortSignal: AbortSignal = callerSignal === undefined
-		? turnLifetime.signal
-		: AbortSignal.any([callerSignal, turnLifetime.signal]);
+	const signals: AbortSignal[] = [turnLifetime.signal];
+	if (callerSignal !== undefined) {
+		signals.push(callerSignal);
+	}
+
+	if (budget !== undefined) {
+		signals.push(budget.signal);
+	}
+
+	const abortSignal: AbortSignal = AbortSignal.any(signals);
 	const usage: ITokenUsageInfo = {
 		inputTokens: undefined, outputTokens: undefined, totalTokens: undefined, contextTokens: undefined,
 	};
@@ -123,10 +150,11 @@ export async function runAgent(
 		}
 
 		// 历史工具从 turn 回查原始记录；ContextWindow 只决定这一次请求要发哪些消息
-		const tools: ToolSet = createTools(config.apiKey, turn, pageLimit, options.executionSession);
-		const systemPrompt: string = buildInteractiveSystemPrompt(options.projectInstructions);
+		const tools: ToolSet = createTools(config.searchApiKey, turn, pageLimit, options.executionSession);
+		const systemPrompt: string = buildInteractiveSystemPrompt(options.projectInstructions,
+			config.searchApiKey !== undefined);
 		const context: ContextWindow = new ContextWindow(config, tools, model, turn,
-			abortSignal, recordUsage, systemPrompt);
+			abortSignal, recordUsage, systemPrompt, budget);
 
 		// 开始循环处理每一步模型请求
 		for (;;) {
@@ -143,6 +171,7 @@ export async function runAgent(
 			let responseMessages: Awaited<StreamTextResult<ToolSet, never>["response"]>["messages"];
 			let stepUsage: LanguageModelUsage;
 			try {
+				budget?.consumeRequest();
 				result = streamText({
 					model, system: systemPrompt, messages, tools, abortSignal, onError: handleStreamError,
 				});
@@ -190,6 +219,7 @@ export async function runAgent(
 
 			abortSignal.throwIfAborted();
 
+			budget?.checkActivity();
 			// 最终答复有效才一起写回本轮消息和摘要，失败或取消不会提交暂存内容
 			const completed: IRunResult = { text, usage: { ...usage, contextTokens: stepUsage.totalTokens } };
 			/**
@@ -206,6 +236,11 @@ export async function runAgent(
 	} catch (error) {
 		if (callerSignal?.aborted === true) {
 			throw new Error("模型请求已取消。", { cause: error });
+		}
+
+		const budgetError: unknown = budget?.signal.reason;
+		if (budgetError instanceof TurnBudgetError) {
+			throw budgetError;
 		}
 
 		if (error instanceof ContextWindowError) {

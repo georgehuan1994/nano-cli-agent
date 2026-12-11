@@ -5,7 +5,12 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import type { IOpenAIConfig } from "../../types.js";
-import type { IExecutionBackend, TApplyPatchResult, TPreparedPatch, TWriteScope } from "../execution/types.js";
+import type { IHostApproval, THostApprover } from "../execution/session.js";
+import type {
+	IExecutionBackend, ILaunchRequest, IResolvePathRequest, TApplyPatchResult, TBackendExit, TBackendStart,
+	TOutputChannel, TPreparedPatch, TResolvedPath, TWriteScope,
+} from "../execution/types.js";
+import { TURN_REQUEST_LIMIT } from "../turnBudget.js";
 import { SessionRuntime, type TRuntimeEvent } from "./runtime.js";
 import type { ISessionJournal, TSessionEvent, TSessionEventData } from "./store.js";
 
@@ -80,9 +85,11 @@ function sse(delta: object, reason: string): Response {
  * @param context 安装模拟网关并清理临时工作区
  * @param failOn 触发磁盘写入错误的事件类型
  * @param holdResult 在实际文件写入和报告结果之间暂停
+ * @param exhaustRequests 首次补丁后继续返回工具调用，直到轮次预算耗尽
  */
 async function runtimeFixture(
 	context: TestContext, failOn?: TSessionEventData["type"], holdResult?: Promise<void>,
+	exhaustRequests: boolean = false,
 ): Promise<IRuntimeFixture> {
 	const root: string = await realpath(await mkdtemp(join(tmpdir(), "nca-runtime-test-")));
 	const target: string = join(root, "tracked.txt");
@@ -142,7 +149,7 @@ async function runtimeFixture(
 	}
 
 	/**
-	 * 第一步发出补丁请求，其后只提供最终文字
+	 * 第一步发出补丁请求，需要测预算时再发本地只读工具调用
 	 * @param input SDK 传入的网关目标
 	 * @param init 当前模型步骤的参数
 	 */
@@ -150,6 +157,13 @@ async function runtimeFixture(
 		const request: Request = new Request(input, init);
 		assert.equal(request.url, `${config.baseURL}/chat/completions`);
 		requests.push(request);
+		if (exhaustRequests && requests.length > 1 && requests.length <= TURN_REQUEST_LIMIT) {
+			return Promise.resolve(sse({ role: "assistant", tool_calls: [{
+				index: 0, id: `time-${String(requests.length)}`, type: "function",
+				function: { name: "getCurrentDateTime", arguments: "{}" },
+			}] }, "tool_calls"));
+		}
+
 		return Promise.resolve(requests.length === 1 ? sse({ role: "assistant", tool_calls: [{
 			index: 0, id: "patch-call", type: "function",
 			function: { name: "applyPatch", arguments: JSON.stringify({ patch: patchText }) },
@@ -268,7 +282,174 @@ async function retainLateCancellationResult(context: TestContext): Promise<void>
 	}
 }
 
+/**
+ * 保存耗尽状态和已确认的补丁，恢复后等待用户发出新的请求
+ * @param context 隔离补丁、运行日志及网关请求的测试上下文
+ */
+async function resumeAfterRequestLimit(context: TestContext): Promise<void> {
+	const fixture: IRuntimeFixture = await runtimeFixture(context, undefined, undefined, true);
+	await fixture.runtime.startTurn("先修改文件，再持续检查");
+	const stopped: TSessionEventData | undefined = fixture.journal.events.at(-1)?.data;
+	assert.equal(stopped?.type, "turn.finished");
+	assert.equal(stopped.status, "failed");
+	assert.equal(stopped.budget?.reason, "request_limit");
+	assert.equal(stopped.budget.requests, TURN_REQUEST_LIMIT);
+	assert.equal(stopped.budget.approvalWaitMs, 0);
+	assert.equal(fixture.requests.length, TURN_REQUEST_LIMIT);
+	await fixture.runtime.close();
+
+	const resumed: SessionRuntime = new SessionRuntime({
+		config, workspaceRoot: fixture.runtime.execution.workspaceRoot, journal: fixture.journal,
+	});
+	try {
+		assert.equal(resumed.recovery.turns[0]?.finish?.budget?.reason, "request_limit");
+		assert.equal(fixture.requests.length, TURN_REQUEST_LIMIT);
+		await resumed.startTurn("继续核对现场");
+		const body: string | undefined = await fixture.requests[TURN_REQUEST_LIMIT]?.text();
+		assert.match(body ?? "", /先修改文件，再持续检查.*applyPatch.*已记录结果.*继续核对现场/u);
+		const finished: TSessionEventData | undefined = fixture.journal.events.at(-1)?.data;
+		assert.equal(finished?.type, "turn.finished");
+		assert.equal(finished.status, "completed");
+		assert.equal(finished.budget?.requests, 1);
+		assert.equal(finished.budget.reason, undefined);
+		assert.equal(fixture.effects.length, 2);
+		assert.equal(await readFile(fixture.target, "utf8"), "after\n");
+	} finally {
+		await resumed.close();
+	}
+}
+
+/**
+ * 确认重新验证不发模型请求，按当前宿主权限决定执行并单独记录证据
+ * @param context 隔离会话记录和执行后端的测试上下文
+ */
+async function rerunWithFreshApproval(context: TestContext): Promise<void> {
+	const fixture: IRuntimeFixture = await runtimeFixture(context);
+	const root: string = fixture.runtime.execution.workspaceRoot;
+	const source = { turnId: "original-turn", operationId: "original-command" } satisfies
+		Parameters<SessionRuntime["rerunVerification"]>[0];
+	const original: ILaunchRequest = {
+		workspaceRoot: root, cwd: root, scope: "host", inputMode: "none", description: "核对测试状态",
+		action: { kind: "command", command: "echo verified" },
+	};
+	const workspaceSource: typeof source = { ...source, operationId: "workspace-command" };
+	const workspaceRequest: ILaunchRequest = { ...original, scope: "workspace" };
+	fixture.journal.append({ type: "turn.started", turnId: source.turnId, prompt: "核对测试状态" });
+	fixture.journal.append({
+		type: "operation.started", ...source, tool: "execCommand", target: { tool: "execCommand", request: original },
+	});
+	fixture.journal.append({ type: "operation.finished", ...source, result: { status: "exited", exitCode: 1 } });
+	fixture.journal.append({
+		type: "operation.started", ...workspaceSource, tool: "execCommand",
+		target: { tool: "execCommand", request: workspaceRequest },
+	});
+	fixture.journal.append({ type: "operation.finished", ...workspaceSource, result: { status: "exited", exitCode: 0 } });
+	fixture.journal.append({ type: "turn.finished", turnId: source.turnId, status: "failed", text: "网关断开" });
+	await fixture.runtime.close();
+	const approvals: IHostApproval[] = [];
+	const launches: ILaunchRequest[] = [];
+	const stopped: ITestGate = createGate();
+	const settled: ITestGate = createGate();
+
+	/**
+	 * 第一次拒绝授权，第二次批准同一会话的宿主权限
+	 * @param request 本次审批对应的已解析请求
+	 */
+	function approveHost(request: IHostApproval): ReturnType<THostApprover> {
+		approvals.push(request);
+		return Promise.resolve(approvals.length === 1 ? "deny" : "session");
+	}
+
+	/**
+	 * 确认重跑重新解析记录中的实际工作目录
+	 * @param request 重跑交给后端的目录解析请求
+	 */
+	function resolvePath(request: IResolvePathRequest): Promise<TResolvedPath> {
+		assert.deepEqual(request, { workspaceRoot: root, path: root, type: "directory" });
+		return Promise.resolve({ status: "resolved", path: root });
+	}
+
+	/**
+	 * 记录获准的启动请求，并返回带测试输出的进程结算
+	 * @param request 获得本次宿主批准后实际使用的请求
+	 * @param onOutput 作业日志接收器
+	 */
+	function start(
+		request: ILaunchRequest, onOutput: (channel: TOutputChannel, bytes: Uint8Array) => void,
+	): Promise<TBackendStart> {
+		launches.push(request);
+		onOutput("stdout", Buffer.from("fixture verification passed"));
+		/** 确认用户已经要求回收后台作业 */
+		function stop(): Promise<void> {
+			stopped.release();
+			return Promise.resolve();
+		}
+
+		/** 返回测试后台进程收到的实际终止结果 */
+		function exitAfterStop(): TBackendExit {
+			return { status: "exited", exitCode: 130 };
+		}
+
+		return Promise.resolve({
+			status: "started", process: {
+				exited: launches.length === 1 ? Promise.resolve({ status: "exited", exitCode: 0 }) :
+						stopped.promise.then(exitAfterStop),
+				writeStdin: unexpectedBackend, closeStdin: unexpectedBackend, stop,
+			},
+		});
+	}
+
+	const backend: IExecutionBackend = {
+		commands: { start }, resolvePath,
+		files: {
+			listFiles: unexpectedBackend, readFile: unexpectedBackend, searchFiles: unexpectedBackend,
+			preparePatch: unexpectedBackend,
+		},
+	};
+	const runtime: SessionRuntime = new SessionRuntime({
+		config, workspaceRoot: root, journal: fixture.journal, backend, approveHost,
+	});
+	/**
+	 * 等待后台作业的原始结算写入，而非只核对停止请求
+	 * @param event 运行时传出的真实作业记录
+	 */
+	function observeStop(event: TRuntimeEvent): void {
+		if (event.type === "effect" && event.result?.status === "stopped") {
+			settled.release();
+		}
+	}
+
+	runtime.subscribe(observeStop);
+	try {
+		await runtime.rerunVerification(source);
+		assert.equal(launches.length, 0);
+		await runtime.rerunVerification(source);
+		assert.equal(approvals.length, 2);
+		assert.notEqual(approvals[0]?.toolCallId, approvals[1]?.toolCallId);
+		assert.deepEqual(launches, [original]);
+		assert.equal(fixture.requests.length, 0);
+		assert.partialDeepStrictEqual(runtime.review.current?.verifications, [
+			{ status: "failed", exitCode: 1, previousRun: true },
+			{ status: "passed", exitCode: 0, previousRun: true },
+			{ status: "denied", attempt: true },
+			{ status: "passed", exitCode: 0, attempt: true, output: "fixture verification passed" },
+		]);
+		await runtime.rerunVerification(workspaceSource);
+		assert.deepEqual(launches, [original, workspaceRequest]);
+		const jobId: string | undefined = runtime.review.current?.verifications.at(-1)?.jobId;
+		assert.ok(jobId !== undefined);
+		assert.equal(runtime.execution.stopExecution({ sessionId: jobId }).status, "stopping");
+		await settled.promise;
+		assert.equal(runtime.review.current?.verifications.at(-1)?.status, "stopped");
+		assert.equal(fixture.journal.events.at(-1)?.data.type, "job.finished");
+	} finally {
+		await runtime.close();
+	}
+}
+
 void test("SessionRuntime 未写入 turn.started 时不请求 Chat Completions", rejectTurnBeforeModel);
 void test("SessionRuntime 未写入 operation.started 时不派发 applyPatch", rejectDispatchBeforeWrite);
 void test("SessionRuntime 写入 operation.finished 失败时保留真实改动并阻断下一轮", retainAppliedAfterLogFailure);
 void test("SessionRuntime 取消后保留 applyPatch 结果并在续接交回模型", { timeout: 8_000 }, retainLateCancellationResult);
+void test("SessionRuntime 记录 request_limit 和已确认的 applyPatch，恢复后用户可继续", resumeAfterRequestLimit);
+void test("SessionRuntime 重跑 execCommand 时重新审批并记录结果，无须调用模型", rerunWithFreshApproval);

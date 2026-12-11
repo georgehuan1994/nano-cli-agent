@@ -3,11 +3,16 @@ import { inspect, stripVTControlCharacters } from "node:util";
 import { captureToolText } from "../agent/context/sessionHistory.js";
 import type { THostApprover } from "../agent/execution/session.js";
 import type {
-	IExecutionBackend, IExecutionSummary, IExecutionTerminal, TTerminalEvent, TWriteScope,
+	IExecutionBackend, IExecutionSummary, IExecutionTerminal, TExecutionResult, TTerminalEvent, TWriteScope,
 } from "../agent/execution/types.js";
 import type { TToolEvent } from "../agent/runAgent.js";
+import {
+	type IFileReferenceInput, type IFileReferencePreview, listFileReferencePaths,
+	prepareFileReferences, previewFileReference,
+} from "../agent/sessions/fileReferences.js";
 import { type IRecordedEffect, unsettledEffect } from "../agent/sessions/recovery.js";
-import { SessionRuntime, type TRuntimeEvent } from "../agent/sessions/runtime.js";
+import type { ISessionReview } from "../agent/sessions/review.js";
+import { type IPreparedReferencedTurn, SessionRuntime, type TRuntimeEvent } from "../agent/sessions/runtime.js";
 import {
 	type ISessionJournal, type ISessionSummary, type ISessionWorkspace, readSessionWorkspace, type SessionStore,
 } from "../agent/sessions/store.js";
@@ -74,6 +79,8 @@ export interface ITerminalState {
 	readonly reasoningEffort?: IOpenAIConfig["reasoningEffort"];
 	/** 是否配置了网关 API Key，不代表已经验证连接 */
 	readonly gatewayConfigured?: boolean;
+	/** 是否配置了独立的 DeepSeek 搜索凭据 */
+	readonly searchAvailable?: boolean;
 	/** 执行会话固定的实际工作目录 */
 	readonly workspaceRoot: string;
 	/** 最近一次本地查询发现的 Git 分支或提交 */
@@ -106,6 +113,19 @@ export interface ITerminalState {
 	readonly sessionSwitching?: boolean;
 	/** undefined 表示未打开选择器，空数组表示当前执行根无会话 */
 	readonly sessionPicker?: readonly ISessionSummary[] | undefined;
+	/** 供审阅面板与恢复首屏复用的会话事实 */
+	readonly review?: ISessionReview;
+	/** 当前正在执行本地重跑，可用轮次中断键取消 */
+	readonly reviewRunning?: boolean;
+}
+
+interface IPreparedDraft {
+	/** 只有当前运行时可以使用准备后的材料 */
+	readonly runtime: SessionRuntime;
+	/** 输入区确认发送的原稿快照 */
+	readonly prompt: string;
+	/** 已固定文件和规则的展开内容 */
+	readonly prepared: IPreparedReferencedTurn;
 }
 
 interface IActiveView {
@@ -281,6 +301,7 @@ export class TerminalController {
 	readonly #approvals: ApprovalBroker;
 	readonly #listeners: Set<() => void> = new Set();
 	readonly #effectIds: Map<string, number> = new Map();
+	readonly #preparedDrafts: WeakMap<IFileReferenceInput, IPreparedDraft> = new WeakMap();
 	#runtime: SessionRuntime;
 	#unsubscribe: () => void;
 	#workspaceLookup: Promise<ISessionWorkspace> | undefined;
@@ -358,6 +379,7 @@ export class TerminalController {
 			model: safeText(this.#config.modelName),
 			reasoningEffort: this.#config.reasoningEffort,
 			gatewayConfigured: this.#config.apiKey.trim() !== "",
+			searchAvailable: this.#config.searchApiKey !== undefined,
 			workspaceRoot: safeText(this.#workspaceRoot),
 			gitWorkspace: this.#gitWorkspace,
 			projectInstructions: safeText(this.#runtime.projectInstructions),
@@ -375,6 +397,8 @@ export class TerminalController {
 			sessionReadOnly: this.#runtime.readOnly,
 			sessionSwitching: this.#transition !== undefined,
 			sessionPicker: this.#sessionPicker,
+			review: this.#runtime.review,
+			reviewRunning: this.#runtime.reviewRunning,
 		};
 	}
 
@@ -393,10 +417,82 @@ export class TerminalController {
 	}
 
 	/**
+	 * 枚举当前会话可从输入区选择的文件
+	 * @param signal 选择器取消或切换时使用的取消信号
+	 */
+	public async fileReferencePaths(signal: AbortSignal): Promise<readonly string[]> {
+		const runtime: SessionRuntime = this.#runtime;
+		return listFileReferencePaths(await this.#readWorkspace(), runtime.execution, signal);
+	}
+
+	/**
+	 * 读取用户当前选中的文件预览
+	 * @param path 相对于引用根的路径
+	 * @param signal 切换选中项或退出预览时的取消信号
+	 */
+	public async previewFileReference(path: string, signal: AbortSignal): Promise<IFileReferencePreview> {
+		const runtime: SessionRuntime = this.#runtime;
+		return previewFileReference(path, await this.#readWorkspace(), runtime.execution, signal);
+	}
+
+	/**
+	 * 在编辑器提交前重读引用并确认实际输入预算
+	 * @param prompt 用户准备提交的原稿
+	 * @param signal 编辑器取消这次提交时使用的信号
+	 */
+	public async prepareFileReferences(prompt: string, signal?: AbortSignal): Promise<IFileReferenceInput | undefined> {
+		const runtime: SessionRuntime = this.#runtime;
+		const input: IFileReferenceInput | undefined = await prepareFileReferences(
+			prompt, await this.#readWorkspace(), runtime.execution, signal,
+		);
+		if (input === undefined) {
+			return undefined;
+		}
+
+		const prepared: IPreparedReferencedTurn = await runtime.prepareReferencedTurn(input, signal);
+		if (this.#runtime !== runtime || this.#transition !== undefined || runtime.busy || runtime.readOnly ||
+			this.#exitRequested || this.#approvals.active !== undefined) {
+			throw new Error("会话已变化，请重新发送带引用的草稿。");
+		}
+
+		this.#preparedDrafts.set(input, { runtime, prompt, prepared });
+		return input;
+	}
+
+	/**
+	 * 执行已经在审阅界面明确确认的重新验证
+	 * @param turnId 原命令所属的轮次
+	 * @param operationId 用户在确认框中核对的操作 ID
+	 */
+	public async rerunVerification(turnId: string, operationId: string): Promise<void> {
+		if (this.#exitRequested || this.#transition !== undefined || this.#approvals.active !== undefined) {
+			throw new Error("当前会话正在切换或等待审批，暂时无法重跑。");
+		}
+
+		await this.#runtime.rerunVerification({ turnId, operationId });
+	}
+
+	/**
+	 * 停止用户在审阅清单中选中的当前作业
+	 * @param sessionId 后端已交回的作业 ID
+	 */
+	public stopVerificationJob(sessionId: string): string {
+		if (this.#exitRequested || this.#transition !== undefined || this.#approvals.active !== undefined) {
+			return "当前会话正在切换或等待审批。";
+		}
+
+		const result: TExecutionResult = this.#runtime.execution.stopExecution({ sessionId });
+		this.#notify();
+		return "sessionId" in result ? result.status === "stopping" ? "正在停止作业。" : "作业已结束。"
+			: result.message;
+	}
+
+	/**
 	 * 接收输入区的用户内容，优先处理无需模型的本地命令
 	 * @param prompt 编辑器提交的完整文本
+	 * @param references 提交前已核对的文件引用
 	 */
-	public async submit(prompt: string): Promise<void> {
+	public async submit(prompt: string, references?: IFileReferenceInput): Promise<void> {
 		if (prompt.trim() === "" || this.#exitRequested || this.#approvals.active !== undefined) {
 			return;
 		}
@@ -427,6 +523,7 @@ export class TerminalController {
 					return;
 				case "help":
 				case "home":
+				case "review":
 					return;
 			}
 		}
@@ -434,6 +531,16 @@ export class TerminalController {
 		if (this.#runtime.busy || this.#runtime.readOnly || this.#transition !== undefined ||
 			this.#sessionPicker !== undefined) {
 			return;
+		}
+
+		const draft: IPreparedDraft | undefined = references === undefined
+			? undefined : this.#preparedDrafts.get(references);
+		if (references !== undefined) {
+			if (draft?.runtime !== this.#runtime || draft.prompt !== prompt) {
+				return;
+			}
+
+			this.#preparedDrafts.delete(references);
 		}
 
 		appendInputHistory(prompt);
@@ -451,7 +558,7 @@ export class TerminalController {
 			}
 		}
 
-		await this.#runtime.startTurn(prompt);
+		await this.#runtime.startTurn(prompt, draft?.prepared);
 	}
 
 	/** 取消当前模型轮次及其尚未交付的工具和审批 */
@@ -777,6 +884,10 @@ export class TerminalController {
 		this.#effectIds.clear();
 		this.#active = undefined;
 		for (const turn of this.#runtime.recovery.turns) {
+			if (turn.rerunOf !== undefined) {
+				continue;
+			}
+
 			this.#appendText("user", turn.prompt);
 			for (const effect of turn.effects.values()) {
 				const tool: IToolMessage = recordedTool(effect, this.#nextId++);

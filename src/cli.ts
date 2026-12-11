@@ -173,6 +173,7 @@ async function main(): Promise<void> {
 				"Nano CLI Agent",
 				"",
 				`在交互式终端运行 nca ${INTERACTIVE_USAGE}（源码入口为 pnpm start）。`,
+				"Windows ZIP 安装版使用 nca --inline 在当前终端运行，可接 resume 或其他 CLI 参数。",
 				"在空白输入区按 / 打开命令菜单，按 ? 或输入 /help 查看快捷键。",
 				"使用 nca resume 或 /resume 浏览当前目录的会话，附加会话 ID 可直接恢复，/new 新开会话。",
 				"写入范围默认为 workspace，输入 /permissions workspace 可收回宿主权限。",

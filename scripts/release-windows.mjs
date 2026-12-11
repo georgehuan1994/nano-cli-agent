@@ -4,7 +4,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-import { pnpm, repo, run, stageDependencies } from "./release-common.mjs";
+import { pnpm, releaseEnvironment, repo, run, stageDependencies } from "./release-common.mjs";
 const templates = join(repo, "scripts", "windows-release");
 const tar = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
 
@@ -60,6 +60,7 @@ export function buildRelease(runtime, installAfterBuild) {
 
 	const name = `${manifest.name}-${manifest.version}-windows-x64.zip`;
 	const artifact = join(output, name);
+	const env = releaseEnvironment();
 	process.stdout.write(`正在构建 Nano CLI Agent ${manifest.version}（Windows x64）\n`);
 	pnpm(repo, ["build"]);
 	const stage = mkdtempSync(join(output, ".staging-"));
@@ -68,8 +69,8 @@ export function buildRelease(runtime, installAfterBuild) {
 		const app = join(bundle, "app");
 		mkdirSync(app, { recursive: true });
 		process.stdout.write("正在准备安装文件和生产依赖\n");
-		pnpm(repo, ["pack", "--pack-destination", stage]);
-		stageDependencies(app);
+		pnpm(repo, ["pack", "--pack-destination", stage], env);
+		stageDependencies(app, env);
 		const packageRoot = join(app, "node_modules", manifest.name);
 		mkdirSync(packageRoot);
 		run(tar, ["-xf", join(stage, `${manifest.name}-${manifest.version}.tgz`), "--strip-components", "1",

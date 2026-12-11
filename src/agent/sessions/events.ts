@@ -3,8 +3,29 @@ import { z } from "zod";
 
 import type { ITokenUsageInfo } from "../../types.js";
 import type { IHistoryCommit, IHistoryItem } from "../context/sessionHistory.js";
-import type { IExecutionReport } from "../execution/types.js";
+import type { IExecutionFailure, IExecutionReport } from "../execution/types.js";
+import type { ITurnBudgetSnapshot } from "../turnBudget.js";
 import type { ISessionWorkspace } from "./workspace.js";
+
+export interface IVerificationSource {
+	/** 原操作所在的轮次 */
+	readonly turnId: string;
+	/** 用户明确选择重跑的操作 */
+	readonly operationId: string;
+}
+
+export interface ISessionFileReference {
+	/** 相对于 Git 根或普通执行根的来源路径 */
+	readonly path: string;
+	/** 用户选择的首行，从 1 开始 */
+	readonly startLine: number;
+	/** 用户选择的末行，包含该行 */
+	readonly endLine: number;
+	/** 发给模型的最后一行，包含可能部分截断的行 */
+	readonly resolvedThroughLine: number;
+	/** 来源内容是否因读取上限被截断 */
+	readonly truncated: boolean;
+}
 
 export type TSessionEventData = {
 	/** 首条事件，用于确认日志归属 */
@@ -18,6 +39,10 @@ export type TSessionEventData = {
 	readonly turnId: string;
 	/** 用户提交的原始文本 */
 	readonly prompt: string;
+	/** 直接重跑关联的原始操作，普通模型轮次省略 */
+	readonly rerunOf?: IVerificationSource | undefined;
+	/** 已核对并实际附加到此请求的文件来源 */
+	readonly references?: readonly ISessionFileReference[] | undefined;
 } | {
 	/** 在允许有副作用的工具执行前写入的意图 */
 	readonly type: "operation.started";
@@ -60,11 +85,15 @@ export type TSessionEventData = {
 	readonly history?: IHistoryCommit | undefined;
 	/** 模型网关报告的本轮 token 用量 */
 	readonly usage?: ITokenUsageInfo | undefined;
+	/** 交互轮次的请求与活动时间统计 */
+	readonly budget?: ITurnBudgetSnapshot | undefined;
+	/** 重跑未到达后端记录边界时的实际失败 */
+	readonly rerunFailure?: IExecutionFailure | undefined;
 };
 
 export interface ISessionEvent {
 	/** JSONL 事件格式版本 */
-	readonly version: 1;
+	readonly version: 1 | 2;
 	/** 事件所属的稳定会话编号 */
 	readonly sessionId: string;
 	/** 从 1 开始连续递增的单会话序号 */
@@ -99,6 +128,8 @@ interface ITurnOrder {
 	finished: boolean;
 	/** 各操作已经写入的结果和结算类型 */
 	readonly operations: Map<string, Set<TCompletion>>;
+	/** 此轮只执行用户确认的本地操作 */
+	readonly verification: boolean;
 }
 
 /** 检查同一会话有效前缀中的轮次和操作引用 */
@@ -120,7 +151,13 @@ export class SessionEventOrder {
 				throw new Error("会话日志的轮次编号重复。");
 			}
 
-			this.#turns.set(data.turnId, { finished: false, operations: new Map() });
+			const source: IVerificationSource | undefined = data.rerunOf;
+			if (source !== undefined && (data.references !== undefined ||
+				this.#turns.get(source.turnId)?.operations.has(source.operationId) !== true)) {
+				throw new Error("重新验证缺少原操作或包含模型输入引用。");
+			}
+
+			this.#turns.set(data.turnId, { finished: false, operations: new Map(), verification: source !== undefined });
 			return;
 		}
 
@@ -129,8 +166,10 @@ export class SessionEventOrder {
 		}
 
 		if (data.type === "turn.finished") {
-			if (turn.finished || (data.status === "completed" && (data.history?.entries.length ?? 0) === 0)) {
-				throw new Error("会话日志包含重复终态或缺少成功轮次的消息。");
+			const mismatched: boolean = turn.verification ? data.history !== undefined || data.budget !== undefined :
+				data.rerunFailure !== undefined || (data.status === "completed" && (data.history?.entries.length ?? 0) === 0);
+			if (turn.finished || mismatched) {
+				throw new Error("会话日志包含重复终态或不匹配的轮次结果。");
 			}
 
 			turn.finished = true;
@@ -244,25 +283,52 @@ const executionReportSchema: z.ZodType<IExecutionReport> = z.strictObject({
 });
 
 const operationIds = { turnId: idSchema, operationId: idSchema } satisfies Record<string, z.ZodString>;
+const fileReferenceSchema: z.ZodType<ISessionFileReference> = z.strictObject({
+	path: idSchema, startLine: z.int().positive(), endLine: z.int().positive(),
+	resolvedThroughLine: z.int().positive(), truncated: z.boolean(),
+});
+const budgetSchema: z.ZodType<ITurnBudgetSnapshot> = z.strictObject({
+	requests: countSchema, activeMs: z.number().nonnegative(), approvalWaitMs: z.number().nonnegative(),
+	reason: z.enum(["request_limit", "activity_limit"]).optional(),
+});
+const failureSchema: z.ZodType<IExecutionFailure> = z.strictObject({
+	status: z.enum(["denied", "unavailable", "spawn_failed", "cancelled", "not_found", "invalid_input"]),
+	message: z.string(), scope: z.enum(["workspace", "host"]).optional(),
+	cwd: z.string().optional(), shell: z.string().optional(),
+});
 const workspaceSchema: z.ZodType<ISessionWorkspace> = z.strictObject({
 	executionRoot: idSchema, gitRoot: idSchema.optional(), branch: idSchema.optional(), head: idSchema.optional(),
 });
 
 const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("type", [
 	z.strictObject({ type: z.literal("session.created"), workspace: workspaceSchema }),
-	z.strictObject({ type: z.literal("turn.started"), turnId: idSchema, prompt: z.string() }),
+	z.strictObject({
+		type: z.literal("turn.started"), turnId: idSchema, prompt: z.string(),
+		rerunOf: z.strictObject(operationIds).optional(), references: z.array(fileReferenceSchema).optional(),
+	}),
 	z.strictObject({ type: z.literal("operation.started"), ...operationIds, tool: idSchema, target: z.json() }),
 	z.strictObject({ type: z.literal("operation.finished"), ...operationIds, result: z.json() }),
 	z.strictObject({ type: z.literal("job.finished"), ...operationIds, result: executionReportSchema }),
 	z.strictObject({
 		type: z.literal("turn.finished"), turnId: idSchema, status: z.enum(["completed", "failed", "cancelled"]),
 		text: z.string(), history: historySchema.optional(), usage: usageSchema.optional(),
+		budget: budgetSchema.optional(), rerunFailure: failureSchema.optional(),
 	}),
 ]);
 
 export const sessionEventSchema: z.ZodType<ISessionEvent> = z.strictObject({
-	version: z.literal(1), sessionId: idSchema, seq: z.int().positive(), at: z.iso.datetime(), data: sessionDataSchema,
+	version: z.literal([1, 2]), sessionId: idSchema, seq: z.int().positive(),
+	at: z.iso.datetime(), data: sessionDataSchema,
 });
+
+/**
+ * 判断记录是否包含旧版无法解释的轮次元数据
+ * @param data 要写入或验证的事件
+ */
+export function needsSessionVersionTwo(data: TSessionEventData): boolean {
+	return (data.type === "turn.started" && (data.rerunOf !== undefined || data.references !== undefined)) ||
+		(data.type === "turn.finished" && (data.budget !== undefined || data.rerunFailure !== undefined));
+}
 
 /**
  * 提取较新日志的只读身份，不推定其余字段兼容
@@ -301,9 +367,14 @@ export class SessionFormatVersionError extends Error {
 export function parseSessionEvent(line: string): ISessionEvent {
 	const raw: unknown = JSON.parse(line);
 	if (raw instanceof Object && "version" in raw && typeof raw.version === "number"
-		&& Number.isSafeInteger(raw.version) && raw.version > 1) {
+		&& Number.isSafeInteger(raw.version) && raw.version > 2) {
 		throw new SessionFormatVersionError(raw.version, raw);
 	}
 
-	return sessionEventSchema.parse(raw);
+	const event: ISessionEvent = sessionEventSchema.parse(raw);
+	if (event.version === 1 && needsSessionVersionTwo(event.data)) {
+		throw new Error("旧版会话事件含有新版轮次元数据。");
+	}
+
+	return event;
 }

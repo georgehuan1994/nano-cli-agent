@@ -12,6 +12,17 @@ const environment: NodeJS.ProcessEnv = {
 	OPENAI_MODEL: "o3-mini",
 };
 
+/** 验证搜索凭据独立读取，缺少时仍保留聊天配置 */
+function readSearchCredential(): void {
+	assert.equal(readOpenAIConfig(environment).searchApiKey, undefined);
+	assert.equal(readOpenAIConfig({ ...environment, DEEPSEEK_SEARCH_API_KEY: " " }).searchApiKey, undefined);
+	const config: IOpenAIConfig = readOpenAIConfig({ ...environment, DEEPSEEK_SEARCH_API_KEY: " test-search-key " });
+	assert.equal(config.searchApiKey, "test-search-key");
+	assert.equal(config.apiKey, environment["OPENAI_API_KEY"]);
+}
+
+void test("readOpenAIConfig 分别读取聊天和 DeepSeek Search 凭据", readSearchCredential);
+
 void test("模型推理强度默认 medium，拒绝未知值", (): void => {
 	assert.equal(readOpenAIConfig(environment).reasoningEffort, "medium");
 	assert.equal(readOpenAIConfig({ ...environment, OPENAI_REASONING_EFFORT: " " }).reasoningEffort, "medium");

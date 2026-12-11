@@ -6,6 +6,8 @@ import { type CapturedSpan, CliRenderEvents, type Renderable, RGBA, TextareaRend
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
+import type { IFileReferenceInput, IFileReferencePreview } from "../agent/sessions/fileReferences.js";
+import type { IReviewTurn } from "../agent/sessions/review.js";
 import type { ISessionSummary } from "../agent/sessions/store.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
 import type { ITerminalState, IToolMessage, TTerminalMessage } from "./controller.js";
@@ -71,7 +73,11 @@ class LocalPty implements IExecutionTerminal {
 class LocalController implements TTerminalController {
 	public readonly inputHistory: readonly string[] = ["既有输入"];
 	public readonly submissions: string[] = [];
+	public readonly referenceInputs: IFileReferenceInput[] = [];
+	public referenceFailure: string | undefined;
+	public referenceGate: Promise<void> | undefined;
 	public readonly decisions: IDecision[] = [];
+	public readonly reruns: [string, string][] = [];
 	public cancellations: number = 0;
 	public readonly terminals: Map<string, LocalPty> = new Map<string, LocalPty>();
 	private listener: (() => void) | undefined;
@@ -111,9 +117,53 @@ class LocalController implements TTerminalController {
 	/**
 	 * 记录 OpenTUI 提交的原始编辑内容
 	 * @param text 用户编辑的全部文本
+	 * @param references 解析后的模型输入和来源
 	 */
-	public submit(text: string): Promise<void> {
+	public submit(text: string, references?: IFileReferenceInput): Promise<void> {
 		this.submissions.push(text);
+		if (references !== undefined) {
+			this.referenceInputs.push(references);
+		}
+
+		return Promise.resolve();
+	}
+
+	/** 返回可由选择器筛选的路径列表 */
+	public fileReferencePaths(): Promise<readonly string[]> {
+		return Promise.resolve(["README.md", "中文 路径.ts"]);
+	}
+
+	/**
+	 * 返回选定路径的文本预览
+	 * @param path 选择器传递的文件路径
+	 */
+	public previewFileReference(path: string): Promise<IFileReferencePreview> {
+		return Promise.resolve({ reference: `@${JSON.stringify(path)}:L1-L2`, lines: ["1  文件预览", "2  摘录"],
+			truncated: false });
+	}
+
+	/**
+	 * 模拟发送时重新读取文件，允许注入已经过期的引用
+	 * @param prompt 原始用户输入
+	 */
+	public async prepareFileReferences(prompt: string): Promise<IFileReferenceInput | undefined> {
+		if (this.referenceFailure !== undefined) {
+			throw new Error(this.referenceFailure);
+		}
+
+		await this.referenceGate;
+		return { input: `${prompt}\n重新读取的文本`, references: [
+			{ path: "中文 路径.ts", startLine: 1, endLine: 2, resolvedThroughLine: 2, truncated: false },
+		] };
+	}
+
+	/**
+	 * 捕获审阅确认后交给控制器的原操作标识
+	 * @param turnId 原操作的轮次编号
+	 * @param operationId 将重新运行的原命令编号
+	 */
+	public rerunVerification(turnId: string, operationId: string): Promise<void> {
+		this.reruns.push([turnId, operationId]);
 		return Promise.resolve();
 	}
 
@@ -868,6 +918,135 @@ async function checkRailSizes(): Promise<void> {
 	}
 }
 
+/** 使用实际按键切换审阅范围并确认重跑，审批到达时暂时接管输入 */
+async function reviewAndRerun(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 90, height: 28, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const current: IReviewTurn = {
+		id: "current", prompt: "复核当前修改", changes: [], uncertain: [], verifications: [{
+			operationId: "check", turnId: "current", label: "pnpm check", cwd: "E:\\专案", inputMode: "none",
+			scope: "workspace",
+			status: "failed", previousRun: true, exitCode: 1, output: "fixture-check-output", truncated: true,
+			canRerun: true,
+		}],
+	};
+	app.update({ review: {
+		current, restored: current, previous: { ...current, id: "previous", prompt: "复核上一轮", verifications: [] },
+	} });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /已恢复 · 复核当前修改/u);
+		await fixture.mockInput.pasteBracketedText("/review");
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /上次运行 · 失败 · 退出码 1/u);
+		assert.deepEqual(app.submissions, []);
+		fixture.mockInput.pressKey("\t");
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /复核上一轮/u);
+		fixture.mockInput.pressKey("\u001b[Z");
+		fixture.mockInput.pressArrow("down");
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /fixture-check-output/u);
+		assert.match(fixture.captureCharFrame(), /输出记录已截断/u);
+		fixture.mockInput.pressKey("r");
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.reruns, []);
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /确认重新运行验证/u);
+		assert.match(fixture.captureCharFrame(), /pnpm check/u);
+		assert.match(fixture.captureCharFrame(), /目录 E:\\专案 · 输入 none · 权限 workspace/u);
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.reruns, [["current", "check"]]);
+
+		app.update({ approval: approval("review-priority") });
+		await fixture.flush();
+		assert.doesNotMatch(fixture.captureCharFrame(), /审阅 +\[当前轮\]/u);
+		fixture.mockInput.pressEscape();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /审阅 +\[当前轮\]/u);
+		fixture.mockInput.pressEscape();
+		await fixture.flush();
+		assert.doesNotMatch(fixture.captureCharFrame(), /审阅 +\[当前轮\]/u);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 在中文光标位置插入引用，过期时原样保留，修正后再提交 */
+async function selectFileReference(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 90, height: 24 });
+	const app: LocalController = new LocalController();
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		assert.ok(editor instanceof TextareaRenderable);
+		await fixture.mockInput.pasteBracketedText("先🙂 后面");
+		editor.gotoBufferHome();
+		editor.moveCursorRight();
+		editor.moveCursorRight();
+		editor.moveCursorRight();
+		fixture.mockInput.pressKey("@");
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /查找文件/u);
+		await fixture.mockInput.pasteBracketedText("中文 路");
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /中文 路径\.ts/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /README\.md/u);
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /文件预览/u);
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		const draft: string = "先🙂 @\"中文 路径.ts\":L1-L2后面";
+		assert.equal(editor.plainText, draft);
+		assert.deepEqual(app.submissions, []);
+
+		app.referenceFailure = "文件引用的末行已不存在";
+		const cursor: number = editor.cursorOffset;
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /文件引用的末行已不存在/u);
+		assert.equal(editor.plainText, draft);
+		assert.equal(editor.cursorOffset, cursor);
+		assert.deepEqual(app.submissions, []);
+
+		app.referenceFailure = undefined;
+		let release: () => void = unexpectedExit;
+		/**
+		 * 把旧草稿的预检结果留到改稿后再返回
+		 * @param resolve 测试允许预检继续的回调
+		 */
+		function hold(resolve: () => void): void {
+			release = resolve;
+		}
+
+		app.referenceGate = new Promise<void>(hold);
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /正在核对文件引用/u);
+		editor.gotoBufferEnd();
+		await fixture.mockInput.pasteBracketedText(" 修改");
+		release();
+		await fixture.flush();
+		assert.equal(editor.plainText, `${draft} 修改`);
+		assert.deepEqual(app.submissions, []);
+
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.deepEqual(app.submissions, [`${draft} 修改`]);
+		assert.match(app.referenceInputs[0]?.input ?? "", /重新读取的文本/u);
+		assert.equal(editor.plainText, "");
+	} finally {
+		dispose();
+		fixture.renderer.destroy();
+	}
+}
+
+void test("OpenTUI @ 文件选择在 Unicode 光标插入引用并保留过期草稿", selectFileReference);
 void test("OpenTUI 首页提供命令与快捷键帮助，窄屏审批返回后保留草稿", startAndHelp);
 void test("OpenTUI 在亮色窄屏显示欢迎页，操作入口可点击并随新会话恢复", welcomeActions);
 void test("OpenTUI 审批独占输入并绑定已渲染的请求编号", approvalKeys);
@@ -881,3 +1060,4 @@ void test("OpenTUI 在 resume 后替换旧记录，允许从只读会话使用 /
 void test("OpenTUI 命令菜单保留 Alt 和 Shift 快捷键，关闭面板还原草稿光标", composeWithMenu);
 void test("OpenTUI 按 Ctrl+C 保留忙碌草稿，空闲退出需要两次独立按键", interruptAndExit);
 void test("OpenTUI 深色、浅色及无颜色布局在 43 至 120 列保留审批选项", checkRailSizes);
+void test("OpenTUI 的 /review 展示恢复证据，重跑必须确认且审批优先", reviewAndRerun);
