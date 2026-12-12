@@ -77,13 +77,23 @@ export interface IHistoryCommit {
 	readonly checkpoint: IHistoryCheckpoint;
 }
 
+type TStepMessage = Extract<ModelMessage, { role: "assistant" | "tool" }>;
+
 /**
- * 将一条 SDK 消息整理成会话档案，保留消息结构并为可读部分分配 ID
+ * 运行和回放共用同一条约束，模型步骤不能另开用户轮次或写入系统提示
+ * @param message SDK 消息或日志中的已归档消息
+ */
+function isStepMessage(message: ModelMessage): message is TStepMessage {
+	return message.role === "assistant" || message.role === "tool";
+}
+
+/**
+ * 将一条模型步骤消息整理成会话档案，保留消息结构并为可读部分分配 ID
  * @param id 本条消息的稳定 ID
  * @param turn 本条消息所属的用户轮次
  * @param message SDK 生成的原始消息
  */
-function captureEntry(id: string, turn: number, message: ModelMessage): IHistoryEntry {
+function captureEntry(id: string, turn: number, message: TStepMessage): IHistoryEntry {
 	const items: IHistoryItem[] = [];
 
 	/** 为下一条可读分段生成可由工具返回给模型的稳定 ID */
@@ -92,7 +102,7 @@ function captureEntry(id: string, turn: number, message: ModelMessage): IHistory
 	}
 
 	/**
-	 * 保留用户或助手的公开正文
+	 * 保留助手的公开正文
 	 * @param text 原始文本
 	 */
 	function captureText(text: string): void {
@@ -132,16 +142,13 @@ function captureEntry(id: string, turn: number, message: ModelMessage): IHistory
 		return { ...part, output: { type, value: `${text}\n[会话采集已截断，记录 ${itemId}]` } };
 	}
 
-	// 显式 system 消息只保存结构供模型使用，不把它当作可摘要或回查的对话正文
 	let stored: ModelMessage = message;
 	if (typeof message.content === "string") {
-		if (message.role !== "system") {
-			captureText(message.content);
-		}
+		captureText(message.content);
 	} else if (message.role === "tool") {
 		const content: ToolContent = message.content.map(captureResult);
 		stored = { ...message, content };
-	} else if (message.role === "assistant") {
+	} else {
 		const content: Exclude<AssistantContent, string> = [];
 		for (const part of message.content) {
 			if (part.type === "tool-result") {
@@ -157,12 +164,6 @@ function captureEntry(id: string, turn: number, message: ModelMessage): IHistory
 		}
 
 		stored = { ...message, content };
-	} else {
-		for (const part of message.content) {
-			if (part.type === "text") {
-				captureText(part.text);
-			}
-		}
 	}
 
 	return { id, turn, message: stored, items };
@@ -179,26 +180,34 @@ interface ISessionSnapshot {
 
 /** 本轮的暂存区，下一步可以读到新增消息，但只有 commit 才会更新会话 */
 export class HistoryTurn {
+	/** 本轮唯一的用户输入，压缩历史后仍按原文发送 */
+	public readonly request: IHistoryEntry;
 	private readonly records: IHistoryEntry[];
 	private readonly start: number;
-	private turnNumber: number;
 	private closed: boolean = false;
 
 	/**
 	 * 在已提交快照上暂存新轮次
 	 * @param base 用于此次提交的会话起始快照
 	 * @param serial 本事务独有的编号，失败重试也不会复用
+	 * @param input 当前轮次的用户输入
 	 * @param publish 完成本轮后发布消息和摘要
 	 */
 	public constructor(
 		private readonly base: ISessionSnapshot,
 		private readonly serial: number,
+		input: string,
 		private readonly publish: (snapshot: ISessionSnapshot) => void,
 	) {
-		// 复制消息列表，确保 stage 追加新消息时不会改变上一次成功提交的快照
-		this.records = [...base.entries];
-		this.start = this.records.length;
-		this.turnNumber = base.turn + 1;
+		// 只有 begin 才能创建用户请求，后续模型步骤沿用同一轮次
+		const id: string = `h${String(serial)}-1`;
+		const turn: number = base.turn + 1;
+		this.request = {
+			id, turn, message: { role: "user", content: input },
+			items: [{ id, turn, role: "user", text: input, truncated: false }],
+		};
+		this.start = base.entries.length;
+		this.records = [...base.entries, this.request];
 	}
 
 	/** 读取原始顺序的已提交消息及本轮暂存消息 */
@@ -208,7 +217,7 @@ export class HistoryTurn {
 
 	/** 读取最近的用户轮次编号 */
 	public get currentTurn(): number {
-		return this.turnNumber;
+		return this.request.turn;
 	}
 
 	/** 读取上一轮提交的摘要和覆盖位置，供 ContextWindow 从这里继续压缩 */
@@ -218,22 +227,22 @@ export class HistoryTurn {
 
 	/**
 	 * 按 SDK 顺序暂存新增消息，让下一步既能沿用调用与结果，也能按 ID 回查它们
-	 * @param messages 尚未纳入档案的用户或模型步骤消息
+	 * @param messages 尚未纳入档案的模型回复与工具结果
 	 */
 	public stage(messages: readonly ModelMessage[]): void {
 		if (this.closed) {
 			throw new Error("会话轮次已经提交。");
 		}
 
-		for (const message of messages) {
-			// 兼容调用者一次传入包含若干用户轮次的旧消息数组
-			if (message.role === "user" && this.records.length > this.start) {
-				this.turnNumber++;
-			}
+		// 整批校验后再追加，避免无效消息之前的部分内容进入档案
+		if (!messages.every(isStepMessage)) {
+			throw new Error("模型步骤只能追加助手消息和工具结果。");
+		}
 
+		for (const message of messages) {
 			const sequence: number = this.records.length - this.start + 1;
 			const id: string = `h${String(this.serial)}-${String(sequence)}`;
-			this.records.push(captureEntry(id, this.turnNumber, message));
+			this.records.push(captureEntry(id, this.currentTurn, message));
 		}
 	}
 
@@ -248,9 +257,9 @@ export class HistoryTurn {
 		}
 
 		beforePublish?.({
-			serial: this.serial, turn: this.turnNumber, entries: this.records.slice(this.start), checkpoint,
+			serial: this.serial, turn: this.currentTurn, entries: this.records.slice(this.start), checkpoint,
 		});
-		this.publish({ entries: this.records, turn: this.turnNumber, checkpoint });
+		this.publish({ entries: this.records, turn: this.currentTurn, checkpoint });
 		this.closed = true;
 	}
 }
@@ -260,16 +269,29 @@ export class SessionHistory {
 	private snapshot: ISessionSnapshot = { entries: [], turn: 0, checkpoint: { summary: "", through: 0 } };
 	private serial: number = 0;
 
+	/** 读取当前已提交快照，不开启新轮次或分配事务编号 */
+	public get committed(): ISessionSnapshot {
+		return this.snapshot;
+	}
+
 	/**
-	 * 恢复一条已经持久化的完整消息组，旧记录 ID 与摘要边界保持有效
+	 * 恢复一条已经持久化的完整消息组，保留已分配的记录 ID 与摘要边界
 	 * @param record 顺序读取的成功轮次增量
 	 */
 	public restore(record: IHistoryCommit): void {
 		const count: number = this.snapshot.entries.length + record.entries.length;
-		if (record.serial <= this.serial || record.turn <= this.snapshot.turn || record.entries.length === 0 ||
-			record.entries[0]?.message.role !== "user" || record.checkpoint.through < 0 ||
-			record.checkpoint.through > count) {
+		if (record.serial <= this.serial || record.turn !== this.snapshot.turn + 1 || record.entries.length === 0 ||
+			record.checkpoint.through < 0 || record.checkpoint.through > count) {
 			throw new Error("会话模型历史或摘要边界无效。");
+		}
+
+		for (const [index, entry] of record.entries.entries()) {
+			const { message }: IHistoryEntry = entry;
+			const valid: boolean = index === 0 ? message.role === "user" && typeof message.content === "string"
+				: isStepMessage(message);
+			if (!valid || entry.turn !== record.turn) {
+				throw new Error("会话模型历史与提交轮次不符。");
+			}
 		}
 
 		this.serial = record.serial;
@@ -281,9 +303,9 @@ export class SessionHistory {
 	/**
 	 * 从已提交的会话开始新一轮，并先存入用户输入
 	 * 后续步骤可立即看到输入，失败或取消时放弃本轮即可，旧快照不受影响
-	 * @param input 当前用户原文或已有调用者提供的结构化消息序列
+	 * @param input 当前用户输入
 	 */
-	public begin(input: string | readonly ModelMessage[]): HistoryTurn {
+	public begin(input: string): HistoryTurn {
 		const base: ISessionSnapshot = this.snapshot;
 		/**
 		 * 原子发布新快照，防止较慢的并发轮次覆盖已提交的数据
@@ -297,8 +319,6 @@ export class SessionHistory {
 			this.snapshot = snapshot;
 		};
 
-		const turn: HistoryTurn = new HistoryTurn(base, ++this.serial, publish);
-		turn.stage(typeof input === "string" ? [{ role: "user", content: input }] : input);
-		return turn;
+		return new HistoryTurn(base, ++this.serial, input, publish);
 	}
 }

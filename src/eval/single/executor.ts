@@ -33,7 +33,7 @@ export async function selectTools(
 	try {
 		const { toolCalls }: GenerateTextResult<ToolSet, never> = await generateText({
 			model,
-			system: tools.includes("runCommand") ? SYSTEM_PROMPT : `${SYSTEM_PROMPT} ${evaluationGuidance(available)}`,
+			system: `${SYSTEM_PROMPT} ${evaluationGuidance(available)}`,
 			prompt,
 			tools: available,
 			stopWhen: stepCountIs(1),

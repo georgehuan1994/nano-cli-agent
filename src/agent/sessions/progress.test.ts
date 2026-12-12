@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import type { IOpenAIConfig } from "../../types.js";
-import type { IReadFileInput, TReadFileResult } from "../execution/types.js";
+import type { ILaunchRequest, IReadFileInput, TReadFileResult } from "../execution/types.js";
 import type { ICallReference } from "../modelRequests.js";
 import { TURN_REQUEST_LIMIT } from "../turnBudget.js";
+import { jobReport, modelStart } from "./eventFixtures.js";
 import { SessionEventOrder } from "./events.js";
 import type { IPlanProposal } from "./plan.js";
 import {
@@ -65,7 +66,7 @@ function dependencyRules(): void {
 function rejectOrphanReport(): void {
 	const order: SessionEventOrder = new SessionEventOrder();
 	const call: ICallReference = { stepId: 3, attemptId: 4, index: 0, toolCallId: "report" };
-	order.record({ type: "turn.started", turnId: "a", prompt: "实施", approvedPlan: proposal });
+	order.record({ ...modelStart("a", "实施"), approvedPlan: proposal });
 	/** 缺少同轮工具记录或已经失效的提交 */
 	function submit(): void {
 		order.record({ type: "progress.updated", turnId: "a", change: { kind: "report", call, update: first } });
@@ -75,11 +76,11 @@ function rejectOrphanReport(): void {
 	order.record({ type: "tool.started", turnId: "a", call, tool: "updateProgress", target: "", input: "" });
 	submit();
 	assert.throws(submit, /缺少匹配/u);
-	order.record({ type: "turn.started", turnId: "b", prompt: "新目标", approvedPlan: { ...proposal, version: 2 } });
+	order.record({ ...modelStart("b", "新目标"), approvedPlan: { ...proposal, version: 2 } });
 	assert.throws(submit, /当前实施轮/u);
 	/** 尝试重新启用已被新版本替代的目标 */
 	function reuse(): void {
-		order.record({ type: "turn.started", turnId: "c", prompt: "旧目标", approvedPlan: proposal });
+		order.record({ ...modelStart("c", "旧目标"), approvedPlan: proposal });
 	}
 
 	assert.throws(reuse, /早先批准/u);
@@ -111,15 +112,23 @@ async function digestPages(): Promise<void> {
 function distinctOperations(): void {
 	const records: SessionRecords = new SessionRecords([]);
 	const turnId: string = "implement";
-	records.record({ type: "turn.started", turnId, prompt: "实施", approvedPlan: proposal }, "");
+	const report: ICallReference = { stepId: 1, attemptId: 1, index: 0, toolCallId: "progress" };
+	const call: ICallReference = { stepId: 2, attemptId: 2, index: 0, toolCallId: "verify" };
+	const request: ILaunchRequest = {
+		workspaceRoot: proposal.workspace.executionRoot, cwd: proposal.workspace.executionRoot, description: "核对说明",
+		scope: "workspace", inputMode: "none", action: { kind: "command", command: "verify" },
+	};
+	records.record({ ...modelStart(turnId, "实施"), approvedPlan: proposal }, "");
+	records.record({ type: "tool.started", turnId, call: report, tool: "updateProgress", target: "S1", input: "" }, "");
 	records.record({ type: "progress.updated", turnId, change: {
-		kind: "report", update: { ...first, status: "in_progress" },
-		call: { stepId: 12, attemptId: 13, index: 0, toolCallId: "call" },
+		kind: "report", call: report, update: { ...first, status: "in_progress" },
 	} }, "");
-	records.record({ type: "operation.started", turnId, operationId: "cmd", tool: "execCommand", target: {} }, "");
-	records.record({
-		type: "operation.finished", turnId, operationId: "cmd", result: { status: "exited", exitCode: 0 },
-	}, "");
+	records.record({ type: "tool.finished", turnId, call: report, receipt: { state: "done", output: "已更新" } }, "");
+	records.record({ type: "tool.started", turnId, call, tool: "execCommand", target: "verify", input: "" }, "");
+	records.record({ type: "operation.started", turnId, operationId: "cmd", call,
+		target: { tool: "execCommand", request } }, "");
+	records.record({ type: "operation.finished", turnId, operationId: "cmd", result: jobReport(request, "job") }, "");
+	records.record({ type: "job.finished", turnId, operationId: "cmd", result: jobReport(request, "job", 0) }, "");
 	assert.equal(records.snapshot().turns[0]?.effects.get("cmd")?.taskStepId, "S1");
 	assert.equal(records.progress?.steps[0]?.status, "in_progress");
 	assert.equal(records.progress.checks[0]?.status, "unverified");

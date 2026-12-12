@@ -6,7 +6,7 @@
 
 ## 现有工具能做到哪一步
 
-按 Nano `675c150` 的[注册入口](../../src/agent/tools/registry.ts#L41)、[执行声明](../../src/agent/tools/execution.ts#L137)、[历史工具](../../src/agent/tools/history.ts#L228)和 [Plan 工具](../../src/agent/tools/plan.ts#L123)静态核对。以下统计的是带历史的交互请求。斜杠命令、焦点操作、后端方法和评估旧名 `runCommand` 各有入口，均不计入模型工具数。
+按 Nano `675c150` 的[注册入口](../../src/agent/tools/registry.ts#L41)、[执行声明](../../src/agent/tools/execution.ts#L137)、[历史工具](../../src/agent/tools/history.ts#L228)和 [Plan 工具](../../src/agent/tools/plan.ts#L123)静态核对。以下统计的是带历史的交互请求。斜杠命令、焦点操作和后端方法不计入模型工具数。当前评估与交互共用工具名称，已移除旧别名。
 
 | 模型实际可见 | 实施 | Plan | 边界 |
 | --- | --- | --- | --- |

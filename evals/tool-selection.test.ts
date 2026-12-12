@@ -16,6 +16,7 @@ import { ReportedEvaluationError, runLocalEvaluation } from "../src/eval/runLoca
 import { loadSingleCases, parseEvalCases, type TEvalCase, type TEvalTarget } from "../src/eval/single/cases.js";
 import { scoreSelection } from "../src/eval/single/scoring.js";
 import { readLaminarConfig } from "../src/laminar.js";
+import { SETTINGS_SCHEMA_VERSION } from "../src/settings.js";
 import type { IOpenAIConfig } from "../src/types.js";
 
 type TEvaluate = typeof evaluate<TEvalCase["data"], TEvalTarget, string[]>;
@@ -62,13 +63,13 @@ function verifySelectionScores(): void {
 		assert.equal(scoreSelection(target, new Set(["searchFiles", "unknownTool"])), 0);
 	}
 
-	const target: TEvalTarget = { category: "negative", forbiddenTools: ["runCommand"] };
+	const target: TEvalTarget = { category: "negative", forbiddenTools: ["execCommand"] };
 	assert.equal(scoreSelection(target, new Set()), 1);
-	assert.equal(scoreSelection(target, new Set(["runCommand"])), 0);
+	assert.equal(scoreSelection(target, new Set(["execCommand"])), 0);
 	assert.equal(scoreSelection(target, new Set(["unknownTool"])), 0);
 }
 
-void test("scoreSelection 匹配完整工具集合或直接回答，并兼容旧 runCommand 用例", verifySelectionScores);
+void test("scoreSelection 匹配完整工具集合，要求直接回答时不得调用 execCommand", verifySelectionScores);
 
 /** 验证合并后的全部任务标识和执行或说明命令的不同预期 */
 function verifyShellCases(): void {
@@ -107,7 +108,7 @@ function rejectInvalidCases(): void {
 		...example, data: { ...example.data, tools: ["unknownTool"] },
 	}]), /tools/);
 	assert.throws(parseEvalCases.bind(undefined, [{
-		...example, target: { category: "negative", forbiddenTools: ["runCommand"] },
+		...example, target: { category: "negative", forbiddenTools: ["writeStdin"] },
 	}]), /forbiddenTools/);
 }
 
@@ -166,6 +167,7 @@ async function runCliScenarios(context: TestContext): Promise<void> {
 	const settings: string = join(home, process.platform === "win32" ? ".nano-cli-agent" : "nano-cli-agent");
 	mkdirSync(settings);
 	writeFileSync(join(settings, "settings.json"), JSON.stringify({
+		schemaVersion: SETTINGS_SCHEMA_VERSION,
 		defaultProfile: "fixture-profile",
 		providers: { fixture: {
 			name: "Fixture", type: "openai-compatible", apiType: "chat-completions",

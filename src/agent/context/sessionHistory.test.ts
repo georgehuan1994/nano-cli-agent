@@ -4,7 +4,9 @@ import test from "node:test";
 import type { ModelMessage } from "ai";
 
 import { readHistoryItem, searchHistory } from "../tools/history.js";
-import { captureToolText, type HistoryTurn, type IHistoryCheckpoint, SessionHistory } from "./sessionHistory.js";
+import {
+	captureToolText, type HistoryTurn, type IHistoryCheckpoint, type IHistoryCommit, SessionHistory,
+} from "./sessionHistory.js";
 
 /** 验证只有完成的事务能同时推进消息和摘要 */
 function commitTurns(): void {
@@ -45,7 +47,8 @@ function archiveParallelTools(): void {
 			role: "assistant", content: [
 				{ type: "tool-call", toolName: "webSearch", toolCallId: "a", input: { query: "搜索词" } },
 				{ type: "tool-call", toolName: "getCurrentDateTime", toolCallId: "b", input: {} },
-				{ type: "tool-call", toolName: "execCommand", toolCallId: "c", input: { command: "exit 7" } },
+				{ type: "tool-call", toolName: "execCommand", toolCallId: "c",
+					input: { command: "exit 7", description: "检查非零退出" } },
 			],
 		},
 		{
@@ -64,7 +67,11 @@ function archiveParallelTools(): void {
 		{ role: "assistant", content: "本轮结束" },
 		{ role: "user", content: "再核对一次" },
 	];
-	const turn: HistoryTurn = new SessionHistory().begin(messages);
+	const session: SessionHistory = new SessionHistory();
+	const first: HistoryTurn = session.begin("查一下两个来源");
+	first.stage(messages.slice(1, -1));
+	first.commit(first.checkpoint);
+	const turn: HistoryTurn = session.begin("再核对一次");
 	assert.equal(turn.currentTurn, 2);
 	assert.equal(turn.entries.length, messages.length);
 	for (const [index, entry] of turn.entries.entries()) {
@@ -85,6 +92,39 @@ function archiveParallelTools(): void {
 	assert.ok(saved.text.includes("\"exitCode\":7"));
 }
 
+/** 验证单轮边界在写入和恢复时一致，用户或系统消息不能作为模型回复进入会话 */
+function rejectMixedTurns(): void {
+	const source: SessionHistory = new SessionHistory();
+	const turn: HistoryTurn = source.begin("原始问题");
+	const target: SessionHistory = new SessionHistory();
+	for (const role of ["user", "system"] as const) {
+		const message: ModelMessage = { role, content: "越过轮次边界" };
+		/** 在模型步骤的位置注入其他角色 */
+		function stageInvalid(): void {
+			turn.stage([{ role: "assistant", content: "不应残留的正文" }, message]);
+		}
+
+		assert.throws(stageInvalid, /只能追加助手消息和工具结果/u);
+		assert.deepEqual(turn.entries, [turn.request]);
+		const record: IHistoryCommit = {
+			serial: 1, turn: 1, checkpoint: turn.checkpoint,
+			entries: [turn.request, { ...turn.request, id: "h1-2", message }],
+		};
+		/** 在持久记录中插入多余的输入 */
+		function restoreInvalid(): void {
+			target.restore(record);
+		}
+
+		assert.throws(restoreInvalid, /历史与提交轮次不符/u);
+		assert.equal(target.committed.entries.length, 0);
+	}
+
+	turn.stage([{ role: "assistant", content: "答复" }]);
+	turn.commit(turn.checkpoint, target.restore.bind(target));
+	assert.deepEqual(target.committed, source.committed);
+	assert.equal(target.begin("下一条").currentTurn, 2);
+}
+
 /** 验证档案的 UTF-8 字节上限正好位于多字节字符中间时保留完整码点 */
 function boundCapture(): void {
 	const budget: number = 1024 * 1024;
@@ -96,7 +136,7 @@ function boundCapture(): void {
 	turn.stage([{
 		role: "tool",
 		content: [{
-			type: "tool-result", toolCallId: "run", toolName: "runCommand", output: { type: "text", value: original },
+			type: "tool-result", toolCallId: "run", toolName: "execCommand", output: { type: "text", value: original },
 		}],
 	}]);
 	const captured: ModelMessage | undefined = turn.entries[1]?.message;
@@ -111,4 +151,5 @@ function boundCapture(): void {
 
 void test("HistoryTurn 成功后同时提交 SDK 消息和摘要，回滚过期轮次", commitTurns);
 void test("SessionHistory 保持 SDK tool-call 和并行结果顺序", archiveParallelTools);
+void test("SessionHistory 拒绝一轮内重复 user 或注入 system，失败后仍可提交有效历史", rejectMixedTurns);
 void test("captureToolText 在 1 MiB 边界保留完整 Unicode 码点", boundCapture);

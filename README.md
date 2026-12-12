@@ -17,7 +17,7 @@ Nano CLI Agent（`nca`）是一个全屏终端助手。它支持 OpenAI、DeepSe
 
 ### 配置并启动
 
-安装程序会创建用户配置，并在升级时自动更新兼容的旧版 `settings.json`。启动后在 `/settings` 的「提供商与模型」中为所选网关填写 API Key 或 `${变量名}`，然后在「默认模型」中选定日常使用的模型。从源码运行时可在 `/settings` 生成示例配置。 [配置示例](.nca/settings.example.json) · [网关配置和文件位置](docs/usage.md#配置模型网关)
+首次安装会创建用户配置。升级只接受当前格式的 `settings.json`（`schemaVersion` 为 `2`），保留已有有效配置。会话只支持统一的 v5 日志，其他格式需要新建会话。启动后在 `/settings` 的「提供商与模型」中为所选网关填写 API Key 或 `${变量名}`，然后在「默认模型」中选定日常使用的模型。从源码运行时可在 `/settings` 生成示例配置。 [配置示例](.nca/settings.example.json) · [网关配置和文件位置](docs/usage.md#配置模型网关)
 
 进入要处理的项目目录后运行 `nca`。Windows ZIP 打开的独立窗口默认为 80 列 × 23 行，可在 `/settings` 中修改或恢复默认尺寸。要留在当前终端，运行 `nca --inline`。[Windows 启动与窗口设置](docs/usage.md#windows-x64)
 

@@ -1,25 +1,22 @@
-import type { IExecutionReport } from "../execution/types.js";
+import type { IExecutionReport, TExecutionIntent, TRecordedExecutionResult } from "../execution/types.js";
 import type { ICallReference } from "../modelRequests.js";
-import type { ISessionPreferences, IVerificationSource } from "./events.js";
+import type { ISessionEvent, ISessionPreferences, IVerificationSource, TSessionEventData } from "./events.js";
 import { initialPlanState, type IPlanState } from "./plan.js";
 import { approvedProgress, type ITaskProgress, recordProgress } from "./progress.js";
-import type { TSessionEvent, TSessionEventData } from "./store.js";
 
 type TFinishedTurn = Extract<TSessionEventData, { type: "turn.finished" }>;
 
 export interface IRecordedEffect {
 	/** 操作派发时已明确标记正在实施的步骤 */
 	readonly taskStepId?: string;
-	/** 模型请求与该操作的关联，兼容没有调用编号的历史 */
+	/** 关联原始工具调用，仅人工重跑没有模型调用 */
 	readonly call?: ICallReference;
 	/** 操作意图横跨启动、结果和作业退出使用的 ID */
 	readonly id: string;
-	/** 有副作用的执行工具名 */
-	readonly tool: string;
 	/** 实际执行边界提交的目标和请求 */
-	readonly target: unknown;
+	readonly target: TExecutionIntent;
 	/** 本次工具已确认的返回内容，缺失时现场待核实 */
-	result?: unknown;
+	result?: TRecordedExecutionResult;
 	/** 实际后台作业退出后的结果 */
 	settlement?: IExecutionReport;
 	/** 工具已确认返回的 UTC 时间 */
@@ -72,7 +69,7 @@ export class SessionRecords {
 	 * 从已校验的日志前缀开始记录
 	 * @param events 磁盘读取到的完整事件
 	 */
-	public constructor(events: readonly TSessionEvent[]) {
+	public constructor(events: readonly ISessionEvent[]) {
 		for (const event of events) {
 			this.record(event.data, event.at);
 		}
@@ -169,7 +166,7 @@ export class SessionRecords {
 					}
 				}
 
-				turn.effects.set(data.operationId, { id: data.operationId, tool: data.tool, target: data.target,
+				turn.effects.set(data.operationId, { id: data.operationId, target: data.target,
 					...(taskStepId === undefined ? {} : { taskStepId }),
 					...(data.call === undefined ? {} : { call: data.call }) });
 				break;
@@ -203,7 +200,7 @@ export class SessionRecords {
  * 从磁盘快照恢复各轮操作及晚到的结算
  * @param events 已通过格式检查的事件前缀
  */
-export function recoverSession(events: readonly TSessionEvent[]): ISessionRecovery {
+export function recoverSession(events: readonly ISessionEvent[]): ISessionRecovery {
 	return new SessionRecords(events).snapshot();
 }
 
@@ -221,17 +218,13 @@ function excerpt(value: unknown): string {
  * @param effect 恢复出来的操作事实
  */
 export function unsettledEffect(effect: IRecordedEffect): boolean {
-	const result: unknown = effect.result;
 	if (effect.settlement !== undefined) {
 		return false;
 	}
 
-	if (!(result instanceof Object) || !("status" in result)) {
-		return result === undefined;
-	}
-
-	return result.status === "running" || result.status === "stopping" ||
-		(effect.tool === "applyPatch" && (result.status === "cancelled" || result.status === "spawn_failed"));
+	const result: TRecordedExecutionResult | undefined = effect.result;
+	return result === undefined || result.status === "running" || result.status === "stopping" ||
+		(effect.target.tool === "applyPatch" && (result.status === "cancelled" || result.status === "spawn_failed"));
 }
 
 /**
@@ -270,10 +263,10 @@ export function recoveryContext(recovery: ISessionRecovery, current?: string): s
 				break;
 			}
 
-			const result: unknown = effect.settlement ?? effect.result;
+			const result: TRecordedExecutionResult | undefined = effect.settlement ?? effect.result;
 			const verification: string = unsettledEffect(effect) ? "待核实，缺少最终结果" : "已记录结果";
 			const output: string = result === undefined ? "" : ` · ${excerpt(result)}`;
-			lines.push(`${effect.tool} ${excerpt(effect.target)} · ${verification}${output}`);
+			lines.push(`${effect.target.tool} ${excerpt(effect.target)} · ${verification}${output}`);
 		}
 
 		pending.unshift(...lines);

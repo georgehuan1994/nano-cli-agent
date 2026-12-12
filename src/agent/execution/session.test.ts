@@ -528,7 +528,7 @@ function toolCompletion(name: string, input: object): Response {
 function discardToken(): void {}
 
 /**
- * 通过真实 SDK 工具注册验证跨轮作业和沿用原来的数组调用
+ * 通过真实 SDK 工具注册验证跨轮作业与独立会话隔离
  * @param context 隔离模型网络调用的测试上下文
  */
 async function runAgentWithExecution(context: TestContext): Promise<void> {
@@ -574,11 +574,12 @@ async function runAgentWithExecution(context: TestContext): Promise<void> {
 		assert.ok(resultMessage !== undefined);
 		assert.ok(resultMessage.includes("listExecutions-test"));
 		assert.ok(resultMessage.includes(id));
-		const plain: IRunResult = await runAgent(config, [{ role: "user", content: "你好" }], { onToken: discardToken });
+		const plain: IRunResult = await runAgent(config, new SessionHistory(), "你好", { onToken: discardToken });
 		assert.equal(plain.text, "仍可对话");
 		const plainRequest: string | undefined = await requests.at(4)?.text();
 		assert.ok(plainRequest !== undefined);
 		assert.ok(!plainRequest.includes("\"name\":\"execCommand\""));
+		assert.ok(!plainRequest.includes(id));
 	} finally {
 		await session.close();
 	}
@@ -689,7 +690,7 @@ async function cancelWhenConsumingFails(context: TestContext): Promise<void> {
 
 	context.mock.method(globalThis, "fetch", fetchModel);
 	try {
-		await assert.rejects(runAgent(config, [{ role: "user", content: "请运行作业" }], {
+		await assert.rejects(runAgent(config, new SessionHistory(), "请运行作业", {
 			onToken: discardToken, onToolEvent: rejectToolEvent, executionSession: session,
 		}), /模型请求失败/u);
 		await setImmediate();
@@ -709,5 +710,5 @@ void test("writeStdin 对一次性 host 作业单独审批，查询与停止仍�
 void test("ExecutionSession 分离可信 PTY 输入、模型审批和 VT 回放，撤销后立即关闭", bindTrustedTerminal);
 void test("ExecutionSession 撤销 host 后阻止迟到的会话批准和排队请求", revokeQueuedApproval);
 void test("ExecutionSession 收回 host 时回收对应进程并保留 workspace 作业", revokeRunningHost);
-void test("runAgent 通过工具注册保持跨轮作业并兼容裸 ModelMessage 数组", runAgentWithExecution);
+void test("runAgent 保持跨轮作业，独立的 SessionHistory 不携带其他会话的作业", runAgentWithExecution);
 void test("runAgent 的工具事件回调失败时取消尚待交回的 execCommand", cancelWhenConsumingFails);

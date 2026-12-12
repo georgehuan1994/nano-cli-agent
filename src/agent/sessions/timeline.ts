@@ -42,7 +42,7 @@ export interface IToolItem extends IItem {
 	/** 工具目录中的名称 */
 	readonly name: string;
 	/** 模型步骤和该批次内的调用位置 */
-	readonly call?: ICallReference | undefined;
+	readonly call: ICallReference;
 	/** 实际执行意图产生后才获得的身份 */
 	readonly operationId?: string;
 	/** 命令、路径或搜索目标 */
@@ -54,7 +54,7 @@ export interface IToolItem extends IItem {
 	/** 后台结算优先于提前交回的结果 */
 	readonly receipt?: TToolReceipt;
 	/** 失联时不能把未结算的作业显示为仍在运行 */
-	readonly uncertain?: true;
+	readonly uncertain?: true | undefined;
 }
 
 export type TConversationItem = IToolItem | (IItem & {
@@ -86,8 +86,9 @@ export function excerpt(text: string, limit: number = TEXT_LIMIT): string {
  * @param limit 输入或结果的长度上限
  */
 function previewValue(value: unknown, limit: number): string {
+	// 反序列化时字段顺序可能由 schema 决定，使用相同的键序稳定实时与回放预览
 	const text: string = typeof value === "string" ? value : value instanceof Error ? value.message
-		: inspect(value, { customInspect: false, depth: 7, maxArrayLength: 80, maxStringLength: limit });
+		: inspect(value, { customInspect: false, sorted: true, depth: 7, maxArrayLength: 80, maxStringLength: limit });
 	return excerpt(text, limit);
 }
 
@@ -266,14 +267,24 @@ export class ConversationTimeline {
 	}
 
 	/**
+	 * 仅查找由 tool.started 固定位置且身份一致的条目
+	 * @param turnId 原请求
+	 * @param call 调用的批次位置和请求身份
+	 */
+	#findCall(turnId: string, call: ICallReference): IToolItem | undefined {
+		const id: number | undefined = this.#calls.get(callKey(turnId, call));
+		const item: TConversationItem | undefined = id === undefined ? undefined : this.#items[id];
+		return item?.role === "tool" && item.call.toolCallId === call.toolCallId && item.call.attemptId === call.attemptId
+			? item : undefined;
+	}
+
+	/**
 	 * 已越过执行边界的调用通过操作日志恢复，避免重复写入工具结果
 	 * @param turnId 原请求
 	 * @param call 批次位置
 	 */
 	public hasOperation(turnId: string, call: ICallReference): boolean {
-		const id: number | undefined = this.#calls.get(callKey(turnId, call));
-		const item: TConversationItem | undefined = id === undefined ? undefined : this.#items[id];
-		return item?.role === "tool" && item.operationId !== undefined;
+		return this.#findCall(turnId, call)?.operationId !== undefined;
 	}
 
 	/**
@@ -387,30 +398,29 @@ export class ConversationTimeline {
 			this.#items.push({ id, turnId, role: "tool", name: data.tool, call: data.call,
 				input: data.input, target: data.target });
 		} else if (data.type === "tool.finished") {
-			const id: number | undefined = this.#calls.get(callKey(turnId, data.call));
-			const item: TConversationItem | undefined = id === undefined ? undefined : this.#items[id];
-			if (item?.role === "tool" && item.operationId === undefined) {
+			const item: IToolItem | undefined = this.#findCall(turnId, data.call);
+			if (item !== undefined && item.operationId === undefined) {
 				this.#items[item.id] = { ...item, receipt: data.receipt };
 			}
-		} else if (data.type === "operation.started" && this.#open.has(turnId)) {
-			const index: number | undefined = data.call === undefined ? undefined
-				: this.#calls.get(callKey(turnId, data.call));
-			const prior: TConversationItem | undefined = index === undefined ? undefined : this.#items[index];
-			const id: number = prior?.role === "tool" && prior.operationId === undefined ? prior.id : this.#items.length;
-			this.#pending.add(id);
+		} else if (data.type === "operation.started" && data.call !== undefined) {
+			// 人工重跑只进入审阅区，实际执行意图也不能凭空创建模型调用
+			const prior: IToolItem | undefined = this.#findCall(turnId, data.call);
+			if (prior === undefined || prior.name !== data.target.tool || prior.operationId !== undefined) {
+				return;
+			}
+
+			const { id }: IToolItem = prior;
 			this.#operations.set(JSON.stringify([turnId, data.operationId]), id);
 			if (at !== undefined) {
 				this.#startedAt.set(id, Date.parse(at));
 			}
 
-			const intent: Record<string, unknown> = fields(data.target);
-			const scope: unknown = intent["scope"] ?? fields(intent["request"])["scope"];
-			const resolved: Pick<IToolItem, "input" | "target"> = toolPreview(data.tool, data.target);
+			const resolved: Pick<IToolItem, "input" | "target"> = toolPreview(prior.name, data.target);
 			this.#items[id] = {
-				id, turnId, role: "tool", name: data.tool, call: data.call, operationId: data.operationId,
-				...resolved, scope: scope === "host" || scope === "workspace" ? scope : undefined,
+				...prior, operationId: data.operationId, target: resolved.target,
+				scope: "request" in data.target ? data.target.request.scope : data.target.scope,
 				// 不把模型提议当成真实修改，展开时仍可核对请求和实际目标
-				input: data.tool === "applyPatch" && prior?.role === "tool"
+				input: data.target.tool === "applyPatch"
 					? excerpt(`${resolved.input}\n请求补丁\n${prior.input}`, INPUT_LIMIT) : resolved.input,
 			};
 		} else if (data.type === "operation.finished" || data.type === "job.finished") {
@@ -427,7 +437,8 @@ export class ConversationTimeline {
 					this.#queueJob(data, item, receipt);
 				}
 
-				this.#items[item.id] = { ...item, receipt };
+				// 轮次中断后仍可收到后端确认，迟到的收据应消除此前缺少结果的标记
+				this.#items[item.id] = { ...item, receipt, uncertain: undefined };
 			}
 		}
 	}

@@ -585,19 +585,24 @@ async function verifyPackage() {
 		const sample = await readFile(join(bundle, ".nca", "settings.example.json"), "utf8");
 		assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), JSON.parse(sample));
 
-		const configuration = JSON.parse(settingsFixture(1));
-		const legacy = JSON.parse(settingsFixture(1));
-		delete legacy.schemaVersion;
-		legacy.providers.fixture.apiKeyEnv = "OPENAI_API_KEY";
-		delete legacy.providers.fixture.apiKey;
-		await writeFile(settings, JSON.stringify(legacy), { mode: 0o600 });
+		const previous = await readFile(join(versions, "..", "current"), "utf8");
+		const outdated = JSON.stringify({ webSearch: false });
+		await writeFile(settings, outdated, { mode: 0o600 });
+		const refused = spawnSync(join(bundle, "install.sh"), [], { cwd: fixture, env: userEnv, encoding: "utf8" });
+		assert.equal(refused.status, 1);
+		assert.match(refused.stderr, /schemaVersion/u);
+		assert.equal(await readFile(settings, "utf8"), outdated);
+		assert.equal(await readFile(join(versions, "..", "current"), "utf8"), previous);
+		assert.equal((await readdir(versions)).length, 1);
+
+		const configuration = settingsFixture(1);
+		await writeFile(settings, configuration, { mode: 0o600 });
 		run(join(bundle, "install.sh"), [], fixture, userEnv);
 		assert.equal((await readdir(versions)).length, 2);
-		const upgraded = await readFile(settings, "utf8");
-		assert.deepEqual(JSON.parse(upgraded), configuration);
+		assert.equal(await readFile(settings, "utf8"), configuration);
 		run(join(bundle, "install.sh"), [], fixture, userEnv);
 		assert.equal((await readdir(versions)).length, 3);
-		assert.equal(await readFile(settings, "utf8"), upgraded);
+		assert.equal(await readFile(settings, "utf8"), configuration);
 		const current = (await readFile(join(versions, "..", "current"), "utf8")).trim();
 		const installed = join(versions, current);
 		const root = join(installed, "node_modules", manifest.name);

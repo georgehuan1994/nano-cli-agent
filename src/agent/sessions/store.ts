@@ -9,16 +9,13 @@ import { isAbsolute, join, resolve } from "node:path";
 
 import { acquireLocalWriteLock, releaseLocalWriteLock as releaseLock } from "../../localWriteLock.js";
 import {
-	type IFutureSessionIdentity, type ISessionEvent, needsSessionVersionFive,
-	needsSessionVersionFour, needsSessionVersionThree, needsSessionVersionTwo, parseSessionEvent,
-	readSessionPreferences,
-	SessionEventOrder, SessionFormatVersionError,
-	type TSessionEventData,
+	type ISessionEvent, parseSessionEvent, readSessionPreferences, SESSION_FORMAT_VERSION, SessionEventOrder,
+	SessionFormatVersionError, type TSessionEventData,
 } from "./events.js";
 import type { IPlanState } from "./plan.js";
 import type { ISessionWorkspace } from "./workspace.js";
 
-export type { ISessionEvent, ISessionEvent as TSessionEvent, TSessionEventData } from "./events.js";
+export type { ISessionEvent, TSessionEventData } from "./events.js";
 export { type ISessionWorkspace, readSessionWorkspace } from "./workspace.js";
 
 export interface ISessionJournal {
@@ -68,12 +65,8 @@ interface IParsedLog {
 	readonly completeBytes: number;
 	/** 未以换行符结束、取得写入权后可备份的尾部 */
 	readonly tail?: Buffer | undefined;
-	/** 意外的完整行或未来版本导致日志不能再写 */
+	/** 当前格式的完整行损坏时仍可查看已确认的前缀 */
 	readonly readOnlyReason?: string | undefined;
-	/** 已识别较新格式，旧版前缀缺少输入时仍可能有可恢复的记录 */
-	readonly futureVersion?: true;
-	/** 首条较新记录仍能可靠核对归属时，供列表和只读打开使用 */
-	readonly futureIdentity?: IFutureSessionIdentity | undefined;
 }
 
 const uuidPattern: RegExp = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
@@ -147,20 +140,6 @@ function syncDirectory(directory: string): void {
 }
 
 /**
- * 保留较新格式的原始字节，只接受可核对的首条会话身份
- * @param error 解析器识别的较新版本
- * @param events 已通过本版校验的前缀
- * @param id 目录名决定的预期会话 ID
- * @param offset 前缀结束的字节位置
- */
-function futureLog(error: SessionFormatVersionError, events: ISessionEvent[], id: string, offset: number): IParsedLog {
-	return {
-		events, completeBytes: offset, readOnlyReason: error.message, futureVersion: true,
-		futureIdentity: events.length === 0 && error.identity?.sessionId === id ? error.identity : undefined,
-	};
-}
-
-/**
  * 解析行及其连续性，按字节保存最后一条完整记录的结束点
  * @param bytes 读到的原始日志，可以包含尚未提交完毕的尾部
  * @param id 目录名决定的预期会话 ID
@@ -177,9 +156,9 @@ function parseLog(bytes: Buffer, id: string): IParsedLog {
 			try {
 				parseSessionEvent(decoder.decode(tail));
 			} catch (error) {
-				// 新版本可能还没有写下分隔符，已能确认版本时仍不允许覆盖
+				// 只修复当前格式的断尾，不能误将其他格式的完整事件当作待覆盖字节
 				if (error instanceof SessionFormatVersionError) {
-					return futureLog(error, events, id, offset);
+					throw error;
 				}
 			}
 
@@ -197,7 +176,7 @@ function parseLog(bytes: Buffer, id: string): IParsedLog {
 			events.push(event);
 		} catch (error) {
 			if (error instanceof SessionFormatVersionError) {
-				return futureLog(error, events, id, offset);
+				throw error;
 			}
 
 			const readOnlyReason: string = `会话日志第 ${String(events.length + 1)} 行损坏，当前只能查看已有记录。`;
@@ -233,13 +212,12 @@ async function readLog(directory: string, id: string): Promise<IParsedLog | unde
 }
 
 /**
- * 提取当前或较新日志中可确认的会话归属
+ * 从当前会话首条事件确认执行根
  * @param log 日志前缀及可识别的会话身份
  */
 function savedWorkspace(log: IParsedLog): ISessionWorkspace | undefined {
 	const created: TSessionEventData | undefined = log.events[0]?.data;
-	return created?.type === "session.created" ? created.workspace
-		: log.futureIdentity?.workspace;
+	return created?.type === "session.created" ? created.workspace : undefined;
 }
 
 /**
@@ -257,13 +235,10 @@ function matchesWorkspace(log: IParsedLog, requested: ISessionWorkspace): boolea
  * 从首条输入和轮次终态重建一项列表记录
  * @param log 已通过工作区匹配的完整事件前缀和身份
  */
-function summarize({ events, futureIdentity, futureVersion }: IParsedLog): ISessionSummary | undefined {
+function summarize({ events }: IParsedLog): ISessionSummary | undefined {
 	const first: ISessionEvent | undefined = events[0];
 	if (first?.data.type !== "session.created") {
-		return futureIdentity === undefined ? undefined : {
-			id: futureIdentity.sessionId, updatedAt: futureIdentity.at, title: "较新版本的会话",
-			branch: futureIdentity.workspace.branch, incomplete: true,
-		};
+		return undefined;
 	}
 
 	const openTurns: Set<string> = new Set();
@@ -297,15 +272,14 @@ function summarize({ events, futureIdentity, futureVersion }: IParsedLog): ISess
 		}
 	}
 
-	// 旧版可能在打开界面时只写入身份事件，这类日志没有可以续接的用户输入
-	if (title === undefined && futureVersion !== true && plan?.active !== true) {
+	// 会话创建后可能尚未收到首条输入，也可能已进入规划模式
+	if (title === undefined && plan?.active !== true) {
 		return undefined;
 	}
 
 	const { title: namedTitle, archived }: ReturnType<typeof readSessionPreferences> = readSessionPreferences(events);
 	return {
-		id: first.sessionId, title: namedTitle ?? (title === undefined && futureVersion === true ? "较新版本的会话"
-			: title === undefined || title === "" ? "新会话" : title),
+		id: first.sessionId, title: namedTitle ?? (title === undefined || title === "" ? "新会话" : title),
 		updatedAt: events.at(-1)?.at ?? first.at,
 		branch: first.data.workspace.branch, incomplete: title === undefined || plan?.active === true ||
 			openTurns.size > 0 || !lastTurnCompleted,
@@ -377,12 +351,9 @@ class SessionJournal implements ISessionJournal {
 			throw new Error("会话创建记录只能写在日志开头。");
 		}
 
-		const previousVersion: ISessionEvent["version"] | undefined = this.#records.at(-1)?.version;
-		const version: ISessionEvent["version"] = previousVersion === 5 || needsSessionVersionFive(data) ? 5
-			: previousVersion === 4 || needsSessionVersionFour(data) ? 4
-				: previousVersion === 3 || needsSessionVersionThree(data) ? 3
-					: previousVersion === 2 || needsSessionVersionTwo(data) ? 2 : 1;
-		const line: string = JSON.stringify({ version, sessionId: this.id, seq, at: new Date().toISOString(), data });
+		const line: string = JSON.stringify({
+			version: SESSION_FORMAT_VERSION, sessionId: this.id, seq, at: new Date().toISOString(), data,
+		});
 		const stored: ISessionEvent = parseSessionEvent(line);
 		const bytes: Buffer = Buffer.from(`${line}\n`);
 		this.#order.record(stored.data);
@@ -608,9 +579,16 @@ export class SessionStore {
 				continue;
 			}
 
-			const log: IParsedLog | undefined = await readLog(join(this.#directory, entry.name), entry.name);
-			if (log !== undefined) {
-				yield log;
+			try {
+				const log: IParsedLog | undefined = await readLog(join(this.#directory, entry.name), entry.name);
+				if (log !== undefined) {
+					yield log;
+				}
+			} catch (error) {
+				// 不支持的日志不出现在会话和项目列表中，按 ID 打开时仍能说明原因
+				if (!(error instanceof SessionFormatVersionError)) {
+					throw error;
+				}
 			}
 		}
 	}

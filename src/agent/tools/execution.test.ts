@@ -44,13 +44,13 @@ function createFixture(available: boolean, methods: Partial<TExecutionToolSessio
 
 /** 确认执行会话可用时才向模型提供本地工具 */
 function registerAvailableSession(): void {
-	const legacy: ToolSet = createTools(undefined);
+	const baseline: ToolSet = createTools(undefined);
 	const unavailable: ToolSet = createTools(undefined, undefined, undefined, createFixture(false));
 	const available: ToolSet = createTools(undefined, undefined, undefined, createFixture(true));
-	assert.deepEqual(Object.keys(legacy), ["getCurrentDateTime"]);
-	assert.deepEqual(Object.keys(unavailable), Object.keys(legacy));
+	assert.deepEqual(Object.keys(baseline), ["getCurrentDateTime"]);
+	assert.deepEqual(Object.keys(unavailable), Object.keys(baseline));
 	assert.deepEqual(Object.keys(available), [
-		...Object.keys(legacy), "readGit", "execCommand", "writeStdin", "listExecutions", "stopExecution", "runCode",
+		...Object.keys(baseline), "readGit", "execCommand", "writeStdin", "listExecutions", "stopExecution", "runCode",
 		"listFiles", "findFiles", "readFile", "searchFiles", "applyPatch",
 	]);
 }
@@ -165,11 +165,9 @@ function verifyModes(): void {
 	const declarations: ToolSet = modelTools(all);
 	assert.deepEqual(Object.keys(declarations), Object.keys(all));
 	for (const [name, definition] of Object.entries(evaluationTools)) {
-		if (name !== "runCommand") {
-			assert.equal(declarations[name]?.inputSchema, definition.inputSchema);
-			assert.equal(declarations[name].description, definition.description);
-			assert.equal(declarations[name].execute, undefined);
-		}
+		assert.equal(declarations[name]?.inputSchema, definition.inputSchema);
+		assert.equal(declarations[name].description, definition.description);
+		assert.equal(declarations[name].execute, undefined);
 	}
 
 	/** 拒绝由 Plan 提供方覆盖真实执行工具 */

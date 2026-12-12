@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 
 import { generateText, type GenerateTextResult, type ToolSet } from "ai";
 
-import type { TUserSettings } from "../settings.js";
+import { SETTINGS_SCHEMA_VERSION, type TUserSettings } from "../settings.js";
 import { TerminalWindowSettings } from "../terminalWindowSettings.js";
 import { createOpenAIModel } from "./config.js";
 import { localChildEnvironment } from "./localEnvironment.js";
@@ -60,6 +60,7 @@ async function configFixture(context: TestContext): Promise<IConfigFixture> {
 	const userPath: string = join(root, "settings.json");
 	const projectPath: string = join(project, ".nca", "settings.json");
 	await writeFile(userPath, JSON.stringify({
+		schemaVersion: SETTINGS_SCHEMA_VERSION,
 		defaultProfile: "primary",
 		providers: {
 			primary: provider,
@@ -125,7 +126,7 @@ async function invalidProfile(context: TestContext): Promise<void> {
 	assert.match(missing.resolve().error ?? "", /missing/u);
 	assert.equal(missing.select("primary").config?.modelName, "primary");
 
-	await writeFile(userPath, JSON.stringify({ providers: {
+	await writeFile(userPath, JSON.stringify({ schemaVersion: SETTINGS_SCHEMA_VERSION, providers: {
 		primary: { ...provider, models: {
 			badEffort: { ...model, reasoningEffort: "unknown" },
 			badToolCapability: { ...model, toolCalling: false },
@@ -214,7 +215,7 @@ async function useProfileGateways(context: TestContext): Promise<void> {
  */
 async function saveUserSettings(context: TestContext): Promise<void> {
 	const { workspace, userPath }: IConfigFixture = await configFixture(context);
-	await writeFile(userPath, "{\"webSearch\":true}\n");
+	await writeFile(userPath, JSON.stringify({ schemaVersion: SETTINGS_SCHEMA_VERSION, webSearch: true }));
 	const catalog: ModelProfiles = await readModelProfiles(workspace, undefined, {
 		OPENAI_API_KEY: "fixture-openai", DEEPSEEK_API_KEY: "fixture-deepseek",
 	}, userPath);

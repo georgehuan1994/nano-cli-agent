@@ -3,7 +3,9 @@ import { z } from "zod";
 
 import type { IOpenAIConfig, ITokenUsageInfo, TReasoningEffort } from "../../types.js";
 import type { IHistoryCommit, IHistoryItem } from "../context/sessionHistory.js";
-import type { IExecutionFailure, IExecutionReport } from "../execution/types.js";
+import type {
+	IExecutionFailure, IExecutionReport, TExecutionIntent, TRecordedExecutionResult,
+} from "../execution/types.js";
 import type { ICallReference, ICallSummary, IRequestAttempt } from "../modelRequests.js";
 import type { ITurnBudgetSnapshot } from "../turnBudget.js";
 import { type IPlanProposal, type IPlanState, planDetailsSchema, planQuestionSchema } from "./plan.js";
@@ -117,10 +119,8 @@ export type TSessionEventData = {
 	readonly turnId: string;
 	/** 本次操作的稳定编号 */
 	readonly operationId: string;
-	/** 注册给模型的工具名 */
-	readonly tool: string;
-	/** 工具确认的有效目标和意图，使用 JSON 值表示 */
-	readonly target: unknown;
+	/** 执行层确认的工具名、授权范围与实际目标 */
+	readonly target: TExecutionIntent;
 } | {
 	/** 工具已确认的结果，允许晚于轮次终态到达 */
 	readonly type: "operation.finished";
@@ -129,7 +129,7 @@ export type TSessionEventData = {
 	/** 对应意图事件的操作编号 */
 	readonly operationId: string;
 	/** 工具返回的 JSON 值 */
-	readonly result: unknown;
+	readonly result: TRecordedExecutionResult;
 } | {
 	/** 已交回的后台作业完成结算 */
 	readonly type: "job.finished";
@@ -166,9 +166,12 @@ export type TSessionEventData = {
 	readonly plan?: IPlanState | undefined;
 };
 
+/** 从创建到结算统一使用这一种会话格式 */
+export const SESSION_FORMAT_VERSION: number = 5;
+
 export interface ISessionEvent {
 	/** JSONL 事件格式版本 */
-	readonly version: 1 | 2 | 3 | 4 | 5;
+	readonly version: number;
 	/** 事件所属的稳定会话编号 */
 	readonly sessionId: string;
 	/** 从 1 开始连续递增的单会话序号 */
@@ -178,23 +181,6 @@ export interface ISessionEvent {
 	/** 按事件种类解析的业务数据 */
 	readonly data: TSessionEventData;
 }
-
-export interface IFutureSessionIdentity {
-	/** 与状态目录中的会话 ID 一致时才可查看 */
-	readonly sessionId: string;
-	/** 会话身份事件携带的原始活动时间 */
-	readonly at: string;
-	/** 仅用于核对归属的可识别工作区字段 */
-	readonly workspace: ISessionWorkspace;
-}
-
-type TFutureSessionEnvelope = Pick<IFutureSessionIdentity, "sessionId" | "at"> & {
-	/** 包含可辨识的工作区身份 */
-	readonly data: {
-		/** 创建时的工作区真实路径 */
-		readonly workspace: ISessionWorkspace;
-	};
-};
 
 type TCompletion = "operation.finished" | "job.finished";
 
@@ -210,8 +196,6 @@ interface ITurnOrder {
 	readonly tools: Map<string, IToolPosition>;
 	/** 已获得结果或真实执行意图的调用 */
 	readonly resolved: Set<string>;
-	/** 已开始的实际操作在本轮模型调用中的位置 */
-	readonly calls: ICallReference[];
 	/** 当前轮次是否已经提交终态 */
 	finished: boolean;
 	/** 各操作已经写入的结果和结算类型 */
@@ -227,11 +211,11 @@ interface ITurnOrder {
  */
 function checkAttempts(turn: ITurnOrder, data: Extract<TSessionEventData, { type: "turn.finished" }>): void {
 	const attempts: readonly IRequestAttempt[] | undefined = data.attempts;
-	if (attempts === undefined && turn.calls.length === 0) {
+	if (turn.verification && attempts === undefined && data.budget === undefined) {
 		return;
 	}
 
-	if (attempts === undefined || turn.verification) {
+	if (attempts === undefined || data.budget === undefined || turn.verification) {
 		throw new Error("会话日志中模型尝试与操作来源不符。");
 	}
 
@@ -262,16 +246,15 @@ function checkAttempts(turn: ITurnOrder, data: Extract<TSessionEventData, { type
 		previous = attempt;
 	}
 
-	if (data.budget !== undefined && data.budget.requests !== requests) {
+	if (data.budget.requests !== requests) {
 		throw new Error("会话日志中的模型请求数与实际尝试不符。");
 	}
 
-	for (const call of turn.calls) {
+	for (const call of turn.tools.values()) {
 		const attempt: IRequestAttempt | undefined = attempts[call.attemptId - 1];
-		const tool: IToolPosition | undefined = turn.tools.get(callKey(data.turnId, call));
 		const summary: ICallSummary | undefined = attempt?.calls?.[call.index];
 		if (attempt?.stepId !== call.stepId || summary?.toolCallId !== call.toolCallId ||
-			(tool !== undefined && summary.toolName !== tool.tool)) {
+			summary.toolName !== call.tool) {
 			throw new Error("会话日志的操作无法匹配原模型调用。");
 		}
 	}
@@ -301,7 +284,6 @@ function recordTool(
 		}
 
 		turn.tools.set(key, { ...data.call, tool: data.tool });
-		turn.calls.push(data.call);
 	} else {
 		if (prior?.toolCallId !== data.call.toolCallId || prior.attemptId !== data.call.attemptId) {
 			throw new Error("会话日志工具结果缺少对应调用。");
@@ -310,6 +292,27 @@ function recordTool(
 		turn.progressCalls.delete(key);
 		turn.resolved.add(key);
 	}
+}
+
+/**
+ * 模型触发的副作用必须与之前登记的工具位置一一对应
+ * @param turn 记录本次调用的模型轮次
+ * @param data 执行层即将派发的意图
+ */
+function bindOperation(turn: ITurnOrder, data: Extract<TSessionEventData, { type: "operation.started" }>): void {
+	const call: ICallReference | undefined = data.call;
+	if (call === undefined) {
+		throw new Error("会话日志中的模型操作缺少调用身份。");
+	}
+
+	const key: string = callKey(data.turnId, call);
+	const prior: IToolPosition | undefined = turn.tools.get(key);
+	if (prior?.toolCallId !== call.toolCallId || prior.attemptId !== call.attemptId ||
+		turn.resolved.has(key) || prior.tool !== data.target.tool) {
+		throw new Error("会话日志操作与工具条目身份不符。");
+	}
+
+	turn.resolved.add(key);
 }
 
 /** 检查同一会话有效前缀中的轮次和操作引用 */
@@ -344,56 +347,70 @@ export class SessionEventOrder {
 	}
 
 	/**
+	 * 分开核对模型输入和人工重跑，只有模型输入分配请求身份
+	 * @param data 已校验结构的轮次开始事件
+	 */
+	#startTurn(data: Extract<TSessionEventData, { type: "turn.started" }>): void {
+		if (this.#turns.has(data.turnId)) {
+			throw new Error("会话日志的轮次编号重复。");
+		}
+
+		if (data.approvedPlan !== undefined && data.approvedPlan.version <= this.#approvedVersion) {
+			throw new Error("会话日志重复使用了早先批准的版本。");
+		}
+
+		const source: IVerificationSource | undefined = data.rerunOf;
+		if (source === undefined && (data.inputId === undefined || data.model === undefined)) {
+			throw new Error("会话日志中的模型轮次缺少输入编号或模型。");
+		}
+
+		if (source !== undefined && (data.model !== undefined || data.references !== undefined ||
+			data.approvedPlan !== undefined ||
+			this.#turns.get(source.turnId)?.operations.has(source.operationId) !== true)) {
+			throw new Error("重新验证缺少原操作或包含模型输入引用。");
+		}
+
+		if (data.inputId !== undefined) {
+			if (this.#inputs.has(data.inputId) || source !== undefined) {
+				throw new Error("会话日志中输入编号重复或与重跑操作冲突。");
+			}
+
+			this.#inputs.add(data.inputId);
+		}
+
+		this.#currentTurn = data.turnId;
+		if (data.approvedPlan !== undefined) {
+			this.#approvedVersion = data.approvedPlan.version;
+			this.#progress = approvedProgress(data.approvedPlan);
+		}
+
+		this.#turns.set(data.turnId, {
+			finished: false, operations: new Map(), verification: source !== undefined,
+			tools: new Map(), resolved: new Set(), progressCalls: new Set(),
+		});
+	}
+
+	/**
 	 * 验证新事件是否可追加，并登记它的轮次或操作状态
 	 * @param data 已验证结构的业务事件
 	 */
 	public record(data: TSessionEventData): void {
-		if (data.type === "plan.changed" || (data.type === "turn.finished" && data.plan !== undefined)) {
+		if (data.type === "plan.changed") {
 			// 进入新的规划即停止沿用原批准版本，退出也不恢复
 			this.#progress = undefined;
+			return;
 		}
 
-		if (data.type === "session.created" || data.type === "session.preferences" || data.type === "plan.changed") {
+		if (data.type === "session.created" || data.type === "session.preferences") {
+			return;
+		}
+
+		if (data.type === "turn.started") {
+			this.#startTurn(data);
 			return;
 		}
 
 		const turn: ITurnOrder | undefined = this.#turns.get(data.turnId);
-		if (data.type === "turn.started") {
-			if (turn !== undefined) {
-				throw new Error("会话日志的轮次编号重复。");
-			}
-
-			if (data.approvedPlan !== undefined && data.approvedPlan.version <= this.#approvedVersion) {
-				throw new Error("会话日志重复使用了早先批准的版本。");
-			}
-
-			const source: IVerificationSource | undefined = data.rerunOf;
-			if (source !== undefined && (data.references !== undefined || data.approvedPlan !== undefined ||
-				this.#turns.get(source.turnId)?.operations.has(source.operationId) !== true)) {
-				throw new Error("重新验证缺少原操作或包含模型输入引用。");
-			}
-
-			if (data.inputId !== undefined) {
-				if (this.#inputs.has(data.inputId) || source !== undefined) {
-					throw new Error("会话日志中输入编号重复或与重跑操作冲突。");
-				}
-
-				this.#inputs.add(data.inputId);
-			}
-
-			this.#currentTurn = data.turnId;
-			if (data.approvedPlan !== undefined) {
-				this.#approvedVersion = data.approvedPlan.version;
-				this.#progress = approvedProgress(data.approvedPlan);
-			}
-
-			this.#turns.set(data.turnId, {
-				finished: false, operations: new Map(), verification: source !== undefined, calls: [],
-				tools: new Map(), resolved: new Set(), progressCalls: new Set(),
-			});
-			return;
-		}
-
 		if (turn === undefined) {
 			throw new Error("会话日志引用了尚未开始的轮次。");
 		}
@@ -421,6 +438,10 @@ export class SessionEventOrder {
 			}
 
 			checkAttempts(turn, data);
+			if (data.plan !== undefined) {
+				this.#progress = undefined;
+			}
+
 			turn.finished = true;
 			return;
 		}
@@ -431,20 +452,12 @@ export class SessionEventOrder {
 				throw new Error("会话日志中的操作重复或在轮次结束后启动。");
 			}
 
-			if (data.call !== undefined) {
-				const key: string = callKey(data.turnId, data.call);
-				const prior: IToolPosition | undefined = turn.tools.get(key);
-				if (prior !== undefined) {
-					if (prior.toolCallId !== data.call.toolCallId || prior.attemptId !== data.call.attemptId ||
-						turn.resolved.has(key) || prior.tool !== data.tool) {
-						throw new Error("会话日志操作与工具条目身份不符。");
-					}
-
-					turn.resolved.add(key);
-				} else {
-					// v4 缺少独立的工具条目，仍从真实操作校验调用来源
-					turn.calls.push(data.call);
+			if (turn.verification) {
+				if (data.call !== undefined || (data.target.tool !== "execCommand" && data.target.tool !== "runCode")) {
+					throw new Error("重新验证只能直接运行已确认的命令。");
 				}
+			} else {
+				bindOperation(turn, data);
 			}
 
 			turn.operations.set(data.operationId, new Set());
@@ -574,6 +587,41 @@ const failureSchema: z.ZodType<IExecutionFailure> = z.strictObject({
 	message: z.string(), scope: z.enum(["workspace", "host"]).optional(),
 	cwd: z.string().optional(), shell: z.string().optional(),
 });
+const scopeSchema: z.ZodType<"workspace" | "host"> = z.enum(["workspace", "host"]);
+const jobTarget = { jobId: idSchema, cwd: idSchema, scope: scopeSchema } satisfies z.ZodRawShape;
+const launchFields = {
+	workspaceRoot: idSchema, cwd: idSchema, description: z.string(), scope: scopeSchema,
+	inputMode: z.enum(["none", "pipe", "pty"]),
+} satisfies z.ZodRawShape;
+
+// 执行层的唯一意图同时决定工具身份和可重跑的动作，审阅时无需猜测命令类型
+const intentSchema: z.ZodType<TExecutionIntent> = z.discriminatedUnion("tool", [
+	z.strictObject({ tool: z.literal("execCommand"), request: z.strictObject({
+		...launchFields, action: z.strictObject({ kind: z.literal("command"), command: idSchema }),
+	}) }),
+	z.strictObject({ tool: z.literal("runCode"), request: z.strictObject({
+		...launchFields, action: z.strictObject({
+			kind: z.literal("code"), language: z.enum(["javascript", "python"]), source: idSchema,
+		}),
+	}) }),
+	// 预检冲突时后端不授权任何目标，仍会返回需要持久化的冲突收据
+	z.strictObject({ tool: z.literal("applyPatch"), scope: scopeSchema, paths: z.array(idSchema) }),
+	z.strictObject({ tool: z.literal("writeStdin"), ...jobTarget, inputBytes: countSchema, closeStdin: z.boolean() }),
+	z.strictObject({ tool: z.literal("stopExecution"), ...jobTarget }),
+]);
+
+const operationResultSchema: z.ZodType<TRecordedExecutionResult> = z.union([
+	executionReportSchema, failureSchema,
+	z.strictObject({
+		status: z.enum(["applied", "conflict"]), applied: z.array(idSchema),
+		conflicts: z.array(z.strictObject({ path: idSchema, message: z.string() })),
+	}),
+	z.strictObject({
+		status: z.enum(["ok", "denied", "unavailable", "spawn_failed", "cancelled", "not_found", "invalid_input"]),
+		wrote: z.boolean(), closed: z.boolean(), message: z.string().optional(),
+	}),
+]);
+
 const workspaceSchema: z.ZodType<ISessionWorkspace> = z.strictObject({
 	executionRoot: idSchema, gitRoot: idSchema.optional(), branch: idSchema.optional(), head: idSchema.optional(),
 });
@@ -606,9 +654,9 @@ const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("ty
 	z.strictObject({
 		type: z.literal("turn.started"), turnId: idSchema, prompt: z.string(), inputId: idSchema.optional(),
 		model: z.strictObject({
-			modelName: idSchema, apiType: z.enum(["chat-completions", "responses"]).optional(),
-			provider: z.enum(["openai", "deepseek", "openai-compatible"]).optional(),
-			deepseekChat: z.boolean().optional(), webSearch: z.boolean().optional(),
+			modelName: idSchema, apiType: z.enum(["chat-completions", "responses"]),
+			provider: z.enum(["openai", "deepseek", "openai-compatible"]),
+			deepseekChat: z.boolean(), webSearch: z.boolean(),
 			reasoningEffort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
 			contextWindow: countSchema.optional(), maxOutputTokens: countSchema.optional(),
 		}).optional(),
@@ -623,10 +671,9 @@ const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("ty
 		type: z.literal("tool.finished"), turnId: idSchema, call: callSchema, receipt: previewSchemas.result,
 	}),
 	z.strictObject({
-		type: z.literal("operation.started"), ...operationIds, tool: idSchema,
-		target: z.json(), call: callSchema.optional(),
+		type: z.literal("operation.started"), ...operationIds, target: intentSchema, call: callSchema.optional(),
 	}),
-	z.strictObject({ type: z.literal("operation.finished"), ...operationIds, result: z.json() }),
+	z.strictObject({ type: z.literal("operation.finished"), ...operationIds, result: operationResultSchema }),
 	z.strictObject({ type: z.literal("job.finished"), ...operationIds, result: executionReportSchema }),
 	z.strictObject({
 		type: z.literal("turn.finished"), turnId: idSchema, status: z.enum(["completed", "failed", "cancelled"]),
@@ -638,47 +685,9 @@ const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("ty
 ]);
 
 export const sessionEventSchema: z.ZodType<ISessionEvent> = z.strictObject({
-	version: z.literal([1, 2, 3, 4, 5]), sessionId: idSchema, seq: z.int().positive(),
+	version: z.literal(SESSION_FORMAT_VERSION), sessionId: idSchema, seq: z.int().positive(),
 	at: z.iso.datetime(), data: sessionDataSchema,
 });
-
-/**
- * 判断记录是否包含旧版无法解释的轮次元数据
- * @param data 要写入或验证的事件
- */
-export function needsSessionVersionTwo(data: TSessionEventData): boolean {
-	return (data.type === "turn.started" && (data.rerunOf !== undefined || data.references !== undefined)) ||
-		(data.type === "turn.finished" && (data.budget !== undefined || data.rerunFailure !== undefined));
-}
-
-/**
- * 判断记录是否需要规划或会话偏好的版本三格式
- * @param data 要写入或验证的事件
- */
-export function needsSessionVersionThree(data: TSessionEventData): boolean {
-	return data.type === "session.preferences" || data.type === "plan.changed" ||
-		(data.type === "turn.started" && data.approvedPlan !== undefined) ||
-		(data.type === "turn.finished" && data.plan !== undefined);
-}
-
-/**
- * 区分旧版日志与新增的输入、请求、调用归属
- * @param data 即将读取或写入的会话事件
- */
-export function needsSessionVersionFour(data: TSessionEventData): boolean {
-	return (data.type === "turn.started" && (data.inputId !== undefined || data.model !== undefined)) ||
-		(data.type === "operation.started" && data.call !== undefined) ||
-		(data.type === "turn.finished" && data.attempts !== undefined);
-}
-
-/**
- * 新的工具边界和部分正文需要能按顺序回放的日志格式
- * @param data 已通过结构校验的事件
- */
-export function needsSessionVersionFive(data: TSessionEventData): boolean {
-	return data.type === "tool.started" || data.type === "tool.finished" || data.type === "progress.updated" ||
-		(data.type === "turn.finished" && (data.partial !== undefined || data.reportedJobs !== undefined));
-}
 
 /**
  * 从有效日志前缀提取最后一次配置的各项会话偏好
@@ -695,54 +704,23 @@ export function readSessionPreferences(events: readonly ISessionEvent[]): ISessi
 	return current;
 }
 
-/**
- * 提取较新日志的只读身份，不推定其余字段兼容
- * @param value 已识别版本较新的 JSON 记录
- */
-function futureIdentity(value: unknown): IFutureSessionIdentity | undefined {
-	const identity: z.ZodSafeParseResult<TFutureSessionEnvelope> = z.object({
-		sessionId: idSchema, seq: z.literal(1), at: z.iso.datetime(),
-		data: z.object({ type: z.literal("session.created"), workspace: workspaceSchema }),
-	}).safeParse(value);
-	return identity.success
-		? { sessionId: identity.data.sessionId, at: identity.data.at, workspace: identity.data.data.workspace }
-		: undefined;
-}
-
-/** 日志记录超过当前支持的版本，必须保留原文件 */
+/** 其他格式整份拒绝，不将其前缀当作当前会话 */
 export class SessionFormatVersionError extends Error {
-	/** 首条事件身份完全兼容时提供归属，无法识别时省略 */
-	public readonly identity: IFutureSessionIdentity | undefined;
-
-	/**
-	 * 记录无法回放的版本和仍可核对的工作区身份
-	 * @param version 日志使用的较新版本
-	 * @param raw 已解析的原始 JSON 事件
-	 */
-	public constructor(version: number, raw: unknown) {
-		super(`会话日志使用较新的版本 ${String(version)}，当前只能查看已有记录。`);
-		this.identity = futureIdentity(raw);
+	/** 提示用户新建会话，保留原日志 */
+	public constructor() {
+		super(`会话格式不受支持，当前仅支持 v${String(SESSION_FORMAT_VERSION)}，请新建会话。`);
 	}
 }
 
 /**
- * 解码一条完整的 JSONL 事件，在通用字段可读时区分更新版本
+ * 只解码当前格式的完整事件
  * @param line 不含换行符的 UTF-8 事件原文
  */
 export function parseSessionEvent(line: string): ISessionEvent {
 	const raw: unknown = JSON.parse(line);
-	if (raw instanceof Object && "version" in raw && typeof raw.version === "number"
-		&& Number.isSafeInteger(raw.version) && raw.version > 5) {
-		throw new SessionFormatVersionError(raw.version, raw);
+	if (raw instanceof Object && "version" in raw && raw.version !== SESSION_FORMAT_VERSION) {
+		throw new SessionFormatVersionError();
 	}
 
-	const event: ISessionEvent = sessionEventSchema.parse(raw);
-	if ((event.version < 5 && needsSessionVersionFive(event.data)) ||
-		(event.version < 4 && needsSessionVersionFour(event.data)) ||
-		(event.version < 3 && needsSessionVersionThree(event.data)) ||
-		(event.version === 1 && needsSessionVersionTwo(event.data))) {
-		throw new Error("旧版会话事件含有新版轮次元数据。");
-	}
-
-	return event;
+	return sessionEventSchema.parse(raw);
 }

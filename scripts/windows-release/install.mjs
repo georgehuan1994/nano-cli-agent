@@ -1,8 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
-	cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync,
-	writeFileSync,
+	cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
@@ -89,30 +88,6 @@ function prepareDirectory(directory) {
 }
 
 /**
- * 清理此前随包安装的 agi 命令，保留用户自定义文件
- * @param bin 当前安装的命令目录
- */
-function removeLegacyShim(bin) {
-	const legacyShim = join(bin, "agi.cmd");
-	try {
-		if (!lstatSync(legacyShim, { throwIfNoEntry: false })?.isFile()) {
-			return;
-		}
-
-		// 以 LF 计算旧版发布模板的 SHA-256，兼容解压后被转换为 CRLF 的脚本
-		const script = readFileSync(legacyShim, "utf8").replaceAll("\r\n", "\n");
-		const legacyDigest = "55ce9bd2218109e41f8b07736459bde9726a5f728dcc6c0be499e304f8881bed";
-		if (createHash("sha256").update(script).digest("hex") === legacyDigest) {
-			unlinkSync(legacyShim);
-		}
-	} catch (error) {
-		if (error?.code !== "ENOENT") {
-			console.warn(`旧版 agi.cmd 清理失败 ${legacyShim}，新命令 nca 已可使用`);
-		}
-	}
-}
-
-/**
  * 将完整发布包安装到新版本目录，并将 nca 切换到已验证的副本
  * @param bundle 发布包解压后的根目录
  * @param root 当前用户的独立安装目录
@@ -171,8 +146,6 @@ export async function install(bundle, root, updatePath = registerUserPath) {
 		throw error;
 	}
 
-	// 新入口生效后再清理旧入口，清理异常不会回滚已经启用的版本
-	removeLegacyShim(bin);
 	return version;
 }
 

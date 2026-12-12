@@ -36,7 +36,7 @@ Windows 构建沿用启动 pnpm 的 Node 执行清理与编译，仓库内的 No
 | Windows x64 | 首次安装后重开终端，使用户 PATH 生效。 |
 | Linux x64 | 发布环境需要 glibc 2.41 和 tar。用普通用户安装，确保 `~/.local/bin` 已加入 PATH。 |
 
-两个平台的发布包均携带公开的 `.nca/settings.example.json`，构建无需网关凭据。安装程序在用户配置目录创建初始设置，或在升级时自动更新兼容的旧版 `settings.json`。 [用户配置位置](usage.md#配置模型网关)
+两个平台的发布包均携带公开的 `.nca/settings.example.json`，构建无需网关凭据。安装程序仅在用户设置不存在时创建初始设置。已有 `settings.json` 必须符合 v2，校验通过后原样保留。 [用户配置位置](usage.md#配置模型网关)
 
 | 入口 | 验收方式 |
 | --- | --- |
@@ -45,7 +45,7 @@ Windows 构建沿用启动 pnpm 的 Node 执行清理与编译，仓库内的 No
 | Linux `tar.gz` | 以普通用户运行 `pnpm test:package:linux`，覆盖干净安装、重复安装、真实 TUI、会话恢复、审阅证据、权限、PTY 和进程回收。隔离后端不可用时，可加 `--allow-unavailable` 验收降级路径。 |
 | 从源码直接安装 | 运行 `pnpm build:install`，再通过用户 PATH 启动 `nca`，核对实际加载的版本和会话恢复。 |
 
-验证安装或升级时，核对用户配置、当前版本和已有会话的恢复情况。记录旧版与候选版的版本或提交、安装入口、账户类型和结果。 [当前候选验收记录](nca-coding-agent-implementation-plan.md#当前候选验收记录)
+验证安装或升级时，核对用户配置、当前程序、同格式会话恢复以及非当前格式的拒绝路径。后续重构遵循[数据格式与重构](../AGENTS.md#数据格式与重构)，同步更新读写方和测试夹具。记录旧版与候选版的版本或提交、安装入口、账户类型和结果。 [当前候选验收记录](nca-coding-agent-implementation-plan.md#当前候选验收记录)
 
 ## 评估与追踪
 
@@ -57,7 +57,7 @@ pnpm eval shell-tools
 pnpm eval agent-multiturn
 ```
 
-`shell-tools` 复用生产工具的参数声明，按模型选中的工具集合评分。`agent-multiturn` 在独立的内存工作区模拟文件操作和命令，检查操作顺序、调用效率和禁用工具命中情况，并纳入模型裁判的回复评分。历史用例中的 `runCommand` 记录仍可回放。 [单轮用例](../evals/data/shell-tools.json) · [多轮用例](../evals/data/agent-multiturn.json)
+`shell-tools` 复用生产工具的参数声明，按模型选中的工具集合评分。`agent-multiturn` 在独立的内存工作区模拟文件操作和命令，检查操作顺序、调用效率和禁用工具命中情况，并纳入模型裁判的回复评分。用例使用当前工具名称和输入结构，预填消息只接受当前工具。 [单轮用例](../evals/data/shell-tools.json) · [多轮用例](../evals/data/agent-multiturn.json)
 
 Markdown 报告生成到 `evals/reports/`，文件名带 UTC+8 时间戳。遇到请求失败时，已写入的进度和诊断会保留。桌面环境会尝试打开报告，CI 可从命令输出查看路径。
 

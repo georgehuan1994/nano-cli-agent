@@ -203,7 +203,7 @@ export interface IRecordedInputResult {
 	/** 后端是否确认关闭 stdin */
 	readonly closed: boolean;
 	/** 已知的输入失败原因 */
-	readonly message?: string;
+	readonly message?: string | undefined;
 }
 
 export type TRecordedExecutionResult = TExecutionResult | TApplyPatchResult | IRecordedInputResult;

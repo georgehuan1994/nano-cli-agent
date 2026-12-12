@@ -7,8 +7,10 @@ import { delimiter, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import type { IHistoryCommit } from "../context/sessionHistory.js";
-import type { IExecutionReport, ILaunchRequest } from "../execution/types.js";
+import type { IExecutionReport, ILaunchRequest, TApplyPatchResult } from "../execution/types.js";
 import type { ICallReference } from "../modelRequests.js";
+import { jobReport, modelFinish, modelStart } from "./eventFixtures.js";
+import { SESSION_FORMAT_VERSION } from "./events.js";
 import { recoverSession } from "./recovery.js";
 import { type ISessionReview, sessionReview } from "./review.js";
 import {
@@ -55,31 +57,33 @@ async function restoreSession(context: TestContext): Promise<void> {
 	const { state, workspace, store }: IStoreFixture = await createFixture(context);
 	const createdIn: ISessionWorkspace = { ...workspace, gitRoot: workspace.executionRoot, branch: "main", head: "a" };
 	const first: ISessionJournal = await store.create(createdIn);
-	const report: IExecutionReport = {
-		sessionId: "job-1", scope: "workspace", cwd: workspace.executionRoot, description: "检查夹具", inputMode: "none",
-		startedAt: 1, status: "exited", startCursor: 0, endCursor: 0, durationMs: 15.5, exitCode: 0,
-		output: { startCursor: 0, nextCursor: 0, endCursor: 0, expired: false, truncated: false, chunks: [] },
-	};
 	const request: ILaunchRequest = {
-		workspaceRoot: workspace.executionRoot, cwd: workspace.executionRoot, description: report.description,
-		scope: report.scope, inputMode: report.inputMode, action: { kind: "command", command: "pnpm test" },
+		workspaceRoot: workspace.executionRoot, cwd: workspace.executionRoot, description: "检查夹具",
+		scope: "workspace", inputMode: "none", action: { kind: "command", command: "pnpm test" },
 	};
+	const report: IExecutionReport = jobReport(request, "job-1", 0);
+	const call: ICallReference = { stepId: 1, attemptId: 1, index: 0, toolCallId: "verify" };
 	const history: IHistoryCommit = {
 		serial: 1, turn: 1, checkpoint: { summary: "", through: 0 }, entries: [{
 			id: "m1", turn: 1, message: { role: "user", content: "测试\n中文标题" },
 			items: [{ id: "m1", turn: 1, role: "user", text: "测试\n中文标题", truncated: false }],
 		}],
 	};
+	const finished: TSessionEventData = {
+		...modelFinish("turn-1", "已运行", "completed", [{ toolCallId: "verify", toolName: "execCommand" }]), history,
+	};
 	try {
-		first.append({ type: "turn.started", turnId: "turn-1", prompt: "测试\n中文标题" });
+		first.append(modelStart("turn-1", "测试\n中文标题"));
+		first.append({ type: "tool.started", turnId: "turn-1", tool: "execCommand", call,
+			input: "{}", target: "pnpm test" });
 		first.append({
-			type: "operation.started", turnId: "turn-1", operationId: "exec-1", tool: "execCommand",
+			type: "operation.started", turnId: "turn-1", operationId: "exec-1", call,
 			target: { tool: "execCommand", request },
 		});
-		first.append({ type: "turn.finished", turnId: "turn-1", status: "completed", text: "已运行", history });
+		first.append(finished);
 		first.append({ type: "job.finished", turnId: "turn-1", operationId: "exec-1", result: report });
 		first.append({
-			type: "operation.finished", turnId: "turn-1", operationId: "exec-1", result: { status: "running" },
+			type: "operation.finished", turnId: "turn-1", operationId: "exec-1", result: jobReport(request, "job-1"),
 		});
 	} finally {
 		await first.close();
@@ -91,27 +95,28 @@ async function restoreSession(context: TestContext): Promise<void> {
 	try {
 		assert.equal(second.readOnlyReason, undefined);
 		assert.deepEqual(second.events, first.events);
-		assert.deepEqual(second.events[3]?.data, {
-			type: "turn.finished", turnId: "turn-1", status: "completed", text: "已运行", history,
-		});
+		assert.deepEqual(second.events[4]?.data, finished);
 		const review: ISessionReview = sessionReview(recoverSession(second.events), new Set(["turn-1"]), undefined);
 		assert.partialDeepStrictEqual(review.current?.verifications, [{
 			label: "pnpm test", cwd: workspace.executionRoot, status: "passed", previousRun: true, exitCode: 0,
-			endedAt: second.events[4]?.at,
+			endedAt: second.events[5]?.at,
 		}]);
-		assert.equal(second.events[0]?.version, 1);
-		const legacy: ConversationTimeline = new ConversationTimeline(second.events);
-		assert.equal(legacy.items.length, 3);
-		assert.partialDeepStrictEqual(legacy.items[1], {
+		for (const event of second.events) {
+			assert.equal(event.version, SESSION_FORMAT_VERSION);
+		}
+
+		const timeline: ConversationTimeline = new ConversationTimeline(second.events);
+		assert.equal(timeline.items.length, 3);
+		assert.partialDeepStrictEqual(timeline.items[1], {
 			role: "tool", target: "pnpm test", receipt: { state: "passed", exitCode: 0 },
 		});
-		assert.partialDeepStrictEqual(legacy.items[2], { role: "assistant", content: "已运行" });
+		assert.partialDeepStrictEqual(timeline.items[2], { role: "assistant", content: "已运行" });
 		const continued: ReturnType<ISessionJournal["append"]> = second.append({
-			type: "turn.started", turnId: "turn-2", prompt: "继续",
+			...modelStart("turn-2", "继续"),
 			references: [{ path: "检查 文件.txt", startLine: 1, endLine: 2, resolvedThroughLine: 2, truncated: false }],
 		});
-		assert.equal(continued.seq, 7);
-		assert.equal(continued.version, 2);
+		assert.equal(continued.seq, 8);
+		assert.equal(continued.version, SESSION_FORMAT_VERSION);
 	} finally {
 		await second.close();
 	}
@@ -126,10 +131,10 @@ async function restoreSession(context: TestContext): Promise<void> {
 }
 
 /**
- * 列表只包含已开始的会话，保留旧版空日志供直接按 ID 查看
+ * 只有创建事件的会话不进入列表，已接纳输入的会话可供继续
  * @param context 管理各类会话的独立状态目录
  */
-async function omitLegacyEmptySession(context: TestContext): Promise<void> {
+async function omitEmptySession(context: TestContext): Promise<void> {
 	const { state, workspace, store }: IStoreFixture = await createFixture(context);
 	const empty: ISessionJournal = await store.create(workspace);
 	await empty.close();
@@ -139,15 +144,15 @@ async function omitLegacyEmptySession(context: TestContext): Promise<void> {
 
 	const interrupted: ISessionJournal = await store.create(workspace);
 	try {
-		interrupted.append({ type: "turn.started", turnId: "one", prompt: "恢复中断任务" });
+		interrupted.append(modelStart("one", "恢复中断任务"));
 	} finally {
 		await interrupted.close();
 	}
 
 	const failed: ISessionJournal = await store.create(workspace);
 	try {
-		failed.append({ type: "turn.started", turnId: "one", prompt: "恢复失败任务" });
-		failed.append({ type: "turn.finished", turnId: "one", status: "failed", text: "网关失败" });
+		failed.append(modelStart("one", "恢复失败任务"));
+		failed.append(modelFinish("one", "网关失败", "failed"));
 	} finally {
 		await failed.close();
 	}
@@ -188,7 +193,7 @@ async function repairTruncatedTail(context: TestContext): Promise<void> {
 	const tail: Buffer = Buffer.concat([Buffer.from("{\"prompt\":\"", "utf8"), Buffer.from([0xf0, 0x9f])]);
 	let snapshot: Buffer;
 	try {
-		writer.append({ type: "turn.started", turnId: "one", prompt: "查文件" });
+		writer.append(modelStart("one", "查文件"));
 		await appendFile(log, tail);
 		snapshot = await readFile(log);
 		const reader: ISessionJournal = await new SessionStore(state).open(workspace, writer.id);
@@ -198,7 +203,7 @@ async function repairTruncatedTail(context: TestContext): Promise<void> {
 
 			/** 向只读句柄提交事件会抛出当前占用原因 */
 			function attemptAppend(): void {
-				reader.append({ type: "turn.started", turnId: "two", prompt: "不写" });
+				reader.append(modelStart("two", "不写"));
 			}
 
 			assert.throws(attemptAppend, /只能查看/u);
@@ -218,14 +223,14 @@ async function repairTruncatedTail(context: TestContext): Promise<void> {
 		const backup: string | undefined = (await readdir(directory)).find(matchTailBackup);
 		assert.ok(backup !== undefined);
 		assert.deepEqual(await readFile(join(directory, backup)), tail);
-		assert.equal(recovered.append({ type: "turn.started", turnId: "two", prompt: "继续" }).seq, 3);
+		assert.equal(recovered.append(modelStart("two", "继续")).seq, 3);
 	} finally {
 		await recovered.close();
 	}
 }
 
 /**
- * 验证日志完整行损坏或格式版本超前时都不会覆盖原字节
+ * 当前格式的日志完整行损坏时仍保留原字节
  * @param context 管理临时修改日志的测试上下文
  */
 async function keepDamagedLog(context: TestContext): Promise<void> {
@@ -234,23 +239,21 @@ async function keepDamagedLog(context: TestContext): Promise<void> {
 	const directory: string = join(state, writer.id);
 	const log: string = join(directory, "events.jsonl");
 	try {
-		writer.append({ type: "turn.started", turnId: "one", prompt: "首条输入" });
-		writer.append({ type: "turn.finished", turnId: "one", status: "failed", text: "模拟失败" });
+		writer.append(modelStart("one", "首条输入"));
+		writer.append(modelFinish("one", "模拟失败", "failed"));
 	} finally {
 		await writer.close();
 	}
 
 	const [created, started, finished]: string[] = (await readFile(log, "utf8")).trimEnd().split("\n");
 	assert.ok(created !== undefined && started !== undefined && finished !== undefined);
-	const future: string = started.replace("\"version\":1", "\"version\":6");
 	const badReference: string = JSON.stringify({
-		...writer.events[1], data: { type: "operation.finished", turnId: "one", operationId: "missing", result: {} },
+		...writer.events[1], data: { type: "operation.finished", turnId: "one", operationId: "missing",
+			result: { status: "denied", message: "拒绝" } },
 	});
 	const inputs: readonly [string, RegExp][] = [
 		[`${created}\nmissing-json\n${finished}\n`, /第 2 行损坏/u],
 		[`${created}\n${badReference}\n${finished}\n`, /第 2 行损坏/u],
-		[`${created}\n${future}\n${finished}\n`, /较新的版本 6/u],
-		[`${created}\n${future}`, /较新的版本 6/u],
 	];
 	for (const [simulatedLog, reason] of inputs) {
 		await writeFile(log, simulatedLog, "utf8");
@@ -267,42 +270,38 @@ async function keepDamagedLog(context: TestContext): Promise<void> {
 }
 
 /**
- * 验证新格式只能按匹配的首行身份查看，不回放新版本事件
- * @param context 管理暂存的较新日志
+ * 其他版本的首行、混合日志和未换行尾部均不可打开或自动修复
+ * @param context 独立状态目录
  */
-async function openFutureSession(context: TestContext): Promise<void> {
+async function rejectOtherFormats(context: TestContext): Promise<void> {
 	const { state, workspace, store }: IStoreFixture = await createFixture(context);
 	const writer: ISessionJournal = await store.create(workspace);
+	writer.append(modelStart("first", "当前会话"));
 	await writer.close();
-	const log: string = join(state, writer.id, "events.jsonl");
+	const directory: string = join(state, writer.id);
+	const log: string = join(directory, "events.jsonl");
 	const original: string = await readFile(log, "utf8");
-	const future: string = original.replace("\"version\":1", "\"version\":6");
-	await writeFile(log, future, "utf8");
-	const reader: ISessionJournal = await store.open(workspace, writer.id);
-	try {
-		assert.deepEqual(reader.events, []);
-		assert.match(reader.readOnlyReason ?? "", /较新的版本 6/u);
-		assert.equal(await readFile(log, "utf8"), future);
-		assert.equal((await store.list(workspace))[0]?.id, writer.id);
-		await assert.rejects(store.open({ executionRoot: join(workspace.executionRoot, "other") }, writer.id), /不属于/u);
-	} finally {
-		await reader.close();
+	for (const version of [1, 2, 3, 4, SESSION_FORMAT_VERSION + 1]) {
+		const other: string = JSON.stringify({ ...writer.events[0], version });
+		const mixed: string = original + JSON.stringify({ ...writer.events[1], version, seq: 3 });
+		for (const content of [other + "\n", mixed, mixed + "\n"]) {
+			await writeFile(log, content);
+			await assert.rejects(store.open(workspace, writer.id), /会话格式不受支持/u);
+			assert.deepEqual(await store.list(workspace), []);
+			assert.deepEqual(await store.recentProjects(), []);
+			assert.equal(await readFile(log, "utf8"), content);
+			assert.deepEqual(await readdir(directory), ["events.jsonl"]);
+		}
 	}
 
-	await writeFile(log, future.replace(writer.id, "wrong-id"), "utf8");
-	await assert.rejects(store.open(workspace, writer.id), /无法读取/u);
-	assert.deepEqual(await store.list(workspace), []);
-
-	const mixed: string = `${original}${JSON.stringify({ version: 6, seq: 2, sessionId: writer.id })}\n`;
-	await writeFile(log, mixed, "utf8");
-	assert.equal((await store.list(workspace))[0]?.id, writer.id);
-	const mixedReader: ISessionJournal = await store.open(workspace, writer.id);
+	// 失败的打开不能遗留独占锁
+	await writeFile(log, original);
+	const reader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
-		assert.deepEqual(mixedReader.events, writer.events);
-		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 6/u);
-		assert.equal(await readFile(log, "utf8"), mixed);
+		assert.equal(reader.readOnlyReason, undefined);
+		assert.deepEqual(reader.events, writer.events);
 	} finally {
-		await mixedReader.close();
+		await reader.close();
 	}
 }
 
@@ -313,13 +312,14 @@ async function openFutureSession(context: TestContext): Promise<void> {
 async function rejectInvalidOrder(context: TestContext): Promise<void> {
 	const { workspace, store }: IStoreFixture = await createFixture(context);
 	const journal: ISessionJournal = await store.create(workspace);
-	const started: TSessionEventData = { type: "turn.started", turnId: "one", prompt: "检查引用" };
-	const finished: TSessionEventData = { type: "turn.finished", turnId: "one", status: "failed", text: "失败" };
+	const started: TSessionEventData = modelStart("one", "检查引用");
+	const finished: TSessionEventData = modelFinish("one", "失败", "failed");
 	try {
 		journal.append(started);
 		const invalid: readonly TSessionEventData[] = [
 			started, { ...finished, status: "completed" },
-			{ type: "operation.finished", turnId: "one", operationId: "unknown", result: {} },
+			{ type: "operation.finished", turnId: "one", operationId: "unknown",
+				result: { status: "denied", message: "无授权" } },
 			{ ...finished, turnId: "unstarted" },
 		];
 		for (const event of invalid) {
@@ -344,7 +344,8 @@ async function releaseAfterCrash(context: TestContext): Promise<void> {
 	const runner: string = `
 		import { SessionStore } from ${JSON.stringify(new URL("./store.ts", import.meta.url).href)};
 		const session = await new SessionStore(process.argv[1]).create({ executionRoot: process.argv[2] });
-		session.append({ type: "turn.started", turnId: "interrupted", prompt: "断点夹具" });
+		const start = ${JSON.stringify(modelStart("interrupted", "断点夹具"))};
+		session.append(start);
 		process.stdout.write(session.id + "\\n");
 		setInterval(() => {}, 1000);
 	`;
@@ -375,7 +376,7 @@ async function releaseAfterCrash(context: TestContext): Promise<void> {
 	const resumed: ISessionJournal = await store.open(workspace, id);
 	try {
 		assert.equal(resumed.readOnlyReason, undefined);
-		assert.equal(resumed.append({ type: "turn.started", turnId: "new", prompt: "恢复" }).seq, 3);
+		assert.equal(resumed.append(modelStart("new", "恢复")).seq, 3);
 	} finally {
 		await resumed.close();
 	}
@@ -444,19 +445,19 @@ async function restoreSessionPreferences(context: TestContext): Promise<void> {
 	}
 
 	try {
-		first.append({ type: "turn.started", turnId: "turn", prompt: "原始标题" });
+		first.append(modelStart("turn", "原始标题"));
 		assert.equal(first.append({
 			type: "session.preferences", preferences: { title: "跨平台标题", archived: true },
-		}).version, 3);
-		first.append({ type: "turn.finished", turnId: "turn", status: "cancelled", text: "已取消" });
-		assert.equal(first.events.at(-1)?.version, 3);
+		}).version, SESSION_FORMAT_VERSION);
+		first.append(modelFinish("turn", "已取消", "cancelled"));
+		assert.equal(first.events.at(-1)?.version, SESSION_FORMAT_VERSION);
 	} finally {
 		await first.close();
 	}
 
 	const firstRoot: ISessionJournal = await store.create(workspace);
 	try {
-		firstRoot.append({ type: "turn.started", turnId: "first", prompt: "同一个项目" });
+		firstRoot.append(modelStart("first", "同一个项目"));
 	} finally {
 		await firstRoot.close();
 	}
@@ -465,7 +466,7 @@ async function restoreSessionPreferences(context: TestContext): Promise<void> {
 	await mkdir(other.executionRoot);
 	const otherRoot: ISessionJournal = await store.create(other);
 	try {
-		otherRoot.append({ type: "turn.started", turnId: "second", prompt: "不同项目" });
+		otherRoot.append(modelStart("second", "不同项目"));
 	} finally {
 		await otherRoot.close();
 	}
@@ -497,10 +498,10 @@ async function restoreSessionPreferences(context: TestContext): Promise<void> {
 }
 
 /**
- * 在旧日志上按需升级并核对新版调用、尝试和操作的跨事件引用
+ * 核对当前格式下输入、尝试、工具与执行意图的完整配对
  * @param context 使用真实 JSONL 文件和独占写入句柄
  */
-async function resumeMixedVersions(context: TestContext): Promise<void> {
+async function verifyCallIdentity(context: TestContext): Promise<void> {
 	const { workspace, store }: IStoreFixture = await createFixture(context);
 	const writer: ISessionJournal = await store.create(workspace);
 	const finished: TSessionEventData = {
@@ -514,20 +515,20 @@ async function resumeMixedVersions(context: TestContext): Promise<void> {
 		],
 	};
 	try {
-		assert.equal(writer.events[0]?.version, 1);
-		writer.append({ type: "turn.started", turnId: "old", prompt: "旧记录" });
-		assert.equal(writer.append({
-			type: "turn.finished", turnId: "old", status: "failed", text: "暂停",
-			budget: { requests: 0, activeMs: 0, approvalWaitMs: 0 },
-		}).version, 2);
-		assert.equal(writer.append({ type: "session.preferences", preferences: { title: "混合版本" } }).version, 3);
-		assert.equal(writer.append({
-			type: "turn.started", turnId: "new", inputId: "same", prompt: "继续",
-		}).version, 4);
-		writer.append({ type: "operation.started", turnId: "new", operationId: "write", tool: "applyPatch",
-			call: { stepId: 1, attemptId: 2, index: 0, toolCallId: "patch" }, target: {} });
+		writer.append({ type: "session.preferences", preferences: { title: "配对校验" } });
+		writer.append({ ...modelStart("new", "继续"), inputId: "same" });
+		const call: ICallReference = { stepId: 1, attemptId: 2, index: 0, toolCallId: "patch" };
+		const operation: TSessionEventData = {
+			type: "operation.started", turnId: "new", operationId: "write", call,
+			target: { tool: "applyPatch", scope: "workspace", paths: ["file.txt"] },
+		};
+		assert.throws(writer.append.bind(writer, operation), /操作与工具条目身份不符/u);
+		writer.append({ type: "tool.started", turnId: "new", tool: "applyPatch", call, input: "{}", target: "file.txt" });
+		writer.append(operation);
 		const invalid: TSessionEventData[] = [
-			{ type: "turn.started", turnId: "copy", inputId: "same", prompt: "重复" },
+			{ ...modelStart("copy", "重复"), inputId: "same" },
+			{ ...operation, operationId: "duplicate" },
+			{ ...operation, operationId: "no-call", call: undefined },
 			{ ...finished, attempts: [] },
 			{ ...finished, budget: undefined, attempts: [{ stepId: 1, attemptId: 1, kind: "model", waitMs: 1 }] },
 			{ ...finished, attempts: [{ stepId: 1, attemptId: 2, kind: "model", waitMs: 2 }] },
@@ -537,7 +538,8 @@ async function resumeMixedVersions(context: TestContext): Promise<void> {
 		}
 
 		writer.append(finished);
-		writer.append({ type: "operation.finished", turnId: "new", operationId: "write", result: { status: "applied" } });
+		writer.append({ type: "operation.finished", turnId: "new", operationId: "write",
+			result: { status: "applied", applied: ["file.txt"], conflicts: [] } });
 	} finally {
 		await writer.close();
 	}
@@ -546,23 +548,23 @@ async function resumeMixedVersions(context: TestContext): Promise<void> {
 	try {
 		assert.equal(reopened.readOnlyReason, undefined);
 		assert.deepEqual(reopened.events, writer.events);
-		assert.equal(reopened.events.at(-1)?.version, 4);
-		assert.equal(recoverSession(reopened.events).turns[1]?.effects.get("write")?.call?.attemptId, 2);
+		assert.equal(reopened.events.at(-1)?.version, SESSION_FORMAT_VERSION);
+		assert.equal(recoverSession(reopened.events).turns[0]?.effects.get("write")?.call?.attemptId, 2);
 	} finally {
 		await reopened.close();
 	}
 }
 
 const gitAvailable: boolean = spawnSync("git", ["--version"], { stdio: "ignore", windowsHide: true }).status === 0;
-void test("SessionStore 从 v1 到 v4 混合恢复并拒绝重复输入及错配的 attemptId", resumeMixedVersions);
+void test("SessionStore 拒绝无工具来源的操作、重复输入及错配的 attemptId", verifyCallIdentity);
 void test("SessionStore 恢复完整消息和晚到的 job.finished，并隔离执行根", restoreSession);
-void test("SessionStore 隐藏只有 session.created 的旧会话，保留已开始的中断和失败会话", omitLegacyEmptySession);
+void test("SessionStore 隐藏只有 session.created 的空会话，保留已开始的中断和失败会话", omitEmptySession);
 void test("SessionStore 只有持有独占 IPC 的日志能备份并修复截断尾行", repairTruncatedTail);
-void test("SessionStore 发现损坏 JSONL 或较新版本时保留原日志并打开只读前缀", keepDamagedLog);
-void test("SessionStore 根据兼容的 session.created 身份只读打开未来版本", openFutureSession);
+void test("SessionStore 发现当前 JSONL 损坏时保留原日志并打开只读前缀", keepDamagedLog);
+void test("SessionStore 拒绝非当前版本的 JSONL，列表和最近项目忽略整份日志", rejectOtherFormats);
 void test("SessionStore 拒绝重复终态、无效操作引用和缺少 history 的成功轮次", rejectInvalidOrder);
 void test("SessionStore 在独立进程强退后释放 IPC 并接续下一条事件", releaseAfterCrash);
-void test("SessionStore 用 v3 日志恢复标题和归档并按执行根去重最近项目", restoreSessionPreferences);
+void test("SessionStore 用 JSONL 日志恢复标题和归档并按执行根去重最近项目", restoreSessionPreferences);
 void test("readSessionWorkspace 区分普通目录、Git 分支和链接 worktree", { skip: !gitAvailable }, identifyGitWorkspace);
 void test("findWorkspaceGit 忽略当前执行根及 PATH 的相对目录", locateGitOutsideWorkspace);
 
@@ -579,14 +581,14 @@ async function recoverToolBoundary(context: TestContext): Promise<void> {
 		const turnId: string = "one";
 		const call: ICallReference = { index: 0, attemptId: 1, stepId: 1, toolCallId: "patch-id" };
 		try {
-			writer.append({ type: "turn.started", turnId, prompt: "替换文件" });
+			writer.append(modelStart(turnId, "替换文件"));
 			assert.equal(writer.append({
 				type: "tool.started", turnId, tool: "applyPatch", call,
 				lead: "先更新正文", input: "请求更新", target: "fixture.txt",
-			}).version, 5);
+			}).version, SESSION_FORMAT_VERSION);
 			if (applied) {
 				writer.append({
-					type: "operation.started", turnId, call, tool: "applyPatch", operationId: "edit",
+					type: "operation.started", turnId, call, operationId: "edit",
 					target: { tool: "applyPatch", scope: "workspace", paths: [path] },
 				});
 				await writeFile(path, "用户现场");
@@ -616,6 +618,40 @@ async function recoverToolBoundary(context: TestContext): Promise<void> {
 	}
 }
 
+/**
+ * 补丁预检冲突时没有获准写入的目标，仍需保存失败收据并允许继续对话
+ * @param context 隔离会话目录和文件句柄
+ */
+async function recoverPatchConflict(context: TestContext): Promise<void> {
+	const { workspace, store }: IStoreFixture = await createFixture(context);
+	const writer: ISessionJournal = await store.create(workspace);
+	const turnId: string = "edit";
+	const call: ICallReference = { stepId: 1, attemptId: 1, index: 0, toolCallId: "patch" };
+	const result: TApplyPatchResult = {
+		status: "conflict", applied: [], conflicts: [{ path: "file.txt", message: "未找到原文" }],
+	};
+	try {
+		writer.append(modelStart(turnId, "更新文件"));
+		writer.append({ type: "tool.started", turnId, call, tool: "applyPatch", input: "{}", target: "file.txt" });
+		writer.append({ type: "operation.started", turnId, call, operationId: "check",
+			target: { tool: "applyPatch", scope: "workspace", paths: [] } });
+		writer.append({ type: "operation.finished", turnId, operationId: "check", result });
+		writer.append(modelFinish(turnId, "补丁冲突", "failed", [{ toolName: "applyPatch", toolCallId: "patch" }]));
+	} finally {
+		await writer.close();
+	}
+
+	const reopened: ISessionJournal = await store.open(workspace, writer.id);
+	try {
+		assert.deepEqual(reopened.events, writer.events);
+		const view: ConversationTimeline = new ConversationTimeline(reopened.events);
+		assert.partialDeepStrictEqual(view.items[1], { role: "tool", receipt: { state: "failed" } });
+		reopened.append(modelStart("retry", "重新读取文件"));
+	} finally {
+		await reopened.close();
+	}
+}
+
 /** 区分未确定与已确认的失败，并检查输入和输出的留存上限 */
 function boundToolReceipt(): void {
 	for (const status of ["denied", "cancelled", "spawn_failed", "timed_out", "unavailable", "not_found"] as const) {
@@ -635,4 +671,5 @@ function boundToolReceipt(): void {
 }
 
 void test("SessionStore v5 在派发前及写入后丢失收据时只恢复待核实的原工具行", recoverToolBoundary);
+void test("SessionStore 在 applyPatch 预检冲突时保存空目标与失败收据，重开后可以继续", recoverPatchConflict);
 void test("ConversationTimeline 区分失败状态、隐藏 stdin 并保留有界 Unicode 首尾", boundToolReceipt);

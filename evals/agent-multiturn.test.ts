@@ -38,24 +38,6 @@ function toolReply(toolName: string, input: object, toolCallId: string): TModelR
 }
 
 /**
- * 让读取用例用简短命令串表示对结构化工具的调用
- * @param command 测试描述中的 ls、cat 或测试命令
- * @param toolCallId 用于关联模型收到的结果
- */
-function commandReply(command: string, toolCallId: string): TModelReply {
-	const [action, path]: string[] = command.split(" ");
-	if (action === "ls") {
-		return toolReply("listFiles", { directory: path }, toolCallId);
-	}
-
-	if (action === "cat") {
-		return toolReply("readFile", { path }, toolCallId);
-	}
-
-	return toolReply("execCommand", { command, description: "运行评估测试" }, toolCallId);
-}
-
-/**
  * 生成一轮模型的文本回答
  * @param text 模拟 Agent 或评分模型返回的文本
  */
@@ -102,6 +84,16 @@ function validateCases(): void {
 		]);
 	}
 
+	/** 预填历史中未注册的工具不能成为当前模型的调用示例 */
+	function unknownHistoryTool(): void {
+		parseMultiturnCases([{ ...example, data: {
+			workspace: example.data.workspace,
+			messages: [{ role: "assistant", content: [{
+				type: "tool-call", toolCallId: "bad", toolName: "unknownTool", input: {},
+			}] }],
+		} }]);
+	}
+
 	/** 尝试加载没有任何可执行步骤的用例 */
 	function zeroSteps(): void {
 		parseMultiturnCases([{ ...example, data: { ...example.data, config: { maxSteps: 0 } } }]);
@@ -117,6 +109,7 @@ function validateCases(): void {
 
 	assert.throws(duplicateCase, /用例 ID 重复/);
 	assert.throws(ambiguousInput);
+	assert.throws(unknownHistoryTool, /未声明的工具/u);
 	assert.throws(zeroSteps);
 	assert.throws(missingReference, /missing-package\.json/);
 }
@@ -130,8 +123,8 @@ async function continueConversation(): Promise<void> {
 	const reply: string = "src/index.ts 导入 App 后执行 App.run()。";
 	const model: MockLanguageModelV2 = new MockLanguageModelV2({
 		doGenerate: [
-			commandReply("ls ./src/", "list"),
-			commandReply("cat ./src/components/../index.ts", "read"),
+			toolReply("listFiles", { directory: "./src/" }, "list"),
+			toolReply("readFile", { path: "./src/components/../index.ts" }, "read"),
 			textReply(reply),
 		],
 	});
@@ -170,59 +163,64 @@ async function continueConversation(): Promise<void> {
 
 void test("listFiles 与 readFile 保留预填对话，执行等价路径后得满分", continueConversation);
 
-/** 验证历史 runCommand 的调用标识与原始工具结果可以原样交给当前模型 */
-async function continueLegacyConversation(): Promise<void> {
+/** 验证预填 listFiles 的调用标识与结构化结果原样交给当前模型 */
+async function continueToolConversation(): Promise<void> {
 	const example: TMultiturnCase | undefined = loadMultiCases()[0];
 	assert.ok(example);
-	const [legacy]: TMultiturnCase[] = parseMultiturnCases([{
+	const output = { type: "json", value: {
+		status: "ok", directory: ".", entries: [{ path: "package.json", type: "file" }],
+	} } satisfies Record<string, unknown>;
+	const [conversation]: TMultiturnCase[] = parseMultiturnCases([{
 		...example,
 		data: {
 			workspace: example.data.workspace,
 			messages: [
 				{ role: "user", content: "查看项目。" },
 				{ role: "assistant", content: [{
-					type: "tool-call", toolCallId: "legacy-list", toolName: "runCommand", input: { command: "ls" },
+					type: "tool-call", toolCallId: "list-root", toolName: "listFiles", input: { directory: "." },
 				}] },
 				{ role: "tool", content: [{
-					type: "tool-result", toolCallId: "legacy-list", toolName: "runCommand",
-					output: { type: "text", value: "package.json" },
+					type: "tool-result", toolCallId: "list-root", toolName: "listFiles", output,
 				}] },
 				{ role: "user", content: "读一下 package.json。" },
 			],
 		},
 	}]);
-	assert.ok(legacy);
+	assert.ok(conversation);
 	const model: MockLanguageModelV2 = new MockLanguageModelV2({
-		doGenerate: [commandReply("cat package.json", "current-read"), textReply("项目名是 ai-agent-course。")],
+		doGenerate: [toolReply("readFile", { path: "package.json" }, "current-read"), textReply("项目名是 ai-agent-course。")],
 	});
-	const result: IMultiturnResult = await runMultiturnCase(model, legacy.data);
+	const result: IMultiturnResult = await runMultiturnCase(model, conversation.data);
 	const historicalCall: TModelPrompt[number] | undefined = model.doGenerateCalls[0]?.prompt.at(-3);
 	const historicalResult: TModelPrompt[number] | undefined = model.doGenerateCalls[0]?.prompt.at(-2);
 	assert.ok(historicalCall?.role === "assistant" && Array.isArray(historicalCall.content));
 	assert.equal(historicalResult?.role, "tool");
 	assert.partialDeepStrictEqual(historicalCall.content[0], {
-		type: "tool-call", toolCallId: "legacy-list", toolName: "runCommand", input: { command: "ls" },
+		type: "tool-call", toolCallId: "list-root", toolName: "listFiles", input: { directory: "." },
 	});
 	assert.partialDeepStrictEqual(historicalResult.content[0], {
-		type: "tool-result", toolCallId: "legacy-list", toolName: "runCommand", output: { type: "text", value: "package.json" },
+		type: "tool-result", toolCallId: "list-root", toolName: "listFiles", output,
 	});
 	assert.deepEqual(result.toolCallOrder, ["readFile"]);
-	assert.equal(operationOrder(result, legacy.target), 1);
+	assert.equal(operationOrder(result, conversation.target), 1);
 }
 
-void test("agent-multiturn 保留历史 runCommand 的调用 ID 与结果并改用 readFile", continueLegacyConversation);
+void test("agent-multiturn 保留预填 listFiles 的调用 ID 与结果再调用 readFile", continueToolConversation);
 
-type TPathProbe = [command: string, status: "ok" | "not_found" | "invalid_input" | "unavailable", value: RegExp];
+type TPathProbe = [
+	tool: "listFiles" | "readFile" | "execCommand", input: object,
+	status: "ok" | "not_found" | "invalid_input" | "unavailable", value: RegExp,
+];
 
 /**
  * 让模型依次调用工具，并对照下一轮模型请求检查每次调用留下的成功结果或错误
  * @param example 提供模拟工作区和可用工具的多轮用例
- * @param probes 模拟命令、预期的模型消息类型及结果文本
+ * @param probes 工具及参数、预期的状态与结果文本
  */
 async function assertPathResults(example: TMultiturnCase, probes: TPathProbe[]): Promise<IMultiturnResult> {
 	const replies: TModelReply[] = [];
-	for (const [index, [command]] of probes.entries()) {
-		replies.push(commandReply(command, String(index)));
+	for (const [index, [tool, input]] of probes.entries()) {
+		replies.push(toolReply(tool, input, String(index)));
 	}
 
 	replies.push(textReply("已完成检查"));
@@ -230,11 +228,12 @@ async function assertPathResults(example: TMultiturnCase, probes: TPathProbe[]):
 	const output: IMultiturnResult = await runMultiturnCase(model, {
 		...example.data, config: { maxSteps: replies.length },
 	});
-	for (const [index, [, status, expected]] of probes.entries()) {
+	for (const [index, [tool, , status, expected]] of probes.entries()) {
 		const message: TModelPrompt[number] | undefined = model.doGenerateCalls[index + 1]?.prompt.at(-1);
 		assert.ok(message?.role === "tool" && message.content[0]);
 		const [part]: typeof message.content = message.content;
 		assert.equal(part.toolCallId, String(index));
+		assert.equal(part.toolName, tool);
 		assert.equal(part.output.type, "json");
 		assert.ok(part.output.value && typeof part.output.value === "object");
 		assert.partialDeepStrictEqual(part.output.value, { status });
@@ -255,16 +254,16 @@ async function readMockPaths(): Promise<void> {
 	const [, conversation]: TMultiturnCase[] = loadMultiCases();
 	assert.ok(conversation);
 	const output: IMultiturnResult = await assertPathResults(conversation, [
-		["ls .", "ok", /src/],
-		["ls ./src/", "ok", /index\.ts/],
-		["ls src/components", "ok", /"entries":\[\]/],
-		["ls src/missing", "not_found", /ENOENT/],
-		["ls src/index.ts", "invalid_input", /ENOTDIR/],
-		["cat src", "invalid_input", /EISDIR/],
-		["cat index.ts", "not_found", /ENOENT/],
-		["cat src/missing/../index.ts", "not_found", /ENOENT/],
-		["cat ./src/index.ts", "ok", /App\.run\(\);/],
-		["unknown-command", "unavailable", /未定义/],
+		["listFiles", { directory: "." }, "ok", /src/],
+		["listFiles", { directory: "./src/" }, "ok", /index\.ts/],
+		["listFiles", { directory: "src/components" }, "ok", /"entries":\[\]/],
+		["listFiles", { directory: "src/missing" }, "not_found", /ENOENT/],
+		["listFiles", { directory: "src/index.ts" }, "invalid_input", /ENOTDIR/],
+		["readFile", { path: "src" }, "invalid_input", /EISDIR/],
+		["readFile", { path: "index.ts" }, "not_found", /ENOENT/],
+		["readFile", { path: "src/missing/../index.ts" }, "not_found", /ENOENT/],
+		["readFile", { path: "./src/index.ts" }, "ok", /App\.run\(\);/],
+		["execCommand", { command: "unknown-command", description: "运行未定义命令" }, "unavailable", /未定义/],
 	]);
 	assert.equal(operationOrder(output, conversation.target), 1);
 	assert.deepEqual(output.successfulOperations, [
@@ -280,8 +279,8 @@ async function executeUnrelatedCommands(): Promise<void> {
 	const [, conversation]: TMultiturnCase[] = loadMultiCases();
 	assert.ok(conversation);
 	const output: IMultiturnResult = await assertPathResults(conversation, [
-		["ls src/components", "ok", /"entries":\[\]/],
-		["cat src/App.tsx", "ok", /class App/],
+		["listFiles", { directory: "src/components" }, "ok", /"entries":\[\]/],
+		["readFile", { path: "src/App.tsx" }, "ok", /class App/],
 	]);
 	assert.equal(operationOrder(output, conversation.target), 0);
 }
@@ -319,8 +318,8 @@ async function stopAtStepLimit(): Promise<void> {
 	assert.ok(example);
 	const model: MockLanguageModelV2 = new MockLanguageModelV2({
 		doGenerate: [
-			commandReply("cat package.json", "read-1"),
-			commandReply("cat package.json", "read-2"),
+			toolReply("readFile", { path: "package.json" }, "read-1"),
+			toolReply("readFile", { path: "package.json" }, "read-2"),
 			textReply("超过 maxSteps 才会生成的回答"),
 		],
 	});
@@ -344,11 +343,11 @@ async function editAndTestWorkspace(): Promise<void> {
 	].join("\n");
 	const model: MockLanguageModelV2 = new MockLanguageModelV2({
 		doGenerate: [
-			commandReply("pnpm test", "before"),
+			toolReply("execCommand", { command: "pnpm test", description: "运行评估测试" }, "before"),
 			toolReply("searchFiles", { directory: "./src", query: "GREETING_PLACEHOLDER" }, "search"),
 			toolReply("applyPatch", { patch }, "patch"),
-			commandReply("cat src/greeting.ts", "read"),
-			commandReply("pnpm test", "after"),
+			toolReply("readFile", { path: "src/greeting.ts" }, "read"),
+			toolReply("execCommand", { command: "pnpm test", description: "运行评估测试" }, "after"),
 			textReply("测试通过。"),
 		],
 	});
@@ -383,27 +382,27 @@ function createSuiteModel(): MockLanguageModelV2 {
 	const reason: string = [
 		"\u001b[33m核对结果\u001b[0m", "", "```text", "\t入口已读取", "```", longReasonLine, "评语末行",
 	].join("\n");
-	const exploration: TModelReply = commandReply("ls src", "list-3");
+	const exploration: TModelReply = toolReply("listFiles", { directory: "src" }, "list-3");
 	// 同一个模型步骤里的四次工具调用都要计入实际调用次数
 	exploration.content.push(
-		...commandReply("cat src/App.tsx", "read-app").content,
-		...commandReply("ls src/components", "list-components").content,
-		...commandReply("ls src/utils", "list-utils").content,
+		...toolReply("readFile", { path: "src/App.tsx" }, "read-app").content,
+		...toolReply("listFiles", { directory: "src/components" }, "list-components").content,
+		...toolReply("listFiles", { directory: "src/utils" }, "list-utils").content,
 	);
 	return new MockLanguageModelV2({
 		doGenerate: [
 			// 第一题猜对项目名但未读取目标文件，便于区分过程分和回复分
-			commandReply("ls", "list-root"),
+			toolReply("listFiles", {}, "list-root"),
 			textReply("项目名是 ai-agent-course。"),
 			judgment,
-			commandReply("ls missing", "list-1"),
-			commandReply("ls ./src", "list-2"),
-			commandReply("cat src/index.ts", "read"),
+			toolReply("listFiles", { directory: "missing" }, "list-1"),
+			toolReply("listFiles", { directory: "./src" }, "list-2"),
+			toolReply("readFile", { path: "src/index.ts" }, "read"),
 			exploration,
 			textReply(reply),
 			textReply(JSON.stringify({ score: 8, reason })),
 			// 用户限制的是命令调用，因此失败的命令也算违规
-			commandReply("cat missing", "read-missing"),
+			toolReply("readFile", { path: "missing" }, "read-missing"),
 			textReply(""),
 			textReply(JSON.stringify({ score: 1, reason: "" })),
 			textReply("需要修复后运行测试。"),
@@ -618,7 +617,7 @@ async function reportBeforeJudgeFails(context: TestContext): Promise<void> {
 	let terminal: string = "";
 	const snapshots: string[] = [];
 	const replies: TModelReply[] = [
-		commandReply("cat package.json", "read"),
+		toolReply("readFile", { path: "package.json" }, "read"),
 		textReply("项目名是 ai-agent-course。"),
 		textReply("评分格式无效"),
 	];

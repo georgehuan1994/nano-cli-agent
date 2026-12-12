@@ -19,7 +19,6 @@ const reasoningEffortSchema: z.ZodEnum<{
 	readonly [TEffort in TReasoningEffort]: TEffort;
 }> = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export const settingsLabel: z.ZodString = z.string().trim().min(1).regex(/^[^\p{Cc}]+$/u);
-export const credentialVariablePattern: RegExp = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const credentialReferencePattern: RegExp = /^\$\{(?<name>[A-Za-z_][A-Za-z0-9_]*)\}$/u;
 const windowDimension: z.ZodNumber = z.int().min(1).max(MAX_TERMINAL_WINDOW_DIMENSION);
 const windowFields = { columns: windowDimension, rows: windowDimension } satisfies z.ZodRawShape;
@@ -56,7 +55,7 @@ const workspaceFields = { defaultProfile: settingsLabel.optional() } satisfies z
 export const workspaceSettings: z.ZodObject<typeof workspaceFields, z.core.$strict> = z.strictObject(workspaceFields);
 const userFields = {
 	...workspaceFields,
-	schemaVersion: z.literal(SETTINGS_SCHEMA_VERSION).optional(),
+	schemaVersion: z.literal(SETTINGS_SCHEMA_VERSION),
 	providers: z.record(settingsLabel, z.unknown()).optional(),
 	webSearch: z.boolean().optional(),
 	window: terminalWindow.optional(),
@@ -127,6 +126,29 @@ export function invalidSettingsField(error: z.ZodError): string {
 }
 
 /**
+ * 用同一套字段诊断校验运行时读取或安装时即将发布的设置
+ * @param content 设置文件原文
+ * @param path 诊断所用的设置路径
+ * @param schema 读取方要求校验的字段
+ * @param onRead 解析后、字段校验前调用的凭据登记函数
+ */
+export function parseSettingsText<TData>(
+	content: string, path: string, schema: z.ZodType<TData>, onRead?: (value: unknown) => void,
+): ISettingsFile<TData> {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(content.replace(/^\uFEFF/u, ""));
+	} catch {
+		return { path, error: `配置文件 ${path} 不是有效的 JSON。` };
+	}
+
+	onRead?.(raw);
+	const parsed: z.ZodSafeParseResult<TData> = schema.safeParse(raw);
+	return parsed.success ? { path, data: parsed.data } :
+			{ path, error: `配置文件 ${path} 的${invalidSettingsField(parsed.error)}无效。` };
+}
+
+/**
  * 读取 JSON 设置，文件缺失时保留路径供初始化
  * @param path 要读取的设置文件位置
  * @param schema 对应设置文件的结构
@@ -146,17 +168,7 @@ export async function readSettingsFile<TData>(
 		return { path, error: `无法读取配置文件 ${path}。` };
 	}
 
-	let raw: unknown;
-	try {
-		raw = JSON.parse(content.replace(/^\uFEFF/u, ""));
-	} catch {
-		return { path, error: `配置文件 ${path} 不是有效的 JSON。` };
-	}
-
-	onRead?.(raw);
-	const parsed: z.ZodSafeParseResult<TData> = schema.safeParse(raw);
-	return parsed.success ? { path, data: parsed.data } :
-			{ path, error: `配置文件 ${path} 的${invalidSettingsField(parsed.error)}无效。` };
+	return parseSettingsText(content, path, schema, onRead);
 }
 
 /**
@@ -217,7 +229,7 @@ export function resolveSettingsCredential(apiKey: string | undefined, env: NodeJ
 }
 
 /**
- * 序列化同一个用户文件上的界面保存及安装迁移
+ * 序列化同一个用户文件上的界面保存及安装初始化
  * @param path 用户级配置文件位置
  * @param write 取得锁后对实际文件执行的写入事务
  */
@@ -283,9 +295,8 @@ export async function updateUserSettings(path: string, update: (settings: TUserS
 			throw new Error(current.error);
 		}
 
-		const data: TUserSettings = current.data ?? {};
+		const data: TUserSettings = current.data ?? { schemaVersion: SETTINGS_SCHEMA_VERSION };
 		update(data);
-		data.schemaVersion = SETTINGS_SCHEMA_VERSION;
 		await writeSettingsAtomically(target, `${JSON.stringify(data, undefined, "\t")}\n`, current.data === undefined);
 	}
 

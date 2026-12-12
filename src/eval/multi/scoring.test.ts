@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import { MockLanguageModelV2 } from "ai/test";
 
+import type { TEvalToolName } from "../single/tools.js";
 import type { TMultiturnInput, TMultiturnTarget } from "./cases.js";
 import type { IMultiturnResult } from "./executor.js";
 import {
@@ -20,6 +21,9 @@ import type { IWorkspaceOperation } from "./workspace.js";
 const listSource: IWorkspaceOperation = { kind: "list", path: "src" };
 const readEntry: IWorkspaceOperation = { kind: "read", path: "src/index.ts" };
 const listRoot: IWorkspaceOperation = { kind: "list", path: "." };
+const operationTools: Record<IWorkspaceOperation["kind"], TEvalToolName> = {
+	list: "listFiles", read: "readFile", search: "searchFiles", patch: "applyPatch", test: "execCommand",
+};
 
 const target: TMultiturnTarget = {
 	originalTask: "列出 src 目录并读取入口文件",
@@ -36,10 +40,15 @@ const target: TMultiturnTarget = {
  * @param operations 模拟器实际成功执行的操作序列
  */
 function resultWithOperations(operations: IWorkspaceOperation[]): IMultiturnResult {
+	const toolCallOrder: string[] = [];
+	for (const operation of operations) {
+		toolCallOrder.push(operationTools[operation.kind]);
+	}
+
 	return {
 		successfulOperations: operations,
-		toolCallOrder: Array<string>(operations.length).fill("runCommand"),
-		toolsUsed: operations.length > 0 ? ["runCommand"] : [],
+		toolCallOrder,
+		toolsUsed: [...new Set(toolCallOrder)],
 		text: "入口 index.ts 会执行 App.run()",
 		steps: [],
 	};
@@ -93,7 +102,7 @@ void test("toolCallEfficiency 区分调用效率与任务完成度，并覆盖�
 /** 验证任意一步调用禁用工具都会扣分 */
 function testForbiddenTools(): void {
 	const output: IMultiturnResult = resultWithOperations([listSource, readEntry]);
-	const restricted: TMultiturnTarget = { ...target, forbiddenTools: ["runCommand"] };
+	const restricted: TMultiturnTarget = { ...target, forbiddenTools: ["readFile"] };
 	assert.equal(toolsAvoided(output, restricted), 0);
 	assert.equal(toolsAvoided(resultWithOperations([]), restricted), 1);
 	assert.equal(toolsAvoided(output, { ...target, forbiddenTools: [] }), 1);
@@ -104,8 +113,8 @@ void test("toolsAvoided 检查全部步骤中的禁用工具并支持空列表",
 /** 验证每个命中的禁用工具只报告一次 */
 function testForbiddenToolNames(): void {
 	const output: IMultiturnResult = resultWithOperations([listRoot, listSource, readEntry]);
-	const rules: TMultiturnTarget = { ...target, forbiddenTools: ["runCommand", "runCommand"] };
-	assert.deepEqual(getForbiddenToolsUsed(output, rules), ["runCommand"]);
+	const rules: TMultiturnTarget = { ...target, forbiddenTools: ["listFiles", "listFiles", "readFile"] };
+	assert.deepEqual(getForbiddenToolsUsed(output, rules), ["listFiles", "readFile"]);
 	assert.deepEqual(getForbiddenToolsUsed(output, { ...target, forbiddenTools: [] }), []);
 }
 
@@ -135,16 +144,18 @@ async function testJudgeScore(): Promise<void> {
 		{ role: "user", content: target.originalTask },
 	] };
 	const output: IMultiturnResult = resultWithOperations([readEntry]);
-	output.toolCallOrder.unshift("runCommand");
+	output.toolCallOrder.unshift("readFile");
 	output.steps.push({
 		text: "",
 		toolCalls: [
-			{ toolName: "runCommand", toolCallId: "absent", args: { command: "cat missing.ts" } },
-			{ toolName: "runCommand", toolCallId: "entry", args: { command: "cat src/index.ts" } },
+			{ toolName: "readFile", toolCallId: "absent", args: { path: "missing.ts" } },
+			{ toolName: "readFile", toolCallId: "entry", args: { path: "src/index.ts" } },
 		],
 		toolResults: [
-			{ toolName: "runCommand", toolCallId: "entry", result: "App.run();" },
-			{ toolName: "runCommand", toolCallId: "absent", error: "ENOENT: missing.ts" },
+			{ toolName: "readFile", toolCallId: "entry", result: {
+				status: "ok", path: "src/index.ts", lines: [{ line: 1, text: "App.run();" }],
+			} },
+			{ toolName: "readFile", toolCallId: "absent", error: "ENOENT: missing.ts" },
 		],
 	});
 	assert.equal(await outputQuality(model, output, target, input), 0.8);

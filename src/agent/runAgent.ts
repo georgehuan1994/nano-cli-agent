@@ -17,7 +17,7 @@ import type { ExecutionSession } from "./execution/session.js";
 import { ModelRequests } from "./modelRequests.js";
 import { readModelStep } from "./modelStep.js";
 import type { TPlanOutcome } from "./sessions/plan.js";
-import { deepSeekReasoningOrigin, filterCompatibleMessages, tagDeepSeekReasoning } from "./system/filterMessages.js";
+import { deepSeekReasoningOrigin, tagDeepSeekReasoning } from "./system/filterMessages.js";
 import type { IProjectInstructions } from "./system/projectInstructions.js";
 import { buildInteractiveSystemPrompt, CODE_CHANGE_PROMPT, CODE_EXPLORATION_PROMPT } from "./system/prompt.js";
 import { toolGuidance, toolOutcome } from "./tools/catalog.js";
@@ -197,18 +197,6 @@ function addTokens(previous: number | undefined, current: number | undefined): n
 	return current === undefined ? previous : (previous ?? 0) + current;
 }
 
-type TMessageTurnArguments = [messages: ModelMessage[], options: IRunOptions];
-type TSessionTurnArguments = [session: SessionHistory, prompt: string, options: IRunOptions];
-type TTurnArguments = TMessageTurnArguments | TSessionTurnArguments;
-
-/**
- * 区分传入已有会话和直接传入消息数组的调用，不判断会话是否已有历史
- * @param args 本轮输入和运行选项
- */
-function usesSession(args: TTurnArguments): args is TSessionTurnArguments {
-	return args[0] instanceof SessionHistory;
-}
-
 /** 流错误由消费 fullStream 的调用方处理 */
 function handleStreamError(): void {}
 
@@ -216,27 +204,15 @@ function handleStreamError(): void {}
  * 完成一条用户请求，有工具结果就带着它再问模型，直到拿到最终答复
  * 一轮可以包含多个模型步骤，只有整轮成功才把原始消息和摘要写回会话
  * @param config OpenAI 配置
- * @param args 会话与本轮输入或独立消息数组，以及流式回调与取消信号
+ * @param session 持有已提交消息和摘要的会话
+ * @param input 本轮用户输入及已确认的上下文
+ * @param options 本轮工具、预算和流式回调
  * @returns 最终答复及本轮用量，或可直接展示的网关失败
  */
 export async function runAgentOutcome(
-	config: IOpenAIConfig,
-	...args: TTurnArguments
+	config: IOpenAIConfig, session: SessionHistory, input: string, options: IRunOptions,
 ): Promise<TRunOutcome> {
-	let turn: HistoryTurn;
-	let options: IRunOptions;
-
-	// 有会话时直接在原会话上开启本轮；传入消息数组时则创建临时会话
-	if (usesSession(args)) {
-		const [session, prompt, runOptions]: TSessionTurnArguments = args;
-		turn = session.begin(prompt);
-		options = runOptions;
-	} else {
-		const [messages, runOptions]: TMessageTurnArguments = args;
-		turn = new SessionHistory().begin(filterCompatibleMessages(messages));
-		options = runOptions;
-	}
-
+	const turn: HistoryTurn = session.begin(input);
 	const { abortSignal: callerSignal, budget }: IRunOptions = options;
 	const turnLifetime: AbortController = new AbortController();
 	const signals: AbortSignal[] = [turnLifetime.signal];
@@ -422,12 +398,16 @@ export async function runAgentOutcome(
 }
 
 /**
- * 保留给需要直接获取成功结果或异常的调用者使用的接口
+ * 在网关失败时抛出已脱敏的异常
  * @param config 已校验的网关和模型配置
- * @param args 会话、输入及流式回调
+ * @param session 持有已提交消息和摘要的会话
+ * @param input 本轮用户输入及已确认的上下文
+ * @param options 本轮工具、预算和流式回调
  */
-export async function runAgent(config: IOpenAIConfig, ...args: TTurnArguments): Promise<IRunResult> {
-	const outcome: TRunOutcome = await runAgentOutcome(config, ...args);
+export async function runAgent(
+	config: IOpenAIConfig, session: SessionHistory, input: string, options: IRunOptions,
+): Promise<IRunResult> {
+	const outcome: TRunOutcome = await runAgentOutcome(config, session, input, options);
 	if ("gatewayFailure" in outcome) {
 		throw new Error(outcome.gatewayFailure);
 	}
