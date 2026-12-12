@@ -706,3 +706,128 @@ void test("/settings 保存有效独立窗口尺寸，拒绝无效输入并恢�
 void test("TerminalController 启动即读取 Git branch，并在 /new 后刷新分支和分离 HEAD", {
 	skip: !gitAvailable,
 }, refreshWelcomeRevision);
+
+/**
+ * 观察一次进程结算后原命令行的变更，避免将进程退出竞态当作渲染时序
+ * @param controller 正在监听后台作业的真实会话
+ * @param row 启动时已占据的消息位置
+ * @param code 预期退出码
+ */
+async function waitForExitRow(controller: TerminalController, row: number, code: number): Promise<void> {
+	const signal: AbortSignal = AbortSignal.timeout(3_000);
+	for (;;) {
+		const item: ITerminalState["messages"][number] | undefined = controller.snapshot().messages[row];
+		assert.ok(item?.role === "tool");
+		if (item.exitCode === code) {
+			assert.equal(item.status, code === 0 ? "通过" : "失败");
+			return;
+		}
+
+		await delay(5, undefined, { signal });
+	}
+}
+
+/**
+ * 两次模型调用复用同一 toolCallId，作业逆序结算，第一条跨轮延迟到达
+ * @param context 仅当前用例替换网关
+ */
+async function reverseSettlements(context: TestContext): Promise<void> {
+	const directory: string = realpathSync(mkdtempSync(join(tmpdir(), "nano-reverse-")));
+	const store: SessionStore = new SessionStore(join(directory, "state"));
+	const first: IDeferred<TBackendExit> = deferred();
+	const second: IDeferred<TBackendExit> = deferred();
+	const next: IDeferred<Response> = deferred();
+	const entered: IDeferred<void> = deferred();
+	const requests: string[] = [];
+	const launches: string[] = [];
+	/**
+	 * 由用例分别控制两个命令退出，不启动真实子进程
+	 * @param request 调度器实际发给后端的启动参数
+	 */
+	function start(request: ILaunchRequest): Promise<TBackendStart> {
+		assert.equal(request.action.kind, "command");
+		launches.push(request.action.command);
+		const exited: Promise<TBackendExit> = launches.length === 1 ? first.promise : second.promise;
+		return Promise.resolve({ status: "started", process: { exited, writeStdin: done, closeStdin: done, stop: done } });
+	}
+
+	/**
+	 * 前两步分别启动作业，第二轮等待第一条作业退出
+	 * @param input 网关请求
+	 * @param init 已序列化的模型输入
+	 */
+	function mockGateway(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+		assert.ok(typeof init?.body === "string", input instanceof Request ? input.url : String(input));
+		requests.push(init.body);
+		if (requests.length <= 2) {
+			const command: string = requests.length === 1 ? "slow-check" : "fast-check";
+			return Promise.resolve(streamCompletion({ tool_calls: [{
+				index: 0, id: "reused", type: "function", function: {
+					name: "execCommand", arguments: JSON.stringify({ command, description: command, yieldTimeMs: 0 }),
+				},
+			}] }, "tool_calls"));
+		}
+
+		if (requests.length === 4) {
+			entered.resolve();
+			return next.promise;
+		}
+
+		return Promise.resolve(streamCompletion({ content: "结束本轮" }, "stop"));
+	}
+
+	context.mock.method(globalThis, "fetch", mockGateway);
+	const backend: IExecutionBackend = { ...createBackend([]), commands: { start } };
+	const app: TerminalController = new TerminalController(config, directory, "workspace", backend, store);
+	const resumed: TerminalController = new TerminalController(config, directory, "workspace", backend, store);
+	try {
+		await app.submit("并行运行两条独立命令");
+		assert.deepEqual(launches, ["slow-check", "fast-check"]);
+		const initial: ITerminalState = app.snapshot();
+		assert.equal(initial.messages.length, 4);
+		assert.partialDeepStrictEqual(initial.messages[1], { status: "已启动", target: "slow-check" });
+		assert.partialDeepStrictEqual(initial.messages[2], { status: "已启动", target: "fast-check" });
+		second.resolve({ status: "exited", exitCode: 0 });
+		await waitForExitRow(app, 2, 0);
+		assert.equal(app.snapshot().messages[1], initial.messages[1]);
+		assert.equal(requests.length, 3);
+
+		const turn: Promise<void> = app.submit("第二轮只看状态");
+		await Promise.race([entered.promise, turn]);
+		assert.equal(requests.length, 4);
+		const before: ITerminalState = app.snapshot();
+		assert.equal(before.messages.length, 5);
+		first.resolve({ status: "exited", exitCode: 7 });
+		await waitForExitRow(app, 1, 7);
+		assert.equal(app.snapshot().messages[2], before.messages[2]);
+		assert.equal(app.snapshot().messages[4], before.messages[4]);
+		assert.equal(requests.length, 4);
+		next.resolve(streamCompletion({ content: "本轮已收到快任务" }, "stop"));
+		await turn;
+		const completed: ITerminalState = app.snapshot();
+		const id: string | undefined = completed.sessionId;
+		assert.ok(id !== undefined);
+		assert.equal(completed.messages.length, 6);
+		await app.close();
+		await resumed.initialize({ id });
+		assert.deepEqual(resumed.snapshot().messages, completed.messages);
+		assert.equal(requests.length, 4);
+
+		await resumed.submit("检查晚到的结果");
+		await resumed.submit("继续");
+		assert.equal(requests.length, 6);
+		assert.match(requests[3] ?? "", /Background jobs have settled[^]*?fast-check/u);
+		assert.match(requests[4] ?? "", /Background jobs have settled[^]*?slow-check[^]*?exitCode\\?":7/u);
+		assert.doesNotMatch(requests[5] ?? "", /Background jobs have settled/u);
+		assert.equal(launches.length, 2);
+	} finally {
+		first.resolve({ status: "exited", exitCode: 7 });
+		second.resolve({ status: "exited", exitCode: 0 });
+		next.resolve(streamCompletion({ content: "结束" }, "stop"));
+		await app.close();
+		await resumed.close();
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+void test("TerminalController 跨轮逆序结算时只更新对应命令行，resume 后一次通知非零退出", reverseSettlements);

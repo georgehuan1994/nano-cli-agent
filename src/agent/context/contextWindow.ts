@@ -11,6 +11,7 @@ import type { GptEncoding } from "gpt-tokenizer/GptEncoding";
 import { DEFAULT_ENCODING, type EncodingName, modelToEncodingMap } from "gpt-tokenizer/mapping";
 
 import type { IOpenAIConfig } from "../../types.js";
+import { diagnosticIndex } from "../execution/output.js";
 import type { ModelRequests } from "../modelRequests.js";
 import { deepSeekReasoningOrigin, filterCompatibleMessages, portableModelMessage } from "../system/filterMessages.js";
 import { INTERACTIVE_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT } from "../system/prompt.js";
@@ -18,8 +19,22 @@ import type { HistoryTurn, IHistoryCheckpoint, IHistoryEntry, IHistoryItem } fro
 
 const TEXT_OPTIONS: { disallowedSpecial: Set<string> } = { disallowedSpecial: new Set() };
 const LARGE_TOOL_TEXT: number = 32_000;
+/** 同一批次的工具反馈按条均分 UTF-8 字节预算，保留调用配对的协议开销另计 */
+const TOOL_BATCH_BYTES: number = 32 * 1024;
+/** 命令以短反馈为主，完整日志按游标续读 */
+const JOB_PAGE_BYTES: number = 8 * 1024;
 const projectedTools: WeakMap<IHistoryEntry, IHistoryEntry> = new WeakMap();
+const archivedTools: WeakMap<IHistoryEntry, IHistoryEntry> = new WeakMap();
 const portableEntries: WeakMap<IHistoryEntry, IHistoryEntry> = new WeakMap();
+
+interface ILookupPosition {
+	/** 匹配到首条错误在原始文本中的 UTF-16 下标，未命中为负数 */
+	readonly match: number;
+	/** 适用于历史工具的 Unicode 码点偏移及采集状态 */
+	readonly reference: string;
+}
+
+const lookupPositions: WeakMap<IHistoryItem, ILookupPosition> = new WeakMap();
 
 interface IEncodingModule {
 	/** 库中所选编码预先绑定的方法与词表 */
@@ -118,11 +133,54 @@ export async function checkInputFits(
 }
 
 /**
+ * 在同一份归档上复用首次定位的错误，避免每个模型步骤反复扫描大日志
+ * @param item 原始档案条目
+ */
+function lookupPosition(item: IHistoryItem): ILookupPosition {
+	const existing: ILookupPosition | undefined = lookupPositions.get(item);
+	if (existing !== undefined) {
+		return existing;
+	}
+
+	// 历史工具按码点分页，避免在超长日志前缀上分配完整的字符数组
+	const match: number = diagnosticIndex(item.text);
+	let offset: number = 0;
+	for (let index: number = 0; index < match; offset++) {
+		index += (item.text.codePointAt(index) ?? 0) > 0xffff ? 2 : 1;
+	}
+
+	const reference: string = `id=${item.id} offset=${String(offset)}${item.truncated ? "，采集上限后原文不可用" : ""}`;
+	const position: ILookupPosition = { match, reference };
+	lookupPositions.set(item, position);
+	return position;
+}
+
+/**
  * 将摘要包装成一条带标记的 assistant 消息，供主模型当作历史资料阅读
  * @param summary 已完成的滚动摘要
+ * @param covered 摘要覆盖的历史消息组
  */
-function summaryMessage(summary: string): ModelMessage {
-	return { role: "assistant", content: `[历史会话摘要]\n${summary}` };
+function summaryMessage(summary: string, covered: readonly IHistoryEntry[]): ModelMessage {
+	const refs: string[] = [];
+	// 摘要模型可能遗漏 ID，另带最近几条错误和大型工具结果的回查位置
+	for (let index: number = covered.length - 1; index >= 0 && refs.length < 4; index--) {
+		for (const item of covered[index]?.items ?? []) {
+			if (item.role !== "tool" || item.toolName === "readHistoryItem" || item.toolName === "searchHistory") {
+				continue;
+			}
+
+			const { match, reference }: ILookupPosition = lookupPosition(item);
+			if (item.status === "error" || item.text.length >= LARGE_TOOL_TEXT || match >= 0) {
+				refs.push(reference);
+				if (refs.length >= 4) {
+					break;
+				}
+			}
+		}
+	}
+
+	const sources: string = refs.length === 0 ? "" : `\nreadHistoryItem: ${refs.join(", ")}`;
+	return { role: "assistant", content: `[历史会话摘要]\n${summary}${sources}` };
 }
 
 /**
@@ -153,8 +211,14 @@ function* splitText(text: string, size: number): Generator<string> {
  * @param limit 预览最多包含的码点数
  */
 function excerptOf(item: IHistoryItem, limit: number): string {
-	const excerpt: string = Array.from(item.text.slice(0, 2 * limit)).slice(0, limit).join("");
-	return `${excerpt}… [历史条目 ${item.id}，用 readHistoryItem 分页读取]`;
+	const { match, reference }: ILookupPosition = lookupPosition(item);
+	const inMiddle: boolean = match >= limit / 3 && match < item.text.length - limit / 3;
+	const piece: number = Math.floor(limit / (inMiddle ? 3 : 2));
+	const head: string = Array.from(item.text.slice(0, 2 * piece)).slice(0, piece).join("");
+	const tail: string = Array.from(item.text.slice(-2 * piece)).slice(-piece).join("");
+	const error: string = match < head.length || match >= item.text.length - tail.length ? ""
+		: Array.from(item.text.slice(match, match + piece * 2)).slice(0, piece).join("") + " … ";
+	return `${head} … ${error}${tail} [readHistoryItem ${reference}]`;
 }
 
 /**
@@ -180,12 +244,138 @@ function shortenPage(part: ToolResultPart, limit: number): ToolResultPart {
 }
 
 /**
+ * 将历史搜索压缩为仍能继续翻页的索引，避免反馈指向历史搜索本身
+ * @param part 原始搜索结果
+ * @param bytes 该条工具结果分得的序列化字节预算
+ */
+function shortenIndex(part: ToolResultPart, bytes: number): ToolResultPart {
+	const page: ToolResultPart["output"]["value"] = part.output.value;
+	if (part.output.type !== "json" || !(page instanceof Object) || Array.isArray(page) ||
+		!Array.isArray(page["items"])) {
+		return part;
+	}
+
+	const items: typeof page.items = [...page["items"]];
+	while (items.length > 0) {
+		const last: typeof items[number] | undefined = items.at(-1);
+		if (!(last instanceof Object) || Array.isArray(last) || typeof last["id"] !== "string") {
+			break;
+		}
+
+		const nextCursor: string | undefined = items.length < page["items"].length ? last["id"]
+			: typeof page["nextCursor"] === "string" ? page["nextCursor"] : undefined;
+		const output: ToolResultPart["output"] = {
+			type: "json", value: { items, ...(nextCursor === undefined ? {} : { nextCursor }) },
+		};
+		if (Buffer.byteLength(JSON.stringify(output)) <= bytes) {
+			return { ...part, output };
+		}
+
+		if (items.length === 1) {
+			return { ...part, output: { type: "json", value: {
+				items: [{ id: last["id"], offset: last["offset"] ?? 0 }],
+				...(nextCursor === undefined ? {} : { nextCursor }),
+			} } };
+		}
+
+		items.pop();
+	}
+
+	return part;
+}
+
+/**
+ * 按作业状态或失败分类给出下一步建议，历史原文保持不变
+ * @param status 工具实际返回的业务状态
+ * @param code 进程确认的退出码
+ */
+function actionHint(status: unknown, code: unknown): string | undefined {
+	switch (status) {
+		case "running":
+		case "stopping":
+			return "Wait before dependent actions. Use writeStdin with sessionId, cursor=output.nextCursor, " +
+				"waitForExit=true.";
+		case "exited":
+			return code === 0 ? undefined : "Inspect the error and verify the cause before retrying.";
+		case "denied":
+		case "unavailable":
+			return "Do not repeat this operation. Use an available alternative or report the blocker.";
+		case "not_found":
+		case "invalid_input":
+		case "conflict":
+			return "Check the target, current state and arguments before retrying.";
+		case "timed_out":
+		case "spawn_failed":
+			return "Check the launch environment and diagnostics before retrying.";
+	}
+
+	return undefined;
+}
+
+/**
+ * 对有结构的作业和文件保留路径、范围、退出状态和分页位置，缩小正文时给出回查入口
+ * @param part 工具实际返回的结果
+ * @param item 传入档案中的原始工具记录
+ * @param actionable 当前轮次的结果才带操作建议，避免旧任务指引新一轮
+ * @param limit 需要压缩时最多保留的正文码点数
+ */
+function feedback(part: ToolResultPart, item: IHistoryItem, actionable: boolean, limit?: number): ToolResultPart {
+	const value: ToolResultPart["output"]["value"] = part.output.value;
+	if (part.output.type === "json" && value instanceof Object && !Array.isArray(value)) {
+		const nextAction: string | undefined = actionable ? actionHint(value["status"], value["exitCode"]) : undefined;
+		const hint: Record<string, string> = nextAction === undefined ? {} : { nextAction };
+		if (limit === undefined) {
+			return nextAction === undefined ? part : { ...part, output: { type: "json", value: { ...value, ...hint } } };
+		}
+
+		const output: typeof value[string] | undefined = value["output"];
+		if (output instanceof Object && !Array.isArray(output) && Array.isArray(output["chunks"])) {
+			const excerpt: string = excerptOf(item, limit);
+			return { ...part, output: { type: "json", value: {
+				...value, output: { ...output, chunks: [], excerpt }, ...hint,
+			} } };
+		}
+
+		if (Array.isArray(value["lines"])) {
+			const first: typeof value[string] | undefined = value["lines"][0];
+			const last: typeof value[string] | undefined = value["lines"].at(-1);
+			if (first instanceof Object && !Array.isArray(first) && last instanceof Object && !Array.isArray(last)) {
+				return { ...part, output: { type: "json", value: {
+					...value, lines: [], startLine: first["line"] ?? 1, endLine: last["line"] ?? 1,
+					excerpt: excerptOf(item, limit),
+				} } };
+			}
+		}
+	}
+
+	if (limit === undefined) {
+		return part;
+	}
+
+	const type: "error-text" | "text" = part.output.type.startsWith("error-") ? "error-text" : "text";
+	return { ...part, output: { type, value: excerptOf(item, limit) } };
+}
+
+/**
+ * 主请求和滚动摘要共用每个结果能占的字节数，作业另有更小的上限
+ * @param name 产生结果的工具名称
+ * @param count 同批结果个数
+ */
+function outputBudget(name: string | undefined, count: number): number {
+	const share: number = Math.floor(TOOL_BATCH_BYTES / count);
+	const job: boolean = name === "execCommand" || name === "runCode" ||
+		name === "writeStdin" || name === "stopExecution";
+	return job ? Math.min(share, JOB_PAGE_BYTES) : share;
+}
+
+/**
  * 生成可回查的工具输出预览，同时保留配对所需的工具调用字段
  * @param entry 当前工具消息及其逐项档案
  * @param threshold 需要改用预览的最小文本长度
  * @param limit 预览最多保留的码点数
+ * @param actionable 是否为当前轮次的可操作反馈
  */
-function previewTools(entry: IHistoryEntry, threshold: number, limit: number): ModelMessage {
+function previewTools(entry: IHistoryEntry, threshold: number, limit: number, actionable: boolean): ModelMessage {
 	const message: ModelMessage = entry.message;
 	if (message.role !== "tool") {
 		return message;
@@ -205,41 +395,68 @@ function previewTools(entry: IHistoryEntry, threshold: number, limit: number): M
 		}
 
 		const item: IHistoryItem | undefined = entry.items.find(matches);
-		if (item === undefined || item.text.length < threshold) {
+		if (item === undefined) {
 			return part;
+		}
+
+		const bytes: number = outputBudget(part.toolName, message.content.length);
+		if (item.text.length < threshold && Buffer.byteLength(item.text) <= bytes) {
+			const full: ToolResultPart = feedback(part, item, actionable);
+			if (Buffer.byteLength(JSON.stringify(full.output)) <= bytes) {
+				return full;
+			}
 		}
 
 		// 已经是原文的一页，缩短后要按实际返回的长度更新下一页位置
 		if (part.toolName === "readHistoryItem") {
-			return shortenPage(part, limit);
+			return shortenPage(part, Math.max(1, Math.min(limit, Math.floor((bytes - 256) / 6))));
 		}
 
 		// 搜索结果已是带原始 ID 的分页索引，不能用指向搜索副本的引用替换
 		if (part.toolName === "searchHistory") {
-			return part;
+			return shortenIndex(part, bytes);
 		}
 
-		const value: string = excerptOf(item, limit);
-		return { ...part, output: { type: part.output.type.startsWith("error-") ? "error-text" : "text", value } };
+		// 优先保留结构化字段，异常超长的命令说明或路径退回限长原文
+		const points: number = Math.max(12, Math.min(limit, Math.floor((bytes - 160) / 6)));
+		const shortened: ToolResultPart = feedback(part, item, actionable, points);
+		if (Buffer.byteLength(JSON.stringify(shortened.output)) <= bytes) {
+			return shortened;
+		}
+
+		const type: "error-text" | "text" = part.output.type.startsWith("error-") ? "error-text" : "text";
+		return { ...part, output: { type, value: excerptOf(item, points) } };
 	}
 
-	return { ...message, content: message.content.map(preview) };
+	const content: ToolResultPart[] = message.content.map(preview);
+	let total: number = 0;
+	for (const result of content) {
+		total += Buffer.byteLength(JSON.stringify(result.output));
+	}
+
+	if (total > TOOL_BATCH_BYTES) {
+		throw new ContextWindowError("工具批次过大，无法同时保留所有结果的回查位置，请减少单次调用数量。");
+	}
+
+	return { ...message, content };
 }
 
 /**
  * 普通请求先用带记录 ID 的预览代替长工具输出，避免为全文估算 token
  * 只调整副本中的 message，档案和摘要、回查所用的 items 不变
  * @param entry 会话内的一条原始消息
+ * @param actionable 仅对本轮结果提供下一步建议
  */
-function workingEntry(entry: IHistoryEntry): IHistoryEntry {
+function workingEntry(entry: IHistoryEntry, actionable: boolean): IHistoryEntry {
 	if (entry.message.role !== "tool") {
 		return entry;
 	}
 
-	let projected: IHistoryEntry | undefined = projectedTools.get(entry);
+	const cache: typeof projectedTools = actionable ? projectedTools : archivedTools;
+	let projected: IHistoryEntry | undefined = cache.get(entry);
 	if (projected === undefined) {
-		projected = { ...entry, message: previewTools(entry, LARGE_TOOL_TEXT, 2_000) };
-		projectedTools.set(entry, projected);
+		projected = { ...entry, message: previewTools(entry, LARGE_TOOL_TEXT, 2_000, actionable) };
+		cache.set(entry, projected);
 	}
 
 	return projected;
@@ -291,6 +508,7 @@ export class ContextWindow {
 	private readLimit: number = 16_000;
 	private encoding: GptEncoding | undefined;
 	private fixedTokens: number = 0;
+	private previousPrompt: string | undefined;
 	private readonly weights: WeakMap<ModelMessage, number> = new WeakMap();
 
 	/**
@@ -414,8 +632,11 @@ export class ContextWindow {
 			for (const item of entry.items) {
 				const label: string = `[${item.id} ${item.role} ${item.toolName ?? ""} ${item.status ?? ""}]`;
 				let text: string = item.text === "" ? "(空)" : item.text;
-				if (item.role === "tool" && text.length >= LARGE_TOOL_TEXT) {
-					text = excerptOf(item, Math.min(chunkSize, 2_000));
+				if (item.role === "tool") {
+					const bytes: number = outputBudget(item.toolName, entry.items.length);
+					if (text.length >= LARGE_TOOL_TEXT || Buffer.byteLength(text) > bytes) {
+						text = excerptOf(item, Math.min(chunkSize, 2_000, Math.max(12, Math.floor((bytes - 160) / 6))));
+					}
 				}
 
 				for (const chunk of splitText(text, chunkSize)) {
@@ -446,9 +667,10 @@ export class ContextWindow {
 	/**
 	 * 每次主模型请求前组装要发送的消息
 	 * 压缩后，用一条以 [历史会话摘要] 开头的 assistant 消息代替旧历史，同时保留近期消息、系统消息和本轮问题
+	 * @param systemPrompt 本步骤含作业和预算反馈的系统提示
 	 * @returns 下一次 streamText 请求使用的消息列表
 	 */
-	public async prepare(): Promise<ModelMessage[]> {
+	public async prepare(systemPrompt: string = this.systemPrompt): Promise<ModelMessage[]> {
 		this.signal?.throwIfAborted();
 
 		const currentTurn: number = this.turn.currentTurn;
@@ -458,7 +680,7 @@ export class ContextWindow {
 		 * @param entry 当前上下文中的单条消息
 		 */
 		function projectMessage(entry: IHistoryEntry): IHistoryEntry {
-			const working: IHistoryEntry = workingEntry(entry);
+			const working: IHistoryEntry = workingEntry(entry, entry.turn === currentTurn);
 			return entry.turn === currentTurn ? working : archivedEntry(working, reasoningOrigin);
 		}
 
@@ -470,10 +692,11 @@ export class ContextWindow {
 			return filterCompatibleMessages(entries.map(messageOf));
 		}
 
-		// 主对话的系统提示和工具声明每一步都要发送，但它们的 token 开销只需计算一次
-		if (this.encoding === undefined) {
-			this.encoding = await loadEncoding(this.config.modelName);
-			this.fixedTokens = fixedWeight(this.systemPrompt, this.tools, this.encoding);
+		// 根规则和工具在轮次内冻结，作业或预算说明更新时重新估算提示成本
+		this.encoding ??= await loadEncoding(this.config.modelName);
+		if (this.previousPrompt !== systemPrompt) {
+			this.fixedTokens = fixedWeight(systemPrompt, this.tools, this.encoding);
+			this.previousPrompt = systemPrompt;
 		}
 
 		const encoding: GptEncoding = this.encoding;
@@ -522,7 +745,7 @@ export class ContextWindow {
 			}
 
 			if (historySummary !== "") {
-				result.push(summaryMessage(historySummary));
+				result.push(summaryMessage(historySummary, entries.slice(0, through)));
 			}
 
 			if (currentUserRequest !== undefined && !uncoveredEntries.includes(currentUserRequest)) {
@@ -610,7 +833,7 @@ export class ContextWindow {
 
 					const entry: IHistoryEntry | undefined = byMessage.get(original);
 					if (entry !== undefined && original.role === "tool") {
-						const preview: ModelMessage = previewTools(entry, 256, 96);
+						const preview: ModelMessage = previewTools(entry, 256, 96, entry.turn === currentTurn);
 						total += this.weight(preview, encoding) - this.weight(original, encoding);
 						messages[index] = preview;
 					}

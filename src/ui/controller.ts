@@ -1,19 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { inspect, stripVTControlCharacters } from "node:util";
+import { stripVTControlCharacters } from "node:util";
 
-import { captureToolText } from "../agent/context/sessionHistory.js";
 import type { THostApprover } from "../agent/execution/session.js";
 import type {
 	IExecutionBackend, IExecutionSummary, IExecutionTerminal, TExecutionResult, TTerminalEvent, TWriteScope,
 } from "../agent/execution/types.js";
 import type { IModelSelection, ModelProfiles } from "../agent/profiles.js";
-import type { TToolEvent } from "../agent/runAgent.js";
 import {
 	hasFileReferences, type IFileReferenceInput, type IFileReferencePreview, listFileReferencePaths,
 	prepareFileReferences, previewFileReference,
 } from "../agent/sessions/fileReferences.js";
 import type { IPlanState } from "../agent/sessions/plan.js";
-import { type IRecordedEffect, unsettledEffect } from "../agent/sessions/recovery.js";
+import { progressSummary } from "../agent/sessions/progress.js";
 import type { ISessionReview } from "../agent/sessions/review.js";
 import {
 	type IPreparedReferencedTurn, SessionRuntime, type TInputDecision, type TRuntimeEvent,
@@ -22,7 +20,7 @@ import {
 	type IRecentProject, type ISessionJournal, type ISessionSummary, type ISessionWorkspace, readSessionWorkspace,
 	type SessionStore,
 } from "../agent/sessions/store.js";
-import { toolOutcome } from "../agent/tools/catalog.js";
+import type { TConversationItem, TToolReceipt } from "../agent/sessions/timeline.js";
 import { formatDoctorResult, runDoctor } from "../doctor.js";
 import type { TResumeRequest } from "../interactiveOptions.js";
 import {
@@ -62,7 +60,12 @@ export interface IToolMessage {
 	/** 被调用的工具名 */
 	readonly name: string;
 	/** 工具执行的当前阶段 */
-	readonly status: "执行中" | "已启动" | "回收中" | "待核实" | "已完成" | "通过" | "部分完成" | "失败";
+	readonly status: "执行中" | "已启动" | "回收中" | "待核实" | "已完成" | "通过" | "部分完成" | "失败" |
+		"已拒绝" | "已取消" | "超时" | "无法启动" | "不可用" | "未找到" | "已跳过";
+	/** 经执行层核对的命令、路径或查询摘要 */
+	readonly target?: string;
+	/** 展示范围、作业身份和可确认的耗时 */
+	readonly metadata?: string;
 	/** 仅在进程确实返回退出码时显示 */
 	readonly exitCode?: number;
 	/** 成功完成且可以和相邻只读工具合并展示 */
@@ -83,10 +86,10 @@ export interface ITerminalGitWorkspace {
 }
 
 export interface ITerminalState {
-	/** 已经定稿的会话记录 */
+	/** 按第一次出现的顺序排列，工具结算只替换原行 */
 	readonly messages: readonly TTerminalMessage[];
-	/** 当前活动轮次仍可更新的工具记录 */
-	readonly liveTools: readonly IToolMessage[];
+	/** 当前已批准任务的执行进度，验收状态独立计算 */
+	readonly progress?: string | undefined;
 	/** 有活跃轮次时为尚未定稿的助手文本 */
 	readonly streamingText: string | undefined;
 	/** 当前模型标识 */
@@ -202,19 +205,6 @@ interface IModelPickerItem {
 	readonly name: string;
 	/** 用于展示的模型与网关信息 */
 	readonly model: IModelSelection;
-}
-
-interface IActiveView {
-	/** 运行时在日志中分配给本轮的编号 */
-	readonly id: string;
-	/** 当前轮次展示的工具记录，按首次出现的顺序保存 */
-	readonly tools: Map<string, IToolMessage>;
-	/** 已由可信边界确认结果的工具行 */
-	readonly confirmed: Set<string>;
-	/** 拼接助手发来的原始文本，再整体进行终端过滤 */
-	text: string;
-	/** 来自对话编辑器的原始用户输入 */
-	readonly draft: string | undefined;
 }
 
 type TSessionDestination = "new" | "first-turn" | {
@@ -335,62 +325,48 @@ function safeText(text: string): string {
 	return displayText(stripVTControlCharacters(text));
 }
 
-/**
- * 格式化并限制单项工具预览，不影响模型或历史使用的原始结果
- * @param value 工具调用事件携带的原始值
- */
-function formatToolValue(value: unknown): string {
-	const formatted: string = value instanceof Error
-		? value.message
-		: typeof value === "string" && value !== ""
-			? value
-			: inspect(value, { customInspect: false, depth: 10, maxArrayLength: 100, maxStringLength: 32_768 });
-	const captured: ReturnType<typeof captureToolText> = captureToolText(safeText(formatted));
-	return captured.truncated ? `${captured.text}\n[显示已截断]` : captured.text;
-}
+const statuses: Record<TToolReceipt["state"], IToolMessage["status"]> = {
+	done: "已完成", passed: "通过", running: "已启动", stopping: "回收中", partial: "部分完成", failed: "失败",
+	uncertain: "待核实", denied: "已拒绝", cancelled: "已取消", timed_out: "超时", spawn_failed: "无法启动",
+	unavailable: "不可用", not_found: "未找到", skipped: "已跳过",
+};
 
 /**
- * 从当前工具事件创建用于界面展示的快照
- * @param event 来自 SDK 的工具事件
- * @param id 同一个调用始终复用的显示编号
+ * 将同一种运行时条目投影为终端行，隐藏未证实的退出码
+ * @param item 实时或从磁盘恢复的同一条事实
  */
-function toToolMessage(event: TToolEvent, id: number): IToolMessage {
-	const pending: IToolMessage = {
-		id, role: "tool", name: safeText(event.toolName), status: "执行中", input: formatToolValue(event.input),
-	};
-	switch (event.type) {
-		case "tool-call":
-			break;
-		case "tool-result": {
-			const preliminary: boolean = event.preliminary === true;
-			return {
-				...pending,
-				...(preliminary ? {} : toolOutcome(event.toolName, event.output)),
-				detail: {
-					label: preliminary ? "中间输出" : "输出",
-					content: formatToolValue(event.output),
-				},
-			};
-		}
-
-		case "tool-error":
-			return { ...pending, status: "失败", detail: { label: "错误", content: formatToolValue(event.error) } };
+function displayItem(item: TConversationItem): TTerminalMessage {
+	const { id }: TConversationItem = item;
+	if (item.role !== "tool") {
+		return item.role === "partial" ? { id, role: "assistant", content: `[部分内容，本轮未完成]\n${safeText(item.content)}` }
+			: { id, role: item.role, content: safeText(item.content) };
 	}
 
-	return pending;
-}
+	const receipt: TToolReceipt | undefined = item.receipt;
+	const status: IToolMessage["status"] = item.uncertain === true ? "待核实"
+		: receipt === undefined ? "执行中" : statuses[receipt.state];
+	const details: string[] = [];
+	const scope: TToolReceipt["scope"] = receipt?.scope ?? item.scope;
+	if (scope !== undefined) {
+		details.push(scope === "workspace" ? "工作区" : "宿主");
+	}
 
-/**
- * 显示执行边界记录，保留原始目标和已确认结果供用户展开
- * @param effect 记录的操作及其结算
- * @param id 本条记录的视图编号
- */
-function recordedTool(effect: IRecordedEffect, id: number): IToolMessage {
-	const result: unknown = effect.settlement ?? effect.result;
+	if (receipt?.jobId !== undefined) {
+		details.push(`作业 ${safeText(receipt.jobId)}`);
+	}
+
+	if (receipt?.durationMs !== undefined) {
+		details.push(`${String(Math.round(receipt.durationMs))} ms`);
+	}
+
 	return {
-		id, role: "tool", name: safeText(effect.tool), input: formatToolValue(effect.target),
-		...toolOutcome(effect.tool, result),
-		...(result === undefined ? {} : { detail: { label: "输出", content: formatToolValue(result) } }),
+		id, role: "tool", name: safeText(item.name), status, input: safeText(item.input),
+		target: safeText(item.target), metadata: details.join(" · "),
+		...(receipt?.readOnly === true ? { readOnly: true } : {}),
+		...(receipt?.exitCode === undefined ? {} : { exitCode: receipt.exitCode }),
+		...(receipt === undefined ? {} : {
+			detail: { label: receipt.error === true ? "错误" : "输出", content: safeText(receipt.output) },
+		}),
 	};
 }
 
@@ -406,7 +382,7 @@ export class TerminalController {
 	readonly #windowSettings: TerminalWindowSettings | undefined;
 	#approvals: ApprovalBroker;
 	readonly #listeners: Set<() => void> = new Set();
-	readonly #effectIds: Map<string, number> = new Map();
+	readonly #rows: WeakMap<TConversationItem, TTerminalMessage> = new WeakMap();
 	readonly #preparedDrafts: WeakMap<IFileReferenceInput, IPreparedDraft> = new WeakMap();
 	#runtime: SessionRuntime;
 	#unsubscribe: () => void;
@@ -414,8 +390,8 @@ export class TerminalController {
 	#gitWorkspace: ITerminalGitWorkspace | undefined;
 	#inputHistory: string[];
 	#messages: readonly TTerminalMessage[] = [];
-	#nextId: number = 0;
-	#active: IActiveView | undefined;
+	#items: readonly TConversationItem[] | undefined;
+	#acceptedDraft: string | undefined;
 	#sessionPicker: readonly ISessionSummary[] | undefined;
 	#sessionNotice: string | undefined;
 	#transition: Promise<void> | undefined;
@@ -624,9 +600,9 @@ export class TerminalController {
 		const shown: IModelSelection = this.#activeModel ?? nextModel;
 		const model: IOpenAIConfig | undefined = shown.config;
 		return {
-			messages: this.#messages,
-			liveTools: this.#active === undefined ? [] : [...this.#active.tools.values()],
-			streamingText: this.#active === undefined ? undefined : safeText(this.#active.text),
+			messages: this.#conversation(),
+			progress: this.#runtime.progress === undefined ? undefined : safeText(progressSummary(this.#runtime.progress)),
+			streamingText: this.#runtime.streamingText === undefined ? undefined : safeText(this.#runtime.streamingText),
 			model: safeText(model?.modelName ?? shown.modelName ?? "待配置"),
 			reasoningEffort: shown.reasoningEffort ?? model?.reasoningEffort,
 			gatewayConfigured: (model?.apiKey.trim() ?? "") !== "",
@@ -1818,13 +1794,22 @@ export class TerminalController {
 		}
 	}
 
-	/**
-	 * 保存独立的显示消息，原始模型消息仍由 SessionHistory 管理
-	 * @param role 要记录的消息来源
-	 * @param content 原始正文
-	 */
-	#appendText(role: ITextMessage["role"], content: string): void {
-		this.#messages = [...this.#messages, { id: this.#nextId++, role, content: safeText(content) }];
+	/** 复用未变化的行，流式正文增量无需重建已确认的历史 */
+	#conversation(): readonly TTerminalMessage[] {
+		const items: readonly TConversationItem[] = this.#runtime.timeline;
+		if (this.#items !== items) {
+			const messages: TTerminalMessage[] = [];
+			for (const item of items) {
+				const row: TTerminalMessage = this.#rows.get(item) ?? displayItem(item);
+				this.#rows.set(item, row);
+				messages.push(row);
+			}
+
+			this.#messages = messages;
+			this.#items = items;
+		}
+
+		return this.#messages;
 	}
 
 	/**
@@ -2030,35 +2015,11 @@ export class TerminalController {
 			this.#lastApproval = undefined;
 			this.#dismissedPlan = undefined;
 			this.#choice = undefined;
-			this.#restoreDisplay();
+			this.#acceptedDraft = undefined;
 		} finally {
 			if (!installed) {
 				await journal?.close();
 			}
-		}
-	}
-
-	/** 用已持久化的用户输入、操作和轮次结局恢复对话界面 */
-	#restoreDisplay(): void {
-		this.#messages = [];
-		this.#effectIds.clear();
-		this.#active = undefined;
-		for (const turn of this.#runtime.recovery.turns) {
-			if (turn.rerunOf !== undefined) {
-				continue;
-			}
-
-			this.#appendText("user", turn.prompt);
-			for (const effect of turn.effects.values()) {
-				const tool: IToolMessage = recordedTool(effect, this.#nextId++);
-				this.#messages = [...this.#messages, unsettledEffect(effect) ? { ...tool, status: "待核实" } : tool];
-			}
-
-			const finish: typeof turn.finish = turn.finish;
-			this.#appendText(
-				finish?.status === "completed" ? "assistant" : finish?.status === "failed" ? "error" : "cancelled",
-				finish?.text ?? "本轮中断。已保存的结果可以展开，缺失结果的操作需要核对。",
-			);
 		}
 	}
 
@@ -2067,7 +2028,6 @@ export class TerminalController {
 	 * @param event 当前会话发出的一条事件
 	 */
 	#receive(event: TRuntimeEvent): void {
-		const active: IActiveView | undefined = this.#active;
 		switch (event.type) {
 			case "turn.started":
 				// 仅在接纳后保存普通对话历史，Plan 及被拒收的输入不写入工作区
@@ -2078,92 +2038,26 @@ export class TerminalController {
 
 				this.#activeModel = this.#modelSelection();
 				this.#failedDraft = undefined;
-				this.#appendText("user", event.prompt);
-				this.#active = {
-					id: event.id, tools: new Map(), confirmed: new Set(), text: "", draft: this.#submittedDraft,
-				};
+				this.#acceptedDraft = this.#submittedDraft;
 				this.#submittedDraft = undefined;
-				break;
-			case "token":
-				if (active !== undefined) {
-					active.text += event.text;
-				}
-
-				break;
-			case "tool":
-				if (active !== undefined && !active.confirmed.has(event.event.toolCallId)) {
-					const id: number = active.tools.get(event.event.toolCallId)?.id ?? this.#nextId++;
-					active.tools.set(event.event.toolCallId, toToolMessage(event.event, id));
-				}
-
-				break;
-			case "effect":
-				this.#receiveEffect(event, active);
 				break;
 			case "turn.finished":
 				this.#usageModel = this.#activeModel;
 				this.#activeModel = undefined;
-				this.#active = undefined;
-				if (event.contextExceeded === true && active?.draft !== undefined) {
-					this.#failedDraft = { turnId: event.id, text: active.draft };
+				if (event.contextExceeded === true && this.#acceptedDraft !== undefined) {
+					this.#failedDraft = { turnId: event.id, text: this.#acceptedDraft };
 				}
 
-				if (active !== undefined) {
-					const tools: IToolMessage[] = [];
-					for (const tool of active.tools.values()) {
-						tools.push(tool.status === "执行中" ? { ...tool, status: "待核实" } : tool);
-					}
-
-					this.#messages = [...this.#messages, ...tools];
-					if (event.status !== "completed" && active.text.trim() !== "") {
-						this.#appendText("assistant", `[部分内容，本轮未完成]\n${active.text}`);
-					}
-				}
-
-				this.#appendText(
-					event.status === "completed" ? "assistant" : event.status === "failed" ? "error" : "cancelled",
-					event.text,
-				);
+				this.#acceptedDraft = undefined;
 				break;
+			case "token":
+			case "tool":
+			case "effect":
 			case "update":
 				break;
 		}
 
 		this.#notify();
-	}
-
-	/**
-	 * 保留后端确认的结果，晚到的作业更新原先的工具行
-	 * @param event 可信执行边界确认的操作
-	 * @param active 当前仍能接收实时工具事件的轮次
-	 */
-	#receiveEffect(event: Extract<TRuntimeEvent, { type: "effect" }>, active: IActiveView | undefined): void {
-		const key: string = event.toolCallId ?? event.id;
-		if (active?.id === event.turnId) {
-			const id: number = this.#effectIds.get(event.id) ?? active.tools.get(key)?.id ?? this.#nextId++;
-			this.#effectIds.set(event.id, id);
-			const message: IToolMessage = recordedTool({
-				id: event.id, tool: event.intent.tool, target: event.intent, result: event.result,
-			}, id);
-			active.tools.set(key, event.result === undefined ? { ...message, status: "执行中" } : message);
-			if (event.result !== undefined) {
-				active.confirmed.add(key);
-			}
-
-			return;
-		}
-
-		const id: number | undefined = this.#effectIds.get(event.id);
-		const index: number = this.#messages.findIndex(function matches(message: TTerminalMessage): boolean {
-			return message.id === id;
-		});
-		if (id !== undefined && index >= 0) {
-			const next: TTerminalMessage[] = [...this.#messages];
-			next[index] = recordedTool({
-				id: event.id, tool: event.intent.tool, target: event.intent, result: event.result,
-			}, id);
-			this.#messages = next;
-		}
 	}
 
 	/** 通知渲染器获取新的同步快照 */

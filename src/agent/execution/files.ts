@@ -1,16 +1,21 @@
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
+import { posix } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
 import { z } from "zod";
 
+import { gitReferencePaths } from "../sessions/fileCandidates.js";
+import { findGitWorktree, type IGitWorktree } from "../sessions/workspace.js";
 import type {
-	IExecutionFailure, IFileBackend, TListFilesResult, TReadFileResult, TSearchFilesResult,
+	IExecutionBackend, IExecutionFailure, IFileBackend, IFileQueryPage, IReadFileInput, ISearchFilesInput,
+	TFindFilesResult, TListFilesResult, TReadFileResult, TResolvedPath, TSearchFilesResult,
 } from "./types.js";
 
 type TDirectoryPage = Extract<TListFilesResult, { status: "ok" }>;
 type TDirectoryEntry = TDirectoryPage["entries"][number];
 type TReadLine = Extract<TReadFileResult, { status: "ok" }>["lines"][number];
+type TSkipped = NonNullable<IFileQueryPage["skipped"]>;
 type TSearchPage = Extract<TSearchFilesResult, { status: "ok" }>;
 
 export interface ITextFileReader {
@@ -19,6 +24,8 @@ export interface ITextFileReader {
 }
 
 export interface IFileAccess {
+	/** 真实磁盘后端复核 Git 候选，内存树不绑定本机路径 */
+	readonly resolvePath?: IExecutionBackend["resolvePath"];
 	/** 当前平台的路径分隔符 */
 	readonly separator: string;
 	/** 拼接目录和单个子条目 */
@@ -35,11 +42,13 @@ export interface IFileAccess {
 	readonly preparePatch: IFileBackend["preparePatch"];
 }
 
+type TChild = Pick<Dirent, "name" | "isFile" | "isDirectory" | "isSymbolicLink">;
+
 export interface IDirectoryContents {
 	/** 从已打开的目录还原的实际路径 */
 	path: string;
 	/** 以稳定名称顺序排列的子项 */
-	children: Dirent[];
+	children: TChild[];
 }
 
 interface ICursor {
@@ -54,6 +63,11 @@ interface ICursor {
 const cursorSchema: z.ZodType<ICursor> = z.strictObject({
 	scope: z.string().length(64), key: z.string().min(1), line: z.number().int().positive().optional(),
 });
+
+interface ITextPart extends TReadLine {
+	/** 本段尚未读到行尾 */
+	continued?: true;
+}
 
 class BinaryFileError extends Error {
 	/** 从文件头识别出的 MIME 类型 */
@@ -79,7 +93,7 @@ export const MAX_FILE_PAGE_BYTES: number = 16 * 1024;
  * @param first 第一项
  * @param second 第二项
  */
-function byName(first: Dirent, second: Dirent): number {
+function byName(first: TChild, second: TChild): number {
 	return first.name < second.name ? -1 : (first.name === second.name ? 0 : 1);
 }
 
@@ -157,15 +171,17 @@ function binaryType(bytes: Buffer): string | undefined {
  * @param handle 平台核验过的实际文件
  * @param signal 关闭读取时失效
  */
-async function* textLines(handle: ITextFileReader, signal: AbortSignal): AsyncGenerator<TReadLine> {
+async function* textParts(handle: ITextFileReader, signal: AbortSignal): AsyncGenerator<ITextPart> {
 	const buffer: Buffer = Buffer.alloc(65536);
 	const decoder: TextDecoder = new TextDecoder("utf-8", { fatal: true });
 	let first: boolean = true;
 	let pending: string = "";
 	let line: number = 1;
+	let continued: boolean = false;
 	for (;;) {
 		signal.throwIfAborted();
 		const length: number = await handle.read(buffer);
+		signal.throwIfAborted();
 		const bytes: Buffer = buffer.subarray(0, length);
 		if (first) {
 			const type: string | undefined = binaryType(bytes);
@@ -199,17 +215,22 @@ async function* textLines(handle: ITextFileReader, signal: AbortSignal): AsyncGe
 			}
 
 			yield { line, text };
+			continued = false;
 			line++;
 			offset = end + 1;
 		}
 
 		pending = pending.slice(offset);
-		if (pending.length > MAX_LINE_UNITS) {
-			throw new Error("文件包含超过 4 Mi 字符的单行文本。");
+		// TextDecoder 不会拆开码点，保留最后一个字符以识别跨缓冲区的 CRLF
+		if (pending.length > MAX_FILE_PAGE_BYTES && length > 0) {
+			const end: number = pending.endsWith("\r") ? pending.length - 1 : pending.length;
+			yield { line, text: pending.slice(0, end), continued: true };
+			continued = true;
+			pending = pending.slice(end);
 		}
 
 		if (length === 0) {
-			if (pending !== "") {
+			if (pending !== "" || continued) {
 				yield { line, text: pending };
 			}
 
@@ -221,16 +242,60 @@ async function* textLines(handle: ITextFileReader, signal: AbortSignal): AsyncGe
 }
 
 /**
- * 读取当前文件的有界行页
+ * 对同类跳过项计数，避免把所有路径塞进模型上下文
+ * @param skipped 当前页的跳过统计
+ * @param reason 当前对象的跳过原因
+ */
+function skip(skipped: TSkipped, reason: keyof TSkipped): void {
+	skipped[reason] = (skipped[reason] ?? 0) + 1;
+}
+
+/**
+ * 搜索需要完整的字面量行，独立限制临时拼接空间
+ * @param handle 已核验的文件句柄
+ * @param signal 本次搜索的有效期
+ * @param skipped 本次搜索跳过的行
+ */
+async function* textLines(
+	handle: ITextFileReader, signal: AbortSignal, skipped: TSkipped,
+): AsyncGenerator<TReadLine> {
+	let pending: string = "";
+	let tooLong: boolean = false;
+	for await (const part of textParts(handle, signal)) {
+		if (!tooLong && pending.length + part.text.length > MAX_LINE_UNITS) {
+			// 仅跳过超限行，保留同一文件中前后的普通命中
+			tooLong = true;
+			skip(skipped, "longLine");
+			pending = "";
+		}
+
+		if (!tooLong) {
+			pending += part.text;
+		}
+
+		if (part.continued !== true) {
+			if (!tooLong) {
+				yield { line: part.line, text: pending };
+			}
+
+			pending = "";
+			tooLong = false;
+		}
+	}
+}
+
+/**
+ * 读取当前文件的有界行页，不为超长单行等待整个文件
  * @param access 平台文件访问
- * @param path 用于文件读取的绝对真实路径
- * @param start 首行，从 1 开始
- * @param limit 一页中的最大行数
+ * @param request 实际路径和期望行列
  * @param signal 读取取消信号
+ * @param pageLimit 当前模型可接收的最大码点数
  */
 async function readPage(
-	access: IFileAccess, path: string, start: number, limit: number, signal: AbortSignal,
+	access: IFileAccess, request: IReadFileInput, signal: AbortSignal, pageLimit: number,
 ): Promise<TReadFileResult> {
+	const { startLine = 1, startColumn = 1, maxLines = 100 }: IReadFileInput = request;
+
 	/**
 	 * 从同一已核验句柄读取本页的实际数据
 	 * @param actual 文件的实际绝对路径
@@ -238,20 +303,59 @@ async function readPage(
 	 */
 	async function read(actual: string, handle: ITextFileReader): Promise<TReadFileResult> {
 		const lines: TReadLine[] = [];
-		let used: number = 0;
+		let bytes: number = 0;
+		let points: number = 0;
+		let column: number = 1;
+		let text: string = "";
 		try {
-			for await (const line of textLines(handle, signal)) {
-				if (line.line < start) {
+			for await (const part of textParts(handle, signal)) {
+				const { line }: ITextPart = part;
+				if (line < startLine) {
 					continue;
 				}
 
-				const bytes: number = Buffer.byteLength(line.text);
-				if (lines.length >= limit || (lines.length > 0 && used + bytes > MAX_FILE_PAGE_BYTES)) {
-					return { status: "ok", path: actual, lines, nextLine: line.line };
+				if (lines.length >= maxLines) {
+					return { status: "ok", path: actual, lines, nextLine: line };
 				}
 
-				lines.push(line);
-				used += bytes;
+				const from: number = line === startLine ? startColumn : 1;
+				for (const character of part.text) {
+					if (column < from) {
+						column++;
+						continue;
+					}
+
+					const width: number = Buffer.byteLength(character);
+					if (bytes + width > MAX_FILE_PAGE_BYTES || points >= pageLimit) {
+						const truncatedBy: "bytes" | "budget" = points >= pageLimit ? "budget" : "bytes";
+						// 已有完整行时把下一行留给下页，避免把普通行拆为多个片段
+						if (lines.length > 0) {
+							return { status: "ok", path: actual, lines, nextLine: line, truncatedBy };
+						}
+
+						lines.push({ line, text, startColumn: from, endColumn: column - 1 });
+						return { status: "ok", path: actual, lines, nextLine: line, nextColumn: column, truncatedBy };
+					}
+
+					text += character;
+					column++;
+					points++;
+					bytes += width;
+				}
+
+				if (part.continued === true) {
+					continue;
+				}
+
+				if (from > 1 && column <= from) {
+					return { status: "invalid_input", message: "起始列已超出该行的文本范围。" };
+				}
+
+				lines.push(from === 1 ? { line, text } : { line, text, startColumn: from, endColumn: column - 1 });
+				column = 1;
+				text = "";
+				bytes++;
+				points++;
 			}
 		} catch (error) {
 			if (error instanceof BinaryFileError) {
@@ -264,34 +368,113 @@ async function readPage(
 		return { status: "ok", path: actual, lines };
 	}
 
-	return access.file(path, read);
+	return access.file(request.path, read);
+}
+
+type TMatch = TSearchPage["matches"][number];
+type TFindRequest = Parameters<NonNullable<IFileBackend["findFiles"]>>[0];
+type TSearchRequest = Parameters<IFileBackend["searchFiles"]>[0];
+
+interface IQueryResult {
+	/** 两类查询共用的来源、跳过与续页信息 */
+	page: IFileQueryPage;
+	/** 仅需路径时的返回项 */
+	files: string[];
+	/** 需要命中行时的返回项 */
+	matches: TMatch[];
 }
 
 /**
- * 读取一个匹配文件，二进制或者已不可访问时跳过该对象
+ * 对长行仅返回命中附近片段，按原始码点列支持 readFile 回查
+ * @param line 原始命中或上下文
+ * @param position 需要保留的命中偏移量
+ */
+function excerpt(line: TReadLine, position: number = 0): TReadLine {
+	if (line.text.length <= 256) {
+		return line;
+	}
+
+	const start: number = Math.max(0, position - 64);
+	let startColumn: number = 1;
+	let text: string = "";
+	let offset: number = 0;
+	let count: number = 0;
+	for (const point of line.text) {
+		if (offset < start) {
+			startColumn++;
+		} else if (count < 256) {
+			text += point;
+			count++;
+		} else {
+			break;
+		}
+
+		offset += point.length;
+	}
+
+	return { line: line.line, text, startColumn, endColumn: startColumn + count - 1 };
+}
+
+/**
+ * 搜索一个候选文件，命中后仅多读指定行数的后文
  * @param access 平台文件访问
  * @param path 候选的文件路径
- * @param query 字面量关键词
+ * @param request 原始搜索条件
  * @param after 此文件内已返回的最后一行
  * @param limit 最多收集的匹配数量
  * @param signal 读取取消信号
+ * @param skipped 当前页的跳过统计
  */
 async function searchFile(
-	access: IFileAccess, path: string, query: string, after: number, limit: number, signal: AbortSignal,
-): Promise<TSearchPage["matches"]> {
+	access: IFileAccess, path: string, request: ISearchFilesInput, after: number, limit: number, signal: AbortSignal,
+	skipped: TSkipped,
+): Promise<TMatch[]> {
+	const context: number = request.mode === "files" ? 0 : request.contextLines ?? 0;
+
 	/**
 	 * 搜索在同一已核验句柄上读取的文本
 	 * @param actual 打开的实际文件
 	 * @param handle 真实对象句柄
 	 */
-	async function search(actual: string, handle: ITextFileReader): Promise<TSearchPage["matches"]> {
-		const matches: TSearchPage["matches"] = [];
-		for await (const line of textLines(handle, signal)) {
-			if (line.line > after && line.text.includes(query)) {
-				matches.push({ path: actual, ...line });
-				if (matches.length === limit) {
+	async function search(actual: string, handle: ITextFileReader): Promise<TMatch[]> {
+		const matches: TMatch[] = [];
+		const previous: TReadLine[] = [];
+		for await (const line of textLines(handle, signal, skipped)) {
+			signal.throwIfAborted();
+			const short: TReadLine = context > 0 ? excerpt(line) : line;
+			if (context > 0 && (previous.at(-1)?.line ?? 0) !== line.line - 1) {
+				previous.length = 0;
+			}
+
+			for (let i: number = matches.length - 1; i >= 0; i--) {
+				const match: TMatch | undefined = matches[i];
+				if (match === undefined || line.line - match.line > context) {
 					break;
 				}
+
+				match.after?.push(short);
+			}
+
+			const index: number = line.line > after ? line.text.indexOf(request.query) : -1;
+			if (index >= 0 && matches.length < limit) {
+				if (request.mode === "files") {
+					return [{ path: actual, line: line.line, text: "" }];
+				}
+
+				matches.push({ path: actual, ...excerpt(line, index),
+					...(context > 0 ? { before: [...previous], after: [] } : {}) });
+			}
+
+			if (context > 0) {
+				previous.push(short);
+				if (previous.length > context) {
+					previous.shift();
+				}
+			}
+
+			const last: TMatch | undefined = matches.at(-1);
+			if (matches.length === limit && last !== undefined && line.line >= last.line + context) {
+				break;
 			}
 		}
 
@@ -300,8 +483,9 @@ async function searchFile(
 
 	try {
 		return await access.file(path, search);
-	} catch {
+	} catch (error) {
 		signal.throwIfAborted();
+		skip(skipped, error instanceof BinaryFileError ? "binary" : "unreadable");
 		return [];
 	}
 }
@@ -310,7 +494,7 @@ async function searchFile(
  * 复用已核验文件的列表、读取和搜索协议
  * @param access 平台路径与文件访问实现
  */
-export function createFileBackend(access: IFileAccess): IFileBackend {
+export function createFileBackend(access: IFileAccess): Required<IFileBackend> {
 	/**
 	 * 在平台核验后对实际目录排序
 	 * @param path 候选目录
@@ -326,12 +510,17 @@ export function createFileBackend(access: IFileAccess): IFileBackend {
 	 * 枚举普通文件，跳过不跟随的链接或不可访问的分支
 	 * @param root 范围内的候选目录
 	 * @param signal 搜索取消信号
+	 * @param skipped 当前页跳过的对象
 	 */
-	async function* filesBelow(root: IDirectoryContents, signal: AbortSignal): AsyncGenerator<string> {
+	async function* filesBelow(
+		root: IDirectoryContents, signal: AbortSignal, skipped: TSkipped,
+	): AsyncGenerator<string> {
 		for (const entry of root.children) {
 			signal.throwIfAborted();
 			const path: string = access.join(root.path, entry.name);
-			if (entry.isFile()) {
+			if (entry.name.toLowerCase() === ".git") {
+				skip(skipped, "unsupported");
+			} else if (entry.isFile()) {
 				yield path;
 			} else if (entry.isDirectory()) {
 				let children: IDirectoryContents;
@@ -339,21 +528,36 @@ export function createFileBackend(access: IFileAccess): IFileBackend {
 					children = await directory(path, signal);
 				} catch {
 					signal.throwIfAborted();
+					skip(skipped, "unreadable");
 					continue;
 				}
 
-				yield* filesBelow(children, signal);
+				yield* filesBelow(children, signal, skipped);
+			} else {
+				skip(skipped, "unsupported");
 			}
 		}
 	}
 
 	/**
-	 * 以目录分量排序形成与遍历一致的稳定搜索键
-	 * @param directoryPath 查询的起点
-	 * @param filePath 已遍历的文件
+	 * Git 候选使用文件选择器的排序，普通目录按分量深度优先
+	 * @param contents 实际打开的根
+	 * @param git 可用的 Git 工作树
+	 * @param signal 本次查询的取消信号
+	 * @param skipped 当前页跳过的对象
 	 */
-	function searchKey(directoryPath: string, filePath: string): string {
-		return access.relative(directoryPath, filePath).replaceAll(access.separator, "\u0000");
+	async function* candidates(
+		contents: IDirectoryContents, git: IGitWorktree | undefined, signal: AbortSignal, skipped: TSkipped,
+	): AsyncGenerator<string> {
+		if (git === undefined) {
+			yield* filesBelow(contents, signal, skipped);
+			return;
+		}
+
+		for (const path of await gitReferencePaths(contents.path, signal, git.git)) {
+			signal.throwIfAborted();
+			yield access.join(contents.path, path);
+		}
 	}
 
 	/**
@@ -407,12 +611,114 @@ export function createFileBackend(access: IFileAccess): IFileBackend {
 	 * 按行读取普通文件，向调用方报告二进制类型
 	 * @param request 已解析文件和分页范围
 	 * @param signal 本次读取的取消信号
+	 * @param pageLimit 当前模型可接收的最大码点数
 	 */
 	async function readFile(
-		request: Parameters<IFileBackend["readFile"]>[0], signal: AbortSignal,
+		request: Parameters<IFileBackend["readFile"]>[0], signal: AbortSignal, pageLimit: number = MAX_FILE_PAGE_BYTES,
 	): Promise<TReadFileResult> {
 		try {
-			return await readPage(access, request.path, request.startLine ?? 1, request.maxLines ?? 100, signal);
+			return await readPage(access, request, signal, Math.max(1, pageLimit));
+		} catch (error) {
+			signal.throwIfAborted();
+			return access.failure(error);
+		}
+	}
+
+	/**
+	 * 路径与内容查询使用相同的候选、过滤条件和分页规则
+	 * @param request 已解析的目录、过滤和输出条件
+	 * @param signal 本次搜索的取消信号
+	 */
+	async function queryFiles(
+		request: TFindRequest | TSearchRequest, signal: AbortSignal,
+	): Promise<IQueryResult | IExecutionFailure> {
+		const search: TSearchRequest | undefined = "query" in request ? request : undefined;
+		const names: boolean = search === undefined || search.mode === "files";
+		const limit: number = request.limit ?? (search === undefined ? 50 : 20);
+		const contents: IDirectoryContents = await directory(request.path, signal);
+		const git: IGitWorktree | undefined = access.resolvePath === undefined ? undefined
+			: await findGitWorktree(contents.path, signal);
+		const scope: string = cursorScope(contents.path, JSON.stringify([
+			git?.root, search?.query, request.glob, search?.mode ?? "lines", search?.contextLines ?? 0,
+		]));
+		let cursor: ICursor | undefined;
+		try {
+			cursor = readCursor(request.cursor, scope);
+		} catch {
+			return { status: "invalid_input", message: "续读游标与当前搜索范围、过滤或输出条件不匹配。" };
+		}
+
+		const skipped: TSkipped = {};
+		const page: IFileQueryPage = { status: "ok", directory: contents.path,
+			source: git === undefined ? "directory" : "git", skipped };
+		const files: string[] = [];
+		const matches: TMatch[] = [];
+		let used: number = 0;
+		let last: ICursor | undefined;
+		outer: for await (const path of candidates(contents, git, signal, skipped)) {
+			const relative: string = access.relative(contents.path, path).replaceAll(access.separator, "/");
+			const key: string = git !== undefined ? relative : relative.replaceAll("/", "\u0000");
+			if (cursor !== undefined && (key < cursor.key || (names && key === cursor.key))) {
+				continue;
+			}
+
+			if (request.glob !== undefined && !posix.matchesGlob(relative, request.glob)) {
+				skip(skipped, "filtered");
+				continue;
+			}
+
+			// Git 索引可能仍含已删除的路径、子模块或链接，不能把它们作为可读文件交回
+			if (git !== undefined && search === undefined && access.resolvePath !== undefined) {
+				const actual: TResolvedPath = await access.resolvePath({
+					workspaceRoot: request.workspaceRoot, path, type: "file",
+				}, signal);
+				signal.throwIfAborted();
+				if (actual.status !== "resolved" || access.relative(path, actual.path) !== "") {
+					skip(skipped, "unreadable");
+					continue;
+				}
+			}
+
+			const line: number = cursor?.key === key ? cursor.line ?? 0 : 0;
+			const hits: TMatch[] = search === undefined ? [{ path, line: 1, text: "" }]
+				: await searchFile(access, path, search, line, limit + 1 - matches.length, signal, skipped);
+			for (const hit of hits) {
+				const size: number = Buffer.byteLength(JSON.stringify(names ? hit.path : hit));
+				const full: boolean = files.length + matches.length === limit;
+				if (last !== undefined && (full || used + size > MAX_FILE_PAGE_BYTES)) {
+					page.truncatedBy = full ? "limit" : "bytes";
+					page.nextCursor = pageCursor(last);
+					break outer;
+				}
+
+				if (names) {
+					files.push(hit.path);
+				} else {
+					matches.push(hit);
+					for (const part of [hit, ...hit.before ?? [], ...hit.after ?? []]) {
+						if (part.startColumn !== undefined) {
+							page.clipped = true;
+						}
+					}
+				}
+
+				used += size;
+				last = { scope, key, ...(names ? {} : { line: hit.line }) };
+			}
+		}
+
+		return { page, files, matches };
+	}
+
+	/**
+	 * 仅枚举匹配的文件路径
+	 * @param request 已解析目录和分页条件
+	 * @param signal 本次枚举的取消信号
+	 */
+	async function findFiles(request: TFindRequest, signal: AbortSignal): Promise<TFindFilesResult> {
+		try {
+			const result: IQueryResult | IExecutionFailure = await queryFiles(request, signal);
+			return "page" in result ? { ...result.page, files: result.files } : result;
 		} catch (error) {
 			signal.throwIfAborted();
 			return access.failure(error);
@@ -424,49 +730,17 @@ export function createFileBackend(access: IFileAccess): IFileBackend {
 	 * @param request 已解析目录、关键词和续读位置
 	 * @param signal 本次搜索的取消信号
 	 */
-	async function searchFiles(
-		request: Parameters<IFileBackend["searchFiles"]>[0], signal: AbortSignal,
-	): Promise<TSearchFilesResult> {
-		let contents: IDirectoryContents;
+	async function searchFiles(request: TSearchRequest, signal: AbortSignal): Promise<TSearchFilesResult> {
 		try {
-			contents = await directory(request.path, signal);
+			const result: IQueryResult | IExecutionFailure = await queryFiles(request, signal);
+			return "page" in result ? { ...result.page, matches: result.matches,
+				...(request.mode === "files" ? { files: result.files } : {}) } : result;
 		} catch (error) {
 			signal.throwIfAborted();
 			return access.failure(error);
 		}
-
-		const scope: string = cursorScope(contents.path, request.query);
-		let cursor: ICursor | undefined;
-		try {
-			cursor = readCursor(request.cursor, scope);
-		} catch {
-			return { status: "invalid_input", message: "续读游标与当前搜索范围或字面量查询不匹配。" };
-		}
-
-		const matches: TSearchPage["matches"] = [];
-		const limit: number = request.limit ?? 20;
-		for await (const path of filesBelow(contents, signal)) {
-			const key: string = searchKey(contents.path, path);
-			if (cursor !== undefined && key < cursor.key) {
-				continue;
-			}
-
-			const line: number = cursor !== undefined && cursor.key === key ? (cursor.line ?? 0) : 0;
-			matches.push(...await searchFile(access, path, request.query, line, limit + 1 - matches.length, signal));
-			if (matches.length > limit) {
-				matches.pop();
-				const last: TSearchPage["matches"][number] | undefined = matches.at(-1);
-				if (last !== undefined) {
-					return {
-						status: "ok", directory: contents.path, matches,
-						nextCursor: pageCursor({ scope, key: searchKey(contents.path, last.path), line: last.line }),
-					};
-				}
-			}
-		}
-
-		return { status: "ok", directory: contents.path, matches };
 	}
 
-	return { listFiles, readFile, searchFiles, preparePatch: access.preparePatch };
+	return { listFiles, findFiles, readFile, searchFiles, supportsGit: access.resolvePath !== undefined,
+		preparePatch: access.preparePatch };
 }

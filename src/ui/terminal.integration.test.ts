@@ -1027,12 +1027,15 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		}
 
 		const persisted: ISessionEvent[] = await readFixtureEvents(stateRoot, id);
-		const [created, turn, intent, started, settlement, finish]: readonly ISessionEvent[] = persisted;
+		const [created, turn, proposal, intent, started, settlement, finish]: readonly ISessionEvent[] = persisted;
 		assert.equal(created?.data.type, "session.created");
 		assert.equal(created.sessionId, id);
 		assert.equal(turn?.data.type, "turn.started");
 		assert.equal(turn.data.prompt, "m0-edit");
+		assert.equal(proposal?.data.type, "tool.started");
+		assert.equal(proposal.data.tool, "execCommand");
 		assert.equal(intent?.data.type, "operation.started");
+		assert.deepEqual(intent.data.call, proposal.data.call);
 		assert.equal(intent.data.tool, "execCommand");
 		assert.equal(intent.data.turnId, turn.data.turnId);
 		if (killed) {
@@ -1170,7 +1173,8 @@ async function planConpty(): Promise<void> {
 			callTool(response, "m3-propose2", "proposePlan", {
 				goal: "m3-plan-revised", steps: ["prepare changes"], acceptance: ["verify before finishing"],
 			});
-		} else if (last?.role === "user" && last.content?.startsWith("实施已批准的计划 v2") === true) {
+		} else if (last?.role === "user" && last.content?.includes("当前用户输入：\n实施已批准的计划 v2") === true) {
+			assert.match(last.content, /^计划 v2 · 已完成 0\/1/u);
 			assert.match(last.content, /m3-plan-revised/u);
 			callTool(response, "m3-host", "execCommand", {
 				command: "Write-Output 'fixture should remain denied'", description: "m3-host-approval",

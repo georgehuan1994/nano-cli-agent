@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { ModelMessage } from "ai";
+import type { ModelMessage, ToolCallPart, ToolResultPart } from "ai";
 import { MockLanguageModelV2 } from "ai/test";
 import { countTokens } from "gpt-tokenizer";
 
 import type { IOpenAIConfig } from "../../types.js";
+import { readHistoryItem } from "../tools/history.js";
 import { ContextWindow } from "./contextWindow.js";
 import { type HistoryTurn, SessionHistory } from "./sessionHistory.js";
 
@@ -245,3 +246,57 @@ async function keepReadSource(): Promise<void> {
 }
 
 void test("ContextWindow 缩短 readHistoryItem 返回时保留来源 ID 与 Unicode nextOffset", keepReadSource);
+
+/** 让整批长日志越过模型预览上限，确认调用顺序、头尾、错误位置和压缩后的原文回查 */
+async function largeBatch(): Promise<void> {
+	const turn: HistoryTurn = new SessionHistory().begin("按计划 v3，只检查入口，还未验收退出码");
+	const calls: ToolCallPart[] = [];
+	const results: ToolResultPart[] = [];
+	const prefix: string = "开头\n" + "🟢".repeat(17_000);
+	for (let index: number = 0; index < 10; index++) {
+		const toolCallId: string = "job-" + String(index);
+		const toolName: string = "execCommand";
+		calls.push({ type: "tool-call", toolName, toolCallId, input: { command: "test" } });
+		const log: string = prefix + "ERROR " + toolCallId + "\n" + "✓".repeat(4_000) + "结尾";
+		results.push({ type: "tool-result", toolName, toolCallId, output: { type: "text", value: log } });
+	}
+
+	turn.stage([{ role: "assistant", content: calls }, { role: "tool", content: results }]);
+	const model: MockLanguageModelV2 = summaryModel();
+	const wide: ContextWindow = new ContextWindow({ ...config, contextWindow: undefined }, {}, model, turn);
+	const batch: ModelMessage | undefined = (await wide.prepare()).at(-1);
+	assert.ok(batch?.role === "tool");
+	assert.ok(Buffer.byteLength(JSON.stringify(batch.content)) < 32 * 1024);
+	const offset: number = Array.from(prefix).length;
+	for (const [index, part] of batch.content.entries()) {
+		assert.equal(part.toolCallId, "job-" + String(index));
+		const preview: string = JSON.stringify(part.output);
+		assert.match(preview, /开头.*ERROR job-\d.*结尾.*readHistoryItem/u);
+		assert.ok(preview.includes(`offset=${String(offset)}`));
+	}
+
+	turn.stage(toolStep("next", "未验收入口行为"));
+	const narrow: ContextWindow = new ContextWindow(config, {}, model, turn);
+	const messages: string = JSON.stringify(await narrow.prepare());
+	assert.match(messages, /计划 v3，只检查入口，还未验收退出码/u);
+	assert.match(messages, /未验收入口行为/u);
+	const id: string | undefined = turn.entries[2]?.items[0]?.id;
+	assert.ok(id !== undefined && messages.includes(`id=${id} offset=${String(offset)}`));
+	assert.equal(readHistoryItem(turn, { id, offset, limit: 11 }).text, "ERROR job-0");
+	assert.match(JSON.stringify(model.doGenerateCalls[0]?.prompt), /outstanding acceptance criteria/u);
+}
+
+void test("ContextWindow 限制批次字节并保留关键 error、首尾和压缩后回查位置", largeBatch);
+
+/** 验证新追加的作业报告重新计入同一上下文的固定输入成本 */
+async function newPromptBudget(): Promise<void> {
+	const turn: HistoryTurn = new SessionHistory().begin("继续");
+	const model: MockLanguageModelV2 = summaryModel();
+	const window: ContextWindow = new ContextWindow(config, {}, model, turn);
+	const initial: ModelMessage[] = await window.prepare();
+	await assert.rejects(window.prepare(" 新作业".repeat(1_500)), /系统提示.*超过输入预算/u);
+	assert.equal(model.doGenerateCalls.length, 0);
+	assert.deepEqual(await window.prepare(), initial);
+}
+
+void test("ContextWindow 每步重算新 system 提示且超限时不发送摘要", newPromptBudget);

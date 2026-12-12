@@ -464,7 +464,7 @@ class TerminalView {
 		}
 
 		this.terminal.update(state.jobs, this.renderer.height);
-		const empty: boolean = state.messages.length === 0 && state.liveTools.length === 0
+		const empty: boolean = state.messages.length === 0
 			&& !busy;
 		this.welcome.root.visible = empty && !this.inputBlocked;
 		this.transcript.root.visible = !this.welcome.root.visible;
@@ -491,7 +491,7 @@ class TerminalView {
 		this.historyIndex = undefined;
 		this.unsent = undefined;
 		// 消息编号在各会话内独立分配，清空旧行后再绘制新会话
-		this.transcript.update({ ...state, messages: [], liveTools: [], streamingText: undefined });
+		this.transcript.update({ ...state, messages: [], streamingText: undefined });
 		this.transcript.view.scrollTo(Infinity);
 	}
 
@@ -644,13 +644,7 @@ class TerminalView {
 		}
 
 		if (lines.length < 2 && !this.terminal.focused) {
-			for (const job of state.jobs) {
-				if (job.status === "running" || job.status === "stopping") {
-					const title: string = safeTerminalText(job.description).replace(/\s+/gu, " ");
-					lines.push(`作业 · ${job.status === "running" ? "运行中" : "回收中"} · ${title}`);
-					break;
-				}
-			}
+			this.appendActivity(lines, state);
 		}
 
 		if (lines.length === 0 && !this.commandMenu.visible && this.editor.plainText === "") {
@@ -662,6 +656,25 @@ class TerminalView {
 		if (activity !== this.activityText) {
 			this.activityText = activity;
 			this.activity.content = activity;
+		}
+	}
+
+	/**
+	 * 在不覆盖交互提示的前提下展示批准计划或当前后台工作
+	 * @param lines 已排入的状态提示
+	 * @param state 当前会话状态
+	 */
+	private appendActivity(lines: string[], state: ITerminalState): void {
+		if (state.progress !== undefined) {
+			lines.push(safeTerminalText(state.progress));
+		} else {
+			for (const job of state.jobs) {
+				if (job.status === "running" || job.status === "stopping") {
+					const title: string = safeTerminalText(job.description).replace(/\s+/gu, " ");
+					lines.push(`作业 · ${job.status === "running" ? "运行中" : "回收中"} · ${title}`);
+					break;
+				}
+			}
 		}
 	}
 

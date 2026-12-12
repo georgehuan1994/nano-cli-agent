@@ -42,7 +42,9 @@ export interface IWriteStdinInput extends ISessionIdInput {
 	chars?: string | undefined;
 	/** 上一页的续读字节位置 */
 	cursor?: number | undefined;
-	/** 等待新增输出或状态变化的毫秒数 */
+	/** 等待作业结算，期间新增输出不会提前结束等待 */
+	waitForExit?: boolean | undefined;
+	/** 等待新增输出或结算的软上限，单位为毫秒 */
 	waitMs?: number | undefined;
 	/** 关闭管道输入以发送 EOF */
 	closeStdin?: boolean | undefined;
@@ -341,22 +343,29 @@ export interface IListFilesInput {
 	limit?: number | undefined;
 }
 
+export interface IFindFilesInput extends IListFilesInput {
+	/** 以搜索目录为基准的路径 glob，省略时包含全部候选 */
+	glob?: string | undefined;
+}
+
 export interface IReadFileInput {
 	/** 要读取的文件路径 */
 	path: string;
 	/** 从 1 开始的行号 */
 	startLine?: number | undefined;
+	/** 首行的起始 Unicode 码点列，从 1 开始 */
+	startColumn?: number | undefined;
 	/** 单页最多读取的行数，默认 100 */
 	maxLines?: number | undefined;
 }
 
-export interface ISearchFilesInput {
+export interface ISearchFilesInput extends IFindFilesInput {
 	/** 区分大小写的字面量文本 */
 	query: string;
-	/** 要搜索的目录，省略时使用工作区根 */
-	directory?: string | undefined;
-	/** 后端给出的续页位置 */
-	cursor?: string | undefined;
+	/** 返回命中行或仅返回去重后的文件名 */
+	mode?: "lines" | "files" | undefined;
+	/** 命中行前后各自包含的行数，最多 5 行 */
+	contextLines?: number | undefined;
 	/** 单页匹配数上限，默认 20 */
 	limit?: number | undefined;
 }
@@ -378,11 +387,19 @@ interface IFileEntry {
 interface IFileLine {
 	/** 从 1 开始的文件行号 */
 	line: number;
+	/** 分片起始码点列，从 1 开始 */
+	startColumn?: number;
+	/** 分片末尾码点列，含该列 */
+	endColumn?: number;
 	/** 此行的文本内容 */
 	text: string;
 }
 
 interface IFileMatch extends IFileLine {
+	/** 命中行之前的有界文本 */
+	before?: IFileLine[];
+	/** 命中行之后的有界文本 */
+	after?: IFileLine[];
 	/** 命中项所在的已解析文件路径 */
 	path: string;
 }
@@ -405,6 +422,10 @@ export type TReadFileResult = IExecutionFailure | {
 	path: string;
 	/** 各行及其来源行号 */
 	lines: IFileLine[];
+	/** 当前行还有剩余文本时，下一段的起始码点列 */
+	nextColumn?: number;
+	/** 未读完当前范围的原因 */
+	truncatedBy?: "bytes" | "budget";
 	/** 有后续内容时提供的行号 */
 	nextLine?: number | undefined;
 } | {
@@ -418,15 +439,33 @@ export type TReadFileResult = IExecutionFailure | {
 	message: string;
 };
 
-export type TSearchFilesResult = IExecutionFailure | {
-	/** 搜索完成 */
+export interface IFileQueryPage {
+	/** 本页查询已完成 */
 	status: "ok";
 	/** 搜索范围的实际目录 */
 	directory: string;
-	/** 本页字面量匹配 */
-	matches: IFileMatch[];
+	/** 本页略过对象的分类计数 */
+	skipped?: Partial<Record<"binary" | "unreadable" | "unsupported" | "filtered" | "longLine", number>>;
+	/** 实际采用的路径来源，Git 自动排除未跟踪且被忽略的文件 */
+	source?: "git" | "directory";
+	/** 本页提前结束的原因 */
+	truncatedBy?: "limit" | "bytes";
+	/** 存在被截短的命中行或上下文 */
+	clipped?: true;
 	/** 存在后续匹配时提供的游标 */
 	nextCursor?: string | undefined;
+}
+
+export type TFindFilesResult = IExecutionFailure | IFileQueryPage & {
+	/** 可直接传入 readFile 的文件绝对路径 */
+	files: string[];
+};
+
+export type TSearchFilesResult = IExecutionFailure | IFileQueryPage & {
+	/** 本页字面量匹配，仅文件名模式下为空 */
+	matches: IFileMatch[];
+	/** 仅文件名模式下的去重路径 */
+	files?: string[];
 };
 
 interface IPatchConflict {
@@ -467,6 +506,14 @@ export type TPreparedPatch = IExecutionFailure | {
 };
 
 export interface IFileBackend {
+	/** 仅真实磁盘后端允许查询本地 Git 工作树 */
+	readonly supportsGit?: boolean;
+	/**
+	 * 按路径筛选候选，不提前读取正文
+	 * @param request 已解析的目录、路径过滤和续页条件
+	 * @param signal 关闭查询时停止枚举
+	 */
+	findFiles?(request: IResolvedFileRequest & IFindFilesInput, signal: AbortSignal): Promise<TFindFilesResult>;
 	/**
 	 * 枚举目录，操作时确认实际打开的对象
 	 * @param request 已解析目标和分页条件
@@ -477,8 +524,11 @@ export interface IFileBackend {
 	 * 确认并读取实际打开的文件
 	 * @param request 已解析目标和行号范围
 	 * @param signal 当前读取请求的取消信号
+	 * @param pageLimit 当前步骤允许返回的文本码点数
 	 */
-	readFile(request: IResolvedFileRequest & IReadFileInput, signal: AbortSignal): Promise<TReadFileResult>;
+	readFile(
+		request: IResolvedFileRequest & IReadFileInput, signal: AbortSignal, pageLimit?: number,
+	): Promise<TReadFileResult>;
 	/**
 	 * 在实际打开的目录里按字面量搜索
 	 * @param request 已解析目标、查询文本和分页条件

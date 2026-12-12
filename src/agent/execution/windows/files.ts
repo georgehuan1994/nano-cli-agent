@@ -5,7 +5,7 @@ import { win32 } from "node:path";
 import { createFileBackend, type IDirectoryContents, type ITextFileReader } from "../files.js";
 import type { IExecutionFailure, IFileBackend, TPreparedPatch } from "../types.js";
 import { prepareWindowsPatch, type TWorkspacePatchWriter } from "./patch.js";
-import { WindowsPathError, withVerifiedWindowsPath } from "./paths.js";
+import { resolveWindowsPath, WindowsPathError, withVerifiedWindowsPath } from "./paths.js";
 
 /**
  * 在目录句柄保护其路径时枚举条目
@@ -70,6 +70,6 @@ export function createWindowsFileBackend(writeWorkspace: TWorkspacePatchWriter):
 
 	return createFileBackend({
 		separator: win32.sep, join: win32.join.bind(win32), relative: win32.relative.bind(win32),
-		directory, file, failure, preparePatch,
+		directory, file, failure, preparePatch, resolvePath: resolveWindowsPath,
 	});
 }

@@ -1,11 +1,10 @@
-import { execFile, type ExecFileOptionsWithBufferEncoding } from "node:child_process";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { promisify } from "node:util";
 
 import { MAX_FILE_PAGE_BYTES } from "../execution/files.js";
 import type { ExecutionSession } from "../execution/session.js";
 import type { TListFilesResult, TReadFileResult } from "../execution/types.js";
-import { findWorkspaceGit, gitWorkspaceEnvironment, type ISessionWorkspace } from "./workspace.js";
+import { gitReferencePaths, validPart } from "./fileCandidates.js";
+import type { ISessionWorkspace } from "./workspace.js";
 
 /** 复用执行会话的只读文件入口 */
 export type TFileReferenceFiles = Pick<ExecutionSession, "listFiles" | "readFile">;
@@ -52,7 +51,6 @@ interface IResolvedFileReference {
 type TTextPage = Extract<TReadFileResult, { status: "ok" }>;
 type TTextLine = TTextPage["lines"][number];
 
-const execGit: typeof execFile.__promisify__ = promisify(execFile);
 const maxExcerptBytes: number = 64 * 1024;
 const previewLines: number = 8;
 const previewLineBytes: number = 512;
@@ -118,15 +116,6 @@ function parseFileRanges(prompt: string): IFileRange[] {
 	}
 
 	return ranges;
-}
-
-/**
- * 判断路径分量能否作为普通文件引用的一部分
- * @param part 用户引用或已枚举路径中的一个分量
- */
-function validPart(part: string): boolean {
-	return part !== "" && part !== "." && part !== ".." && part.toLowerCase() !== ".git" && !part.includes("\0") &&
-		(process.platform !== "win32" || !/[:\\]/u.test(part));
 }
 
 /**
@@ -223,7 +212,7 @@ async function loadReference(
 	const lines: string[] = [];
 	let used: number = 0;
 	let resolvedThroughLine: number = startLine;
-	let truncated: boolean = last.line < endLine;
+	let truncated: boolean = last.line < endLine || page.nextColumn !== undefined;
 	for (const line of page.lines) {
 		const separatorBytes: number = lines.length === 0 ? 0 : 1;
 		const remaining: number = MAX_FILE_PAGE_BYTES - used - separatorBytes;
@@ -246,48 +235,6 @@ async function loadReference(
 	}
 
 	return { reference: { ...range, resolvedThroughLine, truncated }, text: lines.join("\n") };
-}
-
-/**
- * 从 Git 根取得已跟踪或未忽略路径，按 NUL 分割以保留文件名原样
- * @param root 已解析的 Git 工作树根
- * @param signal 关闭选择器时取消列表查询
- */
-async function gitReferencePaths(root: string, signal: AbortSignal): Promise<readonly string[]> {
-	const git: string | undefined = await findWorkspaceGit(root);
-	signal.throwIfAborted();
-	if (git === undefined) {
-		throw new Error("PATH 上找不到工作区以外的 Git。");
-	}
-
-	const options: ExecFileOptionsWithBufferEncoding = {
-		cwd: root, env: gitWorkspaceEnvironment(), signal, windowsHide: true, timeout: 10_000,
-		maxBuffer: 16 * 1024 * 1024, encoding: "buffer",
-	};
-	const stdout: Buffer = (await execGit(git, [
-		"--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-	], options)).stdout;
-	const paths: Set<string> = new Set();
-	const decoder: TextDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-	for (let start: number = 0; start < stdout.length;) {
-		const end: number = stdout.indexOf(0, start);
-		if (end < 0) {
-			throw new Error("Git 文件列表没有完整结束。");
-		}
-
-		try {
-			const path: string = decoder.decode(stdout.subarray(start, end));
-			if (path.split("/").every(validPart)) {
-				paths.add(path);
-			}
-		} catch {
-			// 非 UTF-8 文件名无法用草稿字符串无歧义地引用
-		}
-
-		start = end + 1;
-	}
-
-	return [...paths].sort();
 }
 
 /**

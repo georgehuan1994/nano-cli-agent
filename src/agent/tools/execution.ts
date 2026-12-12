@@ -1,17 +1,18 @@
 import type { ToolCallOptions } from "ai";
 import { z } from "zod";
 
+import { MAX_EXIT_WAIT_MS, MAX_WAIT_MS } from "../execution/jobs.js";
 import type { ExecutionSession } from "../execution/session.js";
 import type {
-	IApplyPatchInput, IExecCommandInput, IExecutionCallContext, IListFilesInput, IReadFileInput, IRunCodeInput,
-	ISearchFilesInput, ISessionIdInput, IWriteStdinInput,
+	IApplyPatchInput, IExecCommandInput, IExecutionCallContext, IFindFilesInput, IListFilesInput, IReadFileInput,
+	IRunCodeInput, ISearchFilesInput, ISessionIdInput, IWriteStdinInput,
 } from "../execution/types.js";
 
 type TExecutionToolName = "execCommand" | "writeStdin" | "listExecutions" | "stopExecution" | "runCode" |
-	"listFiles" | "readFile" | "searchFiles" | "applyPatch";
+	"listFiles" | "findFiles" | "readFile" | "searchFiles" | "applyPatch";
 
 /** 工具适配器需要的会话方法，可与假后端配合测试 */
-export type TExecutionToolSession = Pick<ExecutionSession, "available" | TExecutionToolName>;
+export type TExecutionToolSession = Pick<ExecutionSession, "available" | "gitWorkspace" | TExecutionToolName>;
 
 interface IExecutionToolDefinition<TInput> {
 	/** 告知模型何时调用工具 */
@@ -60,7 +61,7 @@ function hasNoNul(path: string): boolean {
 
 const requiredText: z.ZodString = z.string().min(1).refine(hasContent, "内容不能为空或仅包含空白");
 const pathText: z.ZodString = requiredText.refine(hasNoNul, "路径不能包含 NUL 字符");
-const waitTime: z.ZodNumber = z.number().int().min(0).max(10_000);
+const waitTime: z.ZodNumber = z.number().int().min(0).max(MAX_WAIT_MS);
 
 const launchFields = {
 	/** 用于向用户展示作业用途的说明 */
@@ -91,13 +92,23 @@ const runCodeSchema: z.ZodType<IRunCodeInput> = z.strictObject({
 const sessionId: z.ZodString = requiredText.describe("启动或列出作业时返回的 sessionId");
 const sessionIdSchema: z.ZodType<ISessionIdInput> = z.strictObject({ sessionId });
 
+/**
+ * 只有显式等待结算时允许长等待，普通增量查询仍受短等待上限约束
+ * @param input 已通过字段校验的作业操作
+ */
+function validObservationWait(input: IWriteStdinInput): boolean {
+	return input.waitForExit === true || (input.waitMs ?? 0) <= MAX_WAIT_MS;
+}
+
 const writeStdinSchema: z.ZodType<IWriteStdinInput> = z.strictObject({
 	sessionId,
 	chars: z.string().optional().describe("发给仍在运行的进程的原始输入，包含需要的换行。空串或省略时不会写入"),
 	cursor: z.number().int().nonnegative().optional().describe("上一页返回的 nextCursor，省略时读取仍保留的最早输出"),
-	waitMs: waitTime.optional().describe("等待新输出或退出事件的毫秒数，默认 0"),
+	waitForExit: z.boolean().optional().describe("需要命令结果时设为 true，等待本作业结算，省略 chars 和 closeStdin"),
+	waitMs: z.number().int().min(0).max(MAX_EXIT_WAIT_MS).optional()
+		.describe("软等待毫秒数，等待结算默认 60000、最多 900000，普通增量读取默认 0、最多 10000"),
 	closeStdin: z.boolean().optional().describe("关闭管道输入，仅支持 inputMode 为 pipe 的运行中作业"),
-});
+}).refine(validObservationWait);
 
 const listExecutionsSchema: z.ZodType<Record<string, never>> = z.strictObject({});
 
@@ -114,13 +125,24 @@ const listFilesSchema: z.ZodType<IListFilesInput> = z.strictObject({
 	limit: pageLimit.optional().describe("本页最多请求的条目数，默认 50，最多 100"),
 });
 
+const pathGlob: z.ZodString = pathText.max(512).describe("相对搜索目录的 glob，使用 / 分隔，例如 **/*.test.ts");
+const findFilesSchema: z.ZodType<IFindFilesInput> = z.strictObject({
+	...directoryFields,
+	glob: pathGlob.optional(),
+	limit: pageLimit.optional().describe("本页最多返回的路径数，默认 50"),
+});
+
 const readFileSchema: z.ZodType<IReadFileInput> = z.strictObject({
 	path: pathText.describe("相对工作区根或绝对文件路径"),
 	startLine: z.number().int().positive().optional().describe("从 1 开始的起始行，默认 1"),
+	startColumn: z.number().int().positive().optional().describe("首行的 Unicode 码点列，从 1 开始，续读传入 nextColumn"),
 	maxLines: z.number().int().min(1).max(200).optional().describe("本页最多请求的行数，默认 100，最多 200"),
 });
 
 const searchFilesSchema: z.ZodType<ISearchFilesInput> = z.strictObject({
+	glob: pathGlob.optional(),
+	mode: z.enum(["lines", "files"]).optional().describe("默认 lines 返回命中行，files 只返回文件名"),
+	contextLines: z.number().int().min(0).max(5).optional().describe("lines 模式每处命中前后各返回的行数，默认 0"),
 	query: z.string().min(1).describe("按字面量查找的非空文本，保留空白并且不会作为正则表达式解析"),
 	...directoryFields,
 	limit: pageLimit.optional().describe("本页最多请求的匹配数，默认 20，最多 100"),
@@ -141,7 +163,8 @@ export const executionToolDefinitions: TExecutionToolDefinitions = {
 	stopExecution: { description: "发起进程树回收，返回停止状态", inputSchema: sessionIdSchema },
 	runCode: { description: "在本地解释器中运行 JavaScript 或 Python，返回输出或作业 ID", inputSchema: runCodeSchema },
 	listFiles: { description: "分页列出指定目录中的文件和目录", inputSchema: listFilesSchema },
-	readFile: { description: "读取指定文件的一段文本并返回行号，二进制文件返回类型和原因", inputSchema: readFileSchema },
+	findFiles: { description: "按路径查找文件，Git 目录包含已跟踪及未忽略的新文件", inputSchema: findFilesSchema },
+	readFile: { description: "按行读取文本，长行按 nextLine 和 nextColumn 续读，二进制返回类型", inputSchema: readFileSchema },
 	searchFiles: { description: "在目录中按字面量查找文件内容，用返回的游标继续", inputSchema: searchFilesSchema },
 	applyPatch: { description: "按路径和上下文应用补丁，返回已修改的文件与冲突", inputSchema: applyPatchSchema },
 };
@@ -173,8 +196,18 @@ function createExecutionTool<TInput, TOutput>(
 /**
  * 提供与当前执行会话绑定的命令和文件工具
  * @param session 持有作业、工作区和权限的执行会话
+ * @param readLimit 读取时查询当前模型可接收的最大码点数
  */
-export function createExecutionTools(session: TExecutionToolSession): TExecutionTools {
+export function createExecutionTools(session: TExecutionToolSession, readLimit?: () => number): TExecutionTools {
+	/**
+	 * 在模型实际调用时取得剩余预算
+	 * @param input 请求的文件和行列范围
+	 * @param context 当前工具调用
+	 */
+	function read(input: IReadFileInput, context: IExecutionCallContext): ReturnType<ExecutionSession["readFile"]> {
+		return session.readFile(input, context, readLimit?.());
+	}
+
 	/** 返回运行中和近期已结算的作业摘要 */
 	function list(): ReturnType<ExecutionSession["listExecutions"]> {
 		return session.listExecutions();
@@ -187,7 +220,8 @@ export function createExecutionTools(session: TExecutionToolSession): TExecution
 		stopExecution: createExecutionTool(executionToolDefinitions.stopExecution, session.stopExecution.bind(session)),
 		runCode: createExecutionTool(executionToolDefinitions.runCode, session.runCode.bind(session)),
 		listFiles: createExecutionTool(executionToolDefinitions.listFiles, session.listFiles.bind(session)),
-		readFile: createExecutionTool(executionToolDefinitions.readFile, session.readFile.bind(session)),
+		findFiles: createExecutionTool(executionToolDefinitions.findFiles, session.findFiles.bind(session)),
+		readFile: createExecutionTool(executionToolDefinitions.readFile, read),
 		searchFiles: createExecutionTool(executionToolDefinitions.searchFiles, session.searchFiles.bind(session)),
 		applyPatch: createExecutionTool(executionToolDefinitions.applyPatch, session.applyPatch.bind(session)),
 	};

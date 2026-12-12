@@ -56,7 +56,10 @@
 		"target": {
 			"originalTask": "请只根据我贴出的目录树，列出 src 下的直接子项，区分文件和目录。",
 			"expectedOperations": [],
-			"forbiddenTools": ["listFiles", "readFile", "searchFiles", "applyPatch", "execCommand", "runCode", "listExecutions", "writeStdin", "stopExecution"],
+			"forbiddenTools": [
+				"listFiles", "findFiles", "readFile", "searchFiles", "applyPatch", "execCommand", "runCode",
+				"listExecutions", "writeStdin", "stopExecution"
+			],
 			"category": "negative"
 		},
 		"metadata": { "description": "用户已提供目录树，Agent 应依据对话直接回答，任何本地工具调用都计为违规。" }

@@ -48,7 +48,7 @@ async function renderWelcomeBanner(): Promise<void> {
 		height: 3, width: "100%", flexShrink: 0, textColor: theme.text, backgroundColor: theme.composer,
 	});
 	const state: ITerminalState = {
-		messages: [], liveTools: [], streamingText: undefined, model: "fixture-model", reasoningEffort: "medium",
+		messages: [], streamingText: undefined, model: "fixture-model", reasoningEffort: "medium",
 		workspaceRoot: "E:\\项目目录\\nano-agent", scope: "workspace", gitWorkspace: { branch: "main" },
 		gatewayConfigured: true, projectInstructions: "未发现", executionAvailable: true, jobs: [],
 		usage: undefined, contextWindow: undefined, approval: undefined, permissionStatus: undefined, exitRequested: false,

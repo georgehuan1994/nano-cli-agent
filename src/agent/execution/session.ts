@@ -10,6 +10,7 @@ import type {
 	IExecutionFailure,
 	IExecutionSummary,
 	IExecutionTerminal,
+	IFindFilesInput,
 	ILaunchRequest,
 	IListFilesInput,
 	IReadFileInput,
@@ -21,6 +22,7 @@ import type {
 	TApplyPatchResult,
 	TExecutionRecorder,
 	TExecutionResult,
+	TFindFilesResult,
 	TLaunchAction,
 	TListFilesResult,
 	TReadFileResult,
@@ -193,6 +195,11 @@ export class ExecutionSession {
 	/** 返回当前会话的默认写入范围 */
 	public get scope(): TWriteScope {
 		return this.#scope;
+	}
+
+	/** 仅为真实磁盘后端绑定工作树审阅目录，内存评估不能访问宿主 Git */
+	public get gitWorkspace(): string | undefined {
+		return this.#state?.backend.files.supportsGit === true ? this.#root : undefined;
 	}
 
 	/** 判断本会话是否可以提供本地工具 */
@@ -552,11 +559,34 @@ export class ExecutionSession {
 	}
 
 	/**
+	 * 按目录和路径 glob 查找文件
+	 * @param input 目录、过滤和分页参数
+	 * @param context 工具调用上下文
+	 */
+	public findFiles(input: IFindFilesInput, context?: IExecutionCallContext): Promise<TFindFilesResult> {
+		const backendRoot: string = this.#root;
+		/**
+		 * 复用后端核验的目录，只返回路径
+		 * @param backend 已启用的后端
+		 * @param path 实际目录
+		 * @param signal 本次查询的有效期
+		 */
+		async function find(backend: IExecutionBackend, path: string, signal: AbortSignal): Promise<TFindFilesResult> {
+			return backend.files.findFiles?.({ ...input, workspaceRoot: backendRoot, path }, signal) ?? unavailable();
+		}
+
+		return this.#read(input.directory ?? ".", "directory", context, find);
+	}
+
+	/**
 	 * 读取有界文本页或二进制文件的类型
 	 * @param input 文件名和起始行、页长
 	 * @param context 工具调用上下文
+	 * @param pageLimit 本步骤可向模型返回的文本码点上限
 	 */
-	public readFile(input: IReadFileInput, context?: IExecutionCallContext): Promise<TReadFileResult> {
+	public readFile(
+		input: IReadFileInput, context?: IExecutionCallContext, pageLimit?: number,
+	): Promise<TReadFileResult> {
 		const { path: requested, startLine = 1, maxLines = 100 }: IReadFileInput = input;
 		/**
 		 * 读取已确认目标的文件内容
@@ -567,7 +597,7 @@ export class ExecutionSession {
 		const read: TReadOperation<TReadFileResult> = (
 			backend: IExecutionBackend, path: string, signal: AbortSignal,
 		): Promise<TReadFileResult> =>
-			backend.files.readFile({ workspaceRoot: this.#root, path, startLine, maxLines }, signal);
+			backend.files.readFile({ ...input, workspaceRoot: this.#root, path, startLine, maxLines }, signal, pageLimit);
 		return this.#read(requested, "file", context, read);
 	}
 
@@ -587,7 +617,7 @@ export class ExecutionSession {
 		const search: TReadOperation<TSearchFilesResult> = (
 			backend: IExecutionBackend, path: string, signal: AbortSignal,
 		): Promise<TSearchFilesResult> =>
-			backend.files.searchFiles({ workspaceRoot: this.#root, path, query, cursor, limit }, signal);
+			backend.files.searchFiles({ ...input, workspaceRoot: this.#root, path, query, cursor, limit }, signal);
 		return this.#read(directory ?? ".", "directory", context, search);
 	}
 

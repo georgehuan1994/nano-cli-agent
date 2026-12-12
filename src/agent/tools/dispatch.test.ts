@@ -129,5 +129,39 @@ async function excludeWrites(): Promise<void> {
 	assert.equal(writes, 0);
 }
 
+/** 验证等待软超时时保留成对结果但不执行同批依赖读取 */
+async function incompleteWait(): Promise<void> {
+	let reads: number = 0;
+	/** 模拟软等待已到期但作业仍活动 */
+	function wait(): object {
+		return { status: "running", sessionId: "J7" };
+	}
+
+	/** 记录是否读取了尚未更新的产物 */
+	function read(): string {
+		reads++;
+		return "旧内容";
+	}
+
+	const tools: ToolSet = {
+		writeStdin: tool({ inputSchema: z.object({ sessionId: z.string(), waitForExit: z.boolean() }), execute: wait }),
+		readFile: tool({ inputSchema: z.object({ path: z.string() }), execute: read }),
+	};
+	const observe: TCall = {
+		type: "tool-call", dynamic: true, toolName: "writeStdin", toolCallId: "wait",
+		input: { sessionId: "J7", waitForExit: true },
+	};
+	const events: TToolEvent[] = [];
+	const result: ToolModelMessage = await dispatchTools([observe, call("readFile", "read")], tools,
+		[], new AbortController().signal, events.push.bind(events));
+	assert.equal(reads, 0);
+	assert.equal(result.content.length, 2);
+	assert.equal(result.content[1]?.output.type, "error-text");
+	assert.match(result.content[1].output.value, /waitForExit/u);
+	assert.equal(events[2]?.type, "tool-call");
+	assert.equal(events[3]?.type, "tool-error");
+}
+
+void test("dispatchTools 在 waitForExit 未结算时跳过依赖调用并配对回交", incompleteWait);
 void test("dispatchTools 并发相邻查询且在 applyPatch 前后读到正确字节，结果按 ID 回交", readWriteBarrier);
 void test("dispatchTools 对隐藏工具、无效输入、重复 ID 和取消不派发写入", excludeWrites);

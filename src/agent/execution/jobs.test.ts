@@ -429,6 +429,58 @@ function outputWindow(): void {
 	assert.equal(restored, Buffer.from(body).subarray(output.startCursor - Buffer.byteLength("旧内容")).toString());
 }
 
+/** 核对带缓冲输出的等待直到真实退出才结束，并能按字节游标找到跨页错误 */
+async function waitForExit(): Promise<void> {
+	const backend: FakeBackend = new FakeBackend();
+	const jobs: ExecutionJobs = new ExecutionJobs(backend);
+	const { sessionId }: IExecutionReport = report(await jobs.run(REQUEST, { yieldTimeMs: 0 }));
+	const prefix: string = "编译中……\n".repeat(3_000);
+	backend.emit("stdout", prefix);
+	const waiting: Promise<TExecutionResult> = jobs.writeStdin({ sessionId, waitForExit: true, waitMs: 30_000 });
+	backend.emit("stderr", "\u001b[31mERR");
+	backend.emit("stderr", "OR missing.ts:42\u001b[0m\n");
+	backend.emit("stdout", "尾部日志".repeat(500));
+	await setImmediate();
+	assert.equal(await Promise.race([waiting, Promise.resolve("pending")]), "pending");
+	backend.child.exit.resolve({ status: "exited", exitCode: 5 });
+	const result: IExecutionReport = report(await waiting);
+	assert.equal(result.exitCode, 5);
+	assert.equal(result.output.truncated, true);
+	assert.ok(result.message !== undefined && result.message.includes(`cursor=${String(Buffer.byteLength(prefix))}`));
+	assert.ok(result.message.includes("ERROR missing.ts:42"));
+	assert.equal(result.message.includes("\u001b"), false);
+	const page: IExecutionReport = report(await jobs.writeStdin({ sessionId, cursor: Buffer.byteLength(prefix) }));
+	assert.equal(page.output.chunks[0]?.text, "ERROR missing.ts:42\n");
+	assert.deepEqual(backend.child.writes, []);
+	assert.equal(backend.child.stops, 0);
+	await jobs.close();
+}
+
+/** 验证等待超时或取消不会回收已交回作业，其他会话不能凭旧编号读取 */
+async function cancelObservation(): Promise<void> {
+	const backend: FakeBackend = new FakeBackend();
+	const jobs: ExecutionJobs = new ExecutionJobs(backend);
+	const other: ExecutionJobs = new ExecutionJobs(new FakeBackend());
+	const { sessionId }: IExecutionReport = report(await jobs.run(REQUEST, { yieldTimeMs: 0 }));
+	const input = { sessionId, waitForExit: true } satisfies Parameters<ExecutionJobs["writeStdin"]>[0];
+	assert.equal((await other.writeStdin(input)).status, "not_found");
+	assert.equal((await jobs.writeStdin({ ...input, waitMs: 900_001 })).status, "invalid_input");
+	assert.equal((await jobs.writeStdin({ ...input, waitMs: 2 })).status, "running");
+	const controller: AbortController = new AbortController();
+	const waiting: Promise<TExecutionResult> = jobs.writeStdin(input, controller.signal);
+	controller.abort();
+	assert.equal((await waiting).status, "cancelled");
+	assert.equal(backend.child.stops, 0);
+	const retry: Promise<TExecutionResult> = jobs.writeStdin(input);
+	backend.child.exit.resolve({ status: "exited", exitCode: 0 });
+	const silent: IExecutionReport = report(await retry);
+	assert.equal(silent.exitCode, 0);
+	assert.deepEqual(silent.output.chunks, []);
+	await Promise.all([jobs.close(), other.close()]);
+}
+
+void test("writeStdin 使用 waitForExit 跳过中间输出并返回退出码和跨页错误", waitForExit);
+void test("writeStdin 等待超时或取消后同一 sessionId 仍能等到无输出的成功退出", cancelObservation);
 void test("ExecutionJobs 软等待交回的 pipe 作业跨轮可写入和读取", handoff);
 void test("ExecutionJobs 非零 exitCode 保留诊断并将已结算作业置为只读", nonzeroExit);
 void test("stopExecution 在 Job 回收确认前保持 stopping 且不重复终止", stopAndWait);

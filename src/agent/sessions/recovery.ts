@@ -2,11 +2,14 @@ import type { IExecutionReport } from "../execution/types.js";
 import type { ICallReference } from "../modelRequests.js";
 import type { ISessionPreferences, IVerificationSource } from "./events.js";
 import { initialPlanState, type IPlanState } from "./plan.js";
+import { approvedProgress, type ITaskProgress, recordProgress } from "./progress.js";
 import type { TSessionEvent, TSessionEventData } from "./store.js";
 
 type TFinishedTurn = Extract<TSessionEventData, { type: "turn.finished" }>;
 
 export interface IRecordedEffect {
+	/** 操作派发时已明确标记正在实施的步骤 */
+	readonly taskStepId?: string;
 	/** 模型请求与该操作的关联，兼容没有调用编号的历史 */
 	readonly call?: ICallReference;
 	/** 操作意图横跨启动、结果和作业退出使用的 ID */
@@ -26,6 +29,8 @@ export interface IRecordedEffect {
 }
 
 export interface IRecordedTurn {
+	/** 此轮最后一条确认的进度，重新规划后仍可查阅 */
+	progress?: ITaskProgress;
 	/** 已接收草稿的身份，用于重建接纳结果 */
 	readonly inputId?: string;
 	/** 保存原始用户输入的稳定轮次 ID */
@@ -43,6 +48,8 @@ export interface IRecordedTurn {
 }
 
 export interface ISessionRecovery {
+	/** 最近批准版本的实施进度 */
+	readonly progress?: ITaskProgress | undefined;
 	/** 可见会话记录按用户发送顺序排列 */
 	readonly turns: readonly IRecordedTurn[];
 	/** 最近一条实际作业结算的 ISO 时间 */
@@ -58,6 +65,7 @@ export class SessionRecords {
 	readonly #turns: Map<string, IRecordedTurn> = new Map();
 	#lastJobAt: string | undefined;
 	#plan: IPlanState = initialPlanState;
+	#progress: ITaskProgress | undefined;
 	#preferences: ISessionPreferences = {};
 
 	/**
@@ -73,7 +81,12 @@ export class SessionRecords {
 	/** 读取当前收集到的轮次以及最近的作业结算时间 */
 	public snapshot(): ISessionRecovery {
 		return { turns: [...this.#turns.values()], lastJobAt: this.#lastJobAt, plan: this.plan,
-			preferences: this.preferences };
+			preferences: this.preferences, ...(this.progress === undefined ? {} : { progress: this.progress }) };
+	}
+
+	/** 读取当前获批任务的完整进度 */
+	public get progress(): ITaskProgress | undefined {
+		return this.#progress;
 	}
 
 	/** 返回当前规划快照，无需复制历史轮次 */
@@ -103,16 +116,19 @@ export class SessionRecords {
 
 		if (data.type === "plan.changed") {
 			this.#plan = data.plan;
+			this.#progress = undefined;
 			return;
 		}
 
 		if (data.type === "turn.started") {
 			if (data.approvedPlan !== undefined) {
 				this.#plan = { active: false, revision: data.approvedPlan.version };
+				this.#progress = approvedProgress(data.approvedPlan);
 			}
 
 			this.#turns.set(data.turnId, {
 				id: data.turnId, prompt: data.prompt, effects: new Map(),
+				...(this.#progress === undefined || data.rerunOf !== undefined ? {} : { progress: this.#progress }),
 				...(data.inputId === undefined ? {} : { inputId: data.inputId }),
 				...(data.rerunOf === undefined ? {} : { rerunOf: data.rerunOf }),
 			});
@@ -125,18 +141,40 @@ export class SessionRecords {
 		}
 
 		switch (data.type) {
+			case "tool.started":
+			case "tool.finished":
+				// 工具预览由时间线单独维护，不能把它当作实际执行结果
+				break;
+			case "progress.updated":
+				this.#progress = recordProgress(this.#progress, data.change);
+				turn.progress = this.#progress;
+				break;
 			case "turn.finished":
 				turn.finish = data;
 				turn.finishAt = at;
 				if (data.plan !== undefined) {
 					this.#plan = data.plan;
+					this.#progress = undefined;
 				}
 
 				break;
-			case "operation.started":
+			case "operation.started": {
+				let taskStepId: string | undefined;
+				if (turn.progress?.invalidated === undefined) {
+					for (const step of turn.progress?.steps ?? []) {
+						if (step.status === "in_progress") {
+							taskStepId = step.taskStepId;
+							break;
+						}
+					}
+				}
+
 				turn.effects.set(data.operationId, { id: data.operationId, tool: data.tool, target: data.target,
+					...(taskStepId === undefined ? {} : { taskStepId }),
 					...(data.call === undefined ? {} : { call: data.call }) });
 				break;
+			}
+
 			case "operation.finished": {
 				const effect: IRecordedEffect | undefined = turn.effects.get(data.operationId);
 				if (effect !== undefined) {

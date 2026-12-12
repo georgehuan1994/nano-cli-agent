@@ -232,7 +232,7 @@ async function rejectTurnBeforeModel(context: TestContext): Promise<void> {
 async function rejectDispatchBeforeWrite(context: TestContext): Promise<void> {
 	const fixture: IRuntimeFixture = await runtimeFixture(context, "operation.started");
 	await fixture.runtime.startTurn("请改文件");
-	assert.deepEqual(fixture.attempts, ["session.created", "turn.started", "operation.started"]);
+	assert.deepEqual(fixture.attempts, ["session.created", "turn.started", "tool.started", "operation.started"]);
 	assert.equal(fixture.requests.length, 1);
 	assert.deepEqual(fixture.effects, []);
 	assert.equal(await readFile(fixture.target, "utf8"), "before\n");
@@ -255,7 +255,9 @@ async function retainAppliedAfterLogFailure(context: TestContext): Promise<void>
 	assert.equal(fixture.journal.events.at(-1)?.data.type, "operation.started");
 	await fixture.runtime.startTurn("重复提交文件改动");
 	assert.equal(fixture.requests.length, 1);
-	assert.deepEqual(fixture.attempts, ["session.created", "turn.started", "operation.started", "operation.finished"]);
+	assert.deepEqual(fixture.attempts, [
+		"session.created", "turn.started", "tool.started", "operation.started", "operation.finished",
+	]);
 }
 
 /**
@@ -310,7 +312,8 @@ async function compareRecovery(context: TestContext): Promise<void> {
 		stepId: 1, attemptId: 1, calls: [{ toolCallId: "patch-call", toolName: "applyPatch", outcome: "returned" }],
 	});
 	assert.equal(failed.attempts[1]?.finishReason, "length");
-	const intent: TSessionEventData | undefined = fixture.journal.events[2]?.data;
+	assert.equal(fixture.journal.events[2]?.data.type, "tool.started");
+	const intent: TSessionEventData | undefined = fixture.journal.events[3]?.data;
 	assert.equal(intent?.type, "operation.started");
 	assert.deepEqual(intent.call, { stepId: 1, attemptId: 1, index: 0, toolCallId: "patch-call" });
 	const prefix: TSessionEvent[] = [...fixture.journal.events];
@@ -594,7 +597,7 @@ async function persistPlanAnswer(context: TestContext): Promise<void> {
 		const originalQuestion: IPlanQuestion | undefined = runtime.plan.question;
 		assert.ok(originalQuestion !== undefined);
 		const questionId: string = originalQuestion.id;
-		assert.equal(journal.events.at(-1)?.version, 4);
+		assert.equal(journal.events.at(-1)?.version, 5);
 		await runtime.close();
 
 		const reopened: ISessionJournal = await store.open(workspace, journal.id);
