@@ -11,9 +11,9 @@ import type { GptEncoding } from "gpt-tokenizer/GptEncoding";
 import { DEFAULT_ENCODING, type EncodingName, modelToEncodingMap } from "gpt-tokenizer/mapping";
 
 import type { IOpenAIConfig } from "../../types.js";
+import type { ModelRequests } from "../modelRequests.js";
 import { deepSeekReasoningOrigin, filterCompatibleMessages, portableModelMessage } from "../system/filterMessages.js";
 import { INTERACTIVE_SYSTEM_PROMPT, SUMMARY_SYSTEM_PROMPT } from "../system/prompt.js";
-import type { TurnBudget } from "../turnBudget.js";
 import type { HistoryTurn, IHistoryCheckpoint, IHistoryEntry, IHistoryItem } from "./sessionHistory.js";
 
 const TEXT_OPTIONS: { disallowedSpecial: Set<string> } = { disallowedSpecial: new Set() };
@@ -286,7 +286,7 @@ export class ContextWindow {
 	private readonly systemPrompt: string;
 	private readonly signal: AbortSignal | undefined;
 	private readonly onSummaryUsage: ((usage: LanguageModelUsage) => void) | undefined;
-	private readonly budget: TurnBudget | undefined;
+	private readonly requests: ModelRequests | undefined;
 	private state: IHistoryCheckpoint;
 	private readLimit: number = 16_000;
 	private encoding: GptEncoding | undefined;
@@ -302,12 +302,12 @@ export class ContextWindow {
 	 * @param abortSignal 用户取消本轮请求时中止摘要
 	 * @param onSummaryUsage 获得摘要请求的实际用量后通知调用方
 	 * @param systemPrompt 主模型本轮固定的完整系统提示
-	 * @param budget 与普通模型请求共享的轮次预算
+	 * @param requests 与普通模型共用的实际请求记录
 	 */
 	public constructor(
 		config: IOpenAIConfig, tools: ToolSet, model: LanguageModel, turn: HistoryTurn,
 		abortSignal?: AbortSignal, onSummaryUsage?: (usage: LanguageModelUsage) => void,
-		systemPrompt: string = INTERACTIVE_SYSTEM_PROMPT, budget?: TurnBudget,
+		systemPrompt: string = INTERACTIVE_SYSTEM_PROMPT, requests?: ModelRequests,
 	) {
 		this.config = config;
 		this.tools = tools;
@@ -316,7 +316,7 @@ export class ContextWindow {
 		this.systemPrompt = systemPrompt;
 		this.signal = abortSignal;
 		this.onSummaryUsage = onSummaryUsage;
-		this.budget = budget;
+		this.requests = requests;
 		this.state = turn.checkpoint;
 	}
 
@@ -374,12 +374,11 @@ export class ContextWindow {
 		const model: LanguageModel = this.model;
 		const signal: AbortSignal | undefined = this.signal;
 		const onUsage: typeof this.onSummaryUsage = this.onSummaryUsage;
-		const turnBudget: TurnBudget | undefined = this.budget;
+		const requests: ModelRequests | undefined = this.requests;
 
 		/** 把 "已有摘要" + "当前批次" 发给模型，生成摘要，清空 batch，并把返回的摘要交给下一批接着更新 */
 		async function flush(): Promise<void> {
 			signal?.throwIfAborted();
-			turnBudget?.consumeRequest();
 			try {
 				const result: Awaited<ReturnType<typeof generateText>> = await generateText({
 					model, system: SUMMARY_SYSTEM_PROMPT,
@@ -387,7 +386,12 @@ export class ContextWindow {
 					maxOutputTokens: outputLimit, maxRetries: 0,
 					...(signal === undefined ? {} : { abortSignal: signal }),
 				});
+				requests?.complete("summary", result.finishReason, result.usage);
 				onUsage?.(result.usage);
+				if (result.finishReason !== "stop") {
+					throw new ContextWindowError("会话摘要未完整生成，保留原始记录。");
+				}
+
 				summary = result.text.trim();
 				if (summary === "" || encoding.countTokens(summary, TEXT_OPTIONS) > outputLimit) {
 					throw new ContextWindowError("模型返回的会话摘要为空或超出预算。");

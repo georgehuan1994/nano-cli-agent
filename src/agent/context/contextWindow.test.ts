@@ -153,6 +153,28 @@ async function emptySummary(): Promise<void> {
 
 void test("ContextWindow 收到空 summary 时保留原始档案和覆盖边界", emptySummary);
 
+/** 非空的半份摘要不能覆盖已确认的历史边界 */
+async function rejectTruncatedSummary(): Promise<void> {
+	const model: MockLanguageModelV2 = new MockLanguageModelV2({
+		doGenerate: {
+			content: [{ type: "text", text: "用户的需求是" }],
+			finishReason: "length", usage: { inputTokens: 7, outputTokens: 5, totalTokens: 12 }, warnings: [],
+		},
+	});
+	const turn: HistoryTurn = new SessionHistory().begin([
+		{ role: "user", content: "请保留现有改动" },
+		{ role: "assistant", content: " 文件".repeat(2_000) },
+		{ role: "user", content: "继续" },
+	]);
+	const window: ContextWindow = new ContextWindow(config, {}, model, turn);
+	await assert.rejects(window.prepare(), /摘要未完整生成/u);
+	assert.equal(model.doGenerateCalls.length, 1);
+	assert.deepEqual(window.checkpoint, turn.checkpoint);
+	assert.equal(turn.entries.length, 3);
+}
+
+void test("ContextWindow 在 length 时丢弃非空的残缺摘要", rejectTruncatedSummary);
+
 /** 验证大型命令输出在无窗口配置时依旧通过原始 ID 取回 */
 async function boundHugeToolOutput(): Promise<void> {
 	const model: MockLanguageModelV2 = summaryModel();

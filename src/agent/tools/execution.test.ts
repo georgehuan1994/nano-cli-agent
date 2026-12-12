@@ -3,9 +3,15 @@ import test from "node:test";
 
 import { asSchema, type Schema, type ToolCallOptions, type ToolSet } from "ai";
 
+import { evaluationTools } from "../../eval/single/tools.js";
+import { type HistoryTurn, SessionHistory } from "../context/sessionHistory.js";
 import type { IExecCommandInput, IExecutionCallContext, TExecutionResult } from "../execution/types.js";
+import { toolCatalog, toolGuidance, toolOutcome } from "./catalog.js";
+import { modelTools } from "./dispatch.js";
 import { createExecutionTools, type TExecutionToolSession } from "./execution.js";
+import { createPlanTools } from "./plan.js";
 import { createTools } from "./registry.js";
+import { createWebSearchTool, type IWebSearchTool } from "./webSearch.js";
 
 /** 测试中禁止调用无关的会话方法 */
 function unexpectedCall(): never {
@@ -119,7 +125,64 @@ async function forwardCall(): Promise<void> {
 	assert.deepEqual(await tools.execCommand.execute(input, options), expected);
 }
 
+/** 用相同的历史、后端和搜索开关核对交互、规划、模型声明和评估的工具矩阵 */
+function verifyModes(): void {
+	const turn: HistoryTurn = new SessionHistory().begin("检查");
+	const session: TExecutionToolSession = createFixture(true);
+	const plan: ToolSet = createPlanTools(process.cwd()).tools;
+	const web: IWebSearchTool | undefined = createWebSearchTool({
+		apiKey: "fixture", provider: "openai", modelName: "fixture", baseURL: "https://offline.invalid", webSearch: true,
+	});
+	assert.ok(web);
+	const all: ToolSet = createTools(web, turn, undefined, session);
+	assert.equal(Object.keys(all).length, 13);
+	assert.equal(Object.keys(createTools(undefined, turn, undefined, session)).length, 12);
+	assert.equal(Object.keys(createTools(web, turn)).length, 4);
+	assert.equal(Object.keys(createTools(undefined, turn)).length, 3);
+	const planning: ToolSet = createTools(web, turn, undefined, session, plan);
+	assert.deepEqual(Object.keys(planning), [
+		"searchHistory", "readHistoryItem", "askUser", "proposePlan", "readGit", "listFiles", "readFile", "searchFiles",
+	]);
+	assert.equal(Object.keys(createTools(web, turn, undefined, createFixture(false), plan)).length, 5);
+	assert.equal(toolCatalog.size, 16);
+	assert.deepEqual(new Set([...Object.keys(all), ...Object.keys(planning)]), new Set(toolCatalog.keys()));
+	assert.doesNotMatch(toolGuidance(planning), /applyPatch|execCommand|webSearch/u);
+	assert.match(toolGuidance(planning), /readGit/u);
+	const declarations: ToolSet = modelTools(all);
+	assert.deepEqual(Object.keys(declarations), Object.keys(all));
+	for (const [name, definition] of Object.entries(evaluationTools)) {
+		if (name !== "runCommand") {
+			assert.equal(declarations[name]?.inputSchema, definition.inputSchema);
+			assert.equal(declarations[name].description, definition.description);
+			assert.equal(declarations[name].execute, undefined);
+		}
+	}
+
+	/** 拒绝由 Plan 提供方覆盖真实执行工具 */
+	function override(): void {
+		createTools(web, turn, undefined, session, { ...plan, ...createExecutionTools(session) });
+	}
+
+	assert.throws(override, /冲突/u);
+}
+
+/** Git 无法查询、空变更和未知输出应有不同的结局 */
+function interpretEvidence(): void {
+	for (const status of ["unavailable", "not_found"]) {
+		assert.deepEqual(toolOutcome("readGit", { status }), { status: "失败" });
+	}
+
+	assert.deepEqual(toolOutcome("readGit", { changes: [] }), { status: "已完成", readOnly: true });
+	assert.deepEqual(toolOutcome("readGit", {}), { status: "待核实" });
+	assert.deepEqual(toolOutcome("readFile", { status: "binary" }), { status: "已完成" });
+	assert.deepEqual(toolOutcome("unknown", { status: "ok" }), { status: "待核实" });
+	assert.deepEqual(toolOutcome("execCommand", { status: "running" }), { status: "已启动" });
+	assert.deepEqual(toolOutcome("execCommand", { status: "exited", exitCode: 1 }), { status: "失败", exitCode: 1 });
+}
+
 void test("createTools 仅在 executionSession 可用时注册九个本地工具", registerAvailableSession);
+void test("toolCatalog 保持实施、Plan、模型和 eval 的模式与 schema 一致", verifyModes);
+void test("toolOutcome 区分 readGit 不可用、空结果、未知与作业结算", interpretEvidence);
 void test("execCommand 与 runCode 保留原始命令并校验等待、超时和输入模式", validateCommandInput);
 void test("writeStdin 与文件工具校验分页参数并保留字面量和补丁内容", validateReadingAndWriting);
 void test("execCommand 把 SDK 调用标识和 AbortSignal 转交给执行会话", forwardCall);

@@ -1,0 +1,51 @@
+*** Begin Patch
+*** Update File: src/ui/terminal.ts
+@@
+ 	private pickerKey(key: KeyEvent): void {
+ 		consume(key);
+ 		if (!plainKey(key)) {
+ 			return;
+ 		}
+@@
+ 				void this.controller.submit(`/resume ${id}`);
+ 			}
++		} else if (key.name === "backspace" || key.sequence.length === 1) {
++			this.picker.filter(key.name === "backspace" ? "" : key.sequence);
+ 		}
+*** Update File: src/ui/terminalPanels.ts
+@@
+ 	private items: readonly ISessionSummary[] = [];
++	private source: readonly ISessionSummary[] | undefined;
++	private query: string = "";
+@@
+-		if (items !== undefined && items !== this.items) {
+-			this.items = items;
++		if (items !== this.source) {
++			this.source = items;
++			this.query = "";
++			this.items = items ?? [];
+ 			this.index = 0;
+ 			this.draw();
+ 		}
+ 	}
++
++	/**
++	 * 根据会话标题重新定位筛选后的第一项
++	 * @param key 普通按键追加字符，空串删除最后一个字符
++	 */
++	public filter(key: string): void {
++		this.query = key === "" ? this.query.slice(0, -1) : this.query + key.toLowerCase();
++		const query: string = this.query;
++		/**
++		 * 保留标题匹配的每一项，包括同名会话
++		 * @param item 原列表中的一条会话
++		 */
++		function matches(item: ISessionSummary): boolean {
++			return item.title.toLowerCase().includes(query);
++		}
++
++		this.items = this.source?.filter(matches) ?? [];
++		this.index = 0;
++		this.draw();
++	}
+*** End Patch

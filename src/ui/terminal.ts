@@ -1,5 +1,7 @@
 // 底部输入、菜单与审批布局移植自 OpenAI Codex CLI，事件仍由 nca 控制器结算
 // 上游许可、版权及源码版本见 licenses/codex
+import { randomUUID } from "node:crypto";
+
 import {
 	bold, BoxRenderable, type CliRenderer, type CliRendererErrorEvent, CliRenderEvents, createCliRenderer, dim, fg,
 	type KeyEvent, measureEditText, type MouseEvent, type PasteEvent, type RenderContext, ScrollBoxRenderable, t,
@@ -8,9 +10,10 @@ import {
 
 import { hasFileReferences, type IFileReferenceInput } from "../agent/sessions/fileReferences.js";
 import type { IVerificationEvidence } from "../agent/sessions/review.js";
+import type { TInputDecision } from "../agent/sessions/runtime.js";
 import type { ITokenUsageInfo } from "../types.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
-import type { ITerminalState, TerminalController } from "./controller.js";
+import type { IModelInput, ITerminalState, TerminalController } from "./controller.js";
 import { copyReviewPath, openReviewInVSCode } from "./reviewEditor.js";
 import { TerminalChoicePanel } from "./terminalChoice.js";
 import {
@@ -31,7 +34,7 @@ import { shortenTerminalPath, TerminalWelcome, type TWelcomeAction } from "./ter
 export type TTerminalController = Pick<TerminalController,
 	"snapshot" | "subscribe" | "inputHistory" | "submit" | "cancelTurn" | "requestExit" |
 	"decideApproval" | "attachTerminal" | "dismissSessionPicker" | "fileReferencePaths" |
-	"previewFileReference" | "prepareFileReferences"
+	"previewFileReference" | "prepareFileReferences" | "submitInput"
 > & Partial<Pick<TerminalController,
 	"rerunVerification" | "stopVerificationJob" | "choose" | "dismissChoice" | "unarchiveSession"
 >>;
@@ -198,6 +201,9 @@ class TerminalView {
 	private unsent: IDraft | undefined;
 	private fileAnchor: IDraft | undefined;
 	private preparingReferences: AbortController | undefined;
+	private submittingInput: AbortController | undefined;
+	private draftRevision: number = 0;
+	private draftText: string = "";
 	private referenceError: string | undefined;
 	private restoredDraft: string | undefined;
 	private columns: number = 1;
@@ -385,6 +391,7 @@ class TerminalView {
 		}
 
 		this.disposed = true;
+		this.submittingInput?.abort();
 		this.closeFilePicker();
 		this.cancelReferencePreparation();
 		this.unsubscribe();
@@ -471,7 +478,7 @@ class TerminalView {
 	}
 
 	/**
-	 * 清理上一会话的视图，避免旧行和草稿影响恢复首屏
+	 * 重建会话视图，编辑器中的未确认原稿及光标继续由用户掌握
 	 * @param state 新会话的控制器快照
 	 */
 	private resetConversation(state: ITerminalState): void {
@@ -481,7 +488,6 @@ class TerminalView {
 		this.referenceError = undefined;
 		this.restoredDraft = undefined;
 		this.review.reset();
-		this.editor.setText("");
 		this.historyIndex = undefined;
 		this.unsent = undefined;
 		// 消息编号在各会话内独立分配，清空旧行后再绘制新会话
@@ -685,9 +691,17 @@ class TerminalView {
 
 	/** 更新编辑草稿影响的菜单、输入框高度和底栏 */
 	private updateDraft(): void {
-		this.clearConfirmation();
-		this.cancelReferencePreparation();
-		this.referenceError = undefined;
+		// 原生 content-changed 通知可能晚于同一批输入中的 Enter，只有文字变化才使确认失效
+		if (this.draftText !== this.editor.plainText) {
+			this.draftText = this.editor.plainText;
+			this.draftRevision++;
+			this.submittingInput?.abort();
+			this.submittingInput = undefined;
+			this.clearConfirmation();
+			this.cancelReferencePreparation();
+			this.referenceError = undefined;
+		}
+
 		if (this.fileAnchor !== undefined && this.fileAnchor.text !== this.editor.plainText) {
 			this.closeFilePicker();
 		}
@@ -801,56 +815,85 @@ class TerminalView {
 	}
 
 	/**
-	 * 解析引用成功后才清除草稿，读文件失败时保留原文和光标
-	 * @param draft 提交时的原始文本
-	 * @param sessionId 提交时所处的会话
+	 * 冻结输入的归属与修订，只清除已接纳且仍在编辑器中的那一版
+	 * @param prompt 按下 Enter 时的完整原稿
+	 * @param state 同一时刻的会话与模型状态
 	 */
-	private async verifyDraftReferences(draft: string, sessionId: string | undefined): Promise<void> {
+	private async submitModelInput(prompt: string, state: ITerminalState): Promise<void> {
 		const preparation: AbortController = new AbortController();
-		this.preparingReferences = preparation;
+		const revision: number = this.draftRevision;
+		const cursor: number = this.editor.cursorOffset;
+		const input: IModelInput = {
+			inputId: randomUUID(), prompt, sessionId: state.sessionId, workspaceRoot: state.workspaceRoot,
+			modelRevision: state.modelRevision ?? 0, planning: state.planning === true, signal: preparation.signal,
+		};
 		this.referenceError = undefined;
-		this.refresh();
 		try {
-			const result: IFileReferenceInput | undefined =
-				await this.controller.prepareFileReferences(draft, preparation.signal);
-			const current: ITerminalState = this.controller.snapshot();
-			if (!preparation.signal.aborted && draft === this.editor.plainText && sessionId === current.sessionId &&
-				!this.inputBlocked && current.streamingText === undefined && current.reviewRunning !== true &&
-				current.sessionReadOnly !== true && current.modelError === undefined && current.planBlocked !== true &&
-				!current.exitRequested) {
+			let references: IFileReferenceInput | undefined;
+			if (hasFileReferences(prompt) || state.contextWindow !== undefined) {
+				this.preparingReferences = preparation;
+				this.refresh();
+				references = await this.controller.prepareFileReferences(prompt, preparation.signal);
+				const current: ITerminalState = this.controller.snapshot();
+				if (preparation.signal.aborted || revision !== this.draftRevision || prompt !== this.editor.plainText ||
+					cursor !== this.editor.cursorOffset || state.sessionId !== current.sessionId ||
+					state.workspaceRoot !== current.workspaceRoot || state.modelRevision !== current.modelRevision ||
+					state.planning !== current.planning || this.inputBlocked || current.streamingText !== undefined ||
+					current.reviewRunning === true || current.sessionReadOnly === true || current.modelError !== undefined ||
+					current.planBlocked === true || current.exitRequested) {
+					return;
+				}
+
 				this.preparingReferences = undefined;
-				this.sendDraft(draft, result);
+			}
+
+			// 首次发送可能需要先建立会话日志，期间不能让会话刷新提前清除草稿
+			this.submittingInput = preparation;
+			const decision: TInputDecision = await this.controller.submitInput({ ...input, references });
+			if (preparation.signal.aborted || decision.inputId !== input.inputId || revision !== this.draftRevision ||
+				prompt !== this.editor.plainText) {
+				return;
+			}
+
+			if (decision.status === "started") {
+				this.submittingInput = undefined;
+				this.clearDraft();
+			} else {
+				this.referenceError = decision.reason;
 			}
 		} catch (error) {
-			if (!preparation.signal.aborted && draft === this.editor.plainText) {
-				this.referenceError = error instanceof Error ? error.message : "无法核对文件引用。";
+			if (!preparation.signal.aborted && revision === this.draftRevision) {
+				this.referenceError = error instanceof Error ? error.message : "无法发送当前输入。";
 			}
 		} finally {
 			if (this.preparingReferences === preparation) {
 				this.preparingReferences = undefined;
 			}
 
+			if (this.submittingInput === preparation) {
+				this.submittingInput = undefined;
+			}
+
 			this.refresh();
 		}
 	}
 
-	/**
-	 * 发送已确认的文本并清除编辑器和历史导航状态
-	 * @param draft 用户的原始文本
-	 * @param references 发送给模型的已解析引用，普通输入时省略
-	 */
-	private sendDraft(draft: string, references?: IFileReferenceInput): void {
+	/** 消费本地命令或已确认的原稿，退出历史导航 */
+	private clearDraft(): void {
 		this.guidePage = undefined;
 		this.editor.setText("");
 		this.updateDraft();
 		this.historyIndex = undefined;
 		this.unsent = undefined;
-		void this.controller.submit(draft, references);
 	}
 
 	/** 保留忙碌期间的草稿，除非用户提交的是本地指令 */
 	private submitDraft(): void {
 		const draft: string = this.editor.plainText;
+		if (this.draftText !== draft) {
+			this.updateDraft();
+		}
+
 		const state: ITerminalState = this.controller.snapshot();
 		if (draft.trim() === "" || this.inputBlocked) {
 			return;
@@ -879,20 +922,19 @@ class TerminalView {
 			return;
 		}
 
-		if (command === undefined && (state.streamingText !== undefined || state.reviewRunning === true ||
-			state.sessionReadOnly === true || state.modelError !== undefined || state.planBlocked === true)) {
+		if (command !== undefined) {
+			this.clearDraft();
+			void this.controller.submit(draft);
 			return;
 		}
 
-		if (command === undefined && (hasFileReferences(draft) || state.contextWindow !== undefined)) {
-			if (this.preparingReferences === undefined) {
-				void this.verifyDraftReferences(draft, state.sessionId);
-			}
-
+		if (state.streamingText !== undefined || state.reviewRunning === true || state.sessionReadOnly === true ||
+			state.modelError !== undefined || state.planBlocked === true || this.preparingReferences !== undefined ||
+			this.submittingInput !== undefined) {
 			return;
 		}
 
-		this.sendDraft(draft);
+		void this.submitModelInput(draft, state);
 	}
 
 	/**

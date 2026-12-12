@@ -7,6 +7,7 @@ import { z } from "zod";
 
 import type { IOpenAIConfig } from "../../types.js";
 import { modelApiType } from "../config.js";
+import { ModelRequests } from "../modelRequests.js";
 import type { TurnBudget } from "../turnBudget.js";
 
 interface IWebSearchInput {
@@ -144,15 +145,18 @@ function searchRequestError(service: string, error: unknown, cancelled: boolean,
  * @param signal 合并后的超时和取消信号
  * @param timeout 用于区分超时的信号
  * @param cancelled 用于区分用户或轮次取消的信号
+ * @param requests 记录独立于模型配额的搜索请求
  */
 async function searchDeepSeek(
 	config: IOpenAIConfig, query: string, signal: AbortSignal, timeout: AbortSignal, cancelled: AbortSignal | undefined,
+	requests: ModelRequests,
 ): Promise<IWebSearchOutput> {
 	let response: Response;
 	let body: unknown;
 	try {
 		signal.throwIfAborted();
-		response = await fetch(`${config.baseURL.replace(/\/v1$/, "")}/v1/tools/search`, {
+		const send: typeof fetch = requests.sender("search-http");
+		response = await send(`${config.baseURL.replace(/\/v1$/, "")}/v1/tools/search`, {
 			method: "POST", redirect: "error",
 			headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
 			body: JSON.stringify({ query, count: MAX_RESULTS, need_content: false }),
@@ -187,18 +191,19 @@ async function searchDeepSeek(
  * @param signal 合并后的超时和取消信号
  * @param timeout 用于区分超时的信号
  * @param cancelled 用于区分用户或轮次取消的信号
- * @param budget 附加搜索请求与主模型共用的轮次预算
+ * @param requests 附加模型搜索请求的统一发送与记录入口
  * @param recordUsage 汇报搜索请求实际消耗的模型 token
  */
 async function searchOpenAI(
 	config: IOpenAIConfig, query: string, signal: AbortSignal, timeout: AbortSignal, cancelled: AbortSignal | undefined,
-	budget: TurnBudget | undefined, recordUsage: ((usage: LanguageModelUsage) => void) | undefined,
+	requests: ModelRequests, recordUsage: ((usage: LanguageModelUsage) => void) | undefined,
 ): Promise<IWebSearchOutput> {
-	const openai: OpenAIProvider = createOpenAI({ baseURL: config.baseURL, apiKey: config.apiKey });
-	let response: Pick<GenerateTextResult<ToolSet, never>, "text" | "sources" | "usage">;
+	const openai: OpenAIProvider = createOpenAI({
+		baseURL: config.baseURL, apiKey: config.apiKey, fetch: requests.sender("search"),
+	});
+	let response: Pick<GenerateTextResult<ToolSet, never>, "text" | "sources" | "usage" | "finishReason">;
 	try {
 		signal.throwIfAborted();
-		budget?.consumeRequest();
 		response = await generateText({
 			model: openai.responses(config.modelName),
 			system: "Search the web for the user's query and provide a brief summary with citations to the sources.",
@@ -212,7 +217,12 @@ async function searchOpenAI(
 		throw searchRequestError(service, error, cancelled?.aborted === true, timeout.aborted);
 	}
 
+	requests.complete("search", response.finishReason, response.usage);
 	recordUsage?.(response.usage);
+	if (response.finishReason !== "stop") {
+		throw new Error("网页搜索未完整结束。");
+	}
+
 	const urls: Set<string> = new Set();
 	const results: IWebSearchResult[] = [];
 	for (const source of response.sources) {
@@ -239,12 +249,13 @@ async function searchOpenAI(
  * @param recordUsage 汇报搜索请求实际消耗的模型 token
  */
 export function createWebSearchTool(
-	config: IOpenAIConfig, budget?: TurnBudget, recordUsage?: (usage: LanguageModelUsage) => void,
+	config: IOpenAIConfig, budget?: TurnBudget | ModelRequests, recordUsage?: (usage: LanguageModelUsage) => void,
 ): IWebSearchTool | undefined {
 	if (!canSearchWeb(config)) {
 		return undefined;
 	}
 
+	const requests: ModelRequests = budget instanceof ModelRequests ? budget : new ModelRequests(budget);
 	/**
 	 * 使用与 Agent 取消信号关联的限时请求搜索网页
 	 * @param input 模型提供的搜索词
@@ -256,8 +267,8 @@ export function createWebSearchTool(
 		const timeout: AbortSignal = AbortSignal.timeout(isOpenAI ? OPENAI_TIMEOUT_MS : DEEPSEEK_TIMEOUT_MS);
 		const cancel: AbortSignal | undefined = options.abortSignal;
 		const signal: AbortSignal = cancel === undefined ? timeout : AbortSignal.any([cancel, timeout]);
-		return isOpenAI ? searchOpenAI(config, query, signal, timeout, cancel, budget, recordUsage)
-			: searchDeepSeek(config, query, signal, timeout, cancel);
+		return isOpenAI ? searchOpenAI(config, query, signal, timeout, cancel, requests, recordUsage)
+			: searchDeepSeek(config, query, signal, timeout, cancel, requests);
 	}
 
 	return {

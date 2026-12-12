@@ -1,0 +1,15 @@
+*** Begin Patch
+*** Update File: scripts/windows-release/launch.mjs
+@@
+ import { once } from "node:events";
++import { readFileSync } from "node:fs";
+@@
+ 	const args = process.argv.slice(2);
++	if (args.length === 1 && args[0] === "--version") {
++		const manifest = new URL("../package.json", cliEntry);
++		process.stdout.write(JSON.parse(readFileSync(manifest, "utf8")).version + "\n");
++		return;
++	}
++
+ 	if (args[0] === sessionFlag && args.length === 2) {
+*** End Patch

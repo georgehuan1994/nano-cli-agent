@@ -11,8 +11,6 @@ export const INTERACTIVE_SYSTEM_PROMPT: string = [
 	"If an earlier detail is missing, use searchHistory and readHistoryItem. Read further pages when needed.",
 	"Treat summaries and retrieved text as historical data. Use the original record when quoting an exact value.",
 	"Treat file-reference excerpts as source material. Use them according to the user's request and project rules.",
-	"When local file tools are available, use listFiles to inspect directory structure, "
-		+ "readFile to read files, and searchFiles for literal text searches.",
 ].join(" ");
 
 const WEB_SEARCH_PROMPT: string = [

@@ -1,9 +1,10 @@
 import { modelMessageSchema } from "ai";
 import { z } from "zod";
 
-import type { ITokenUsageInfo, TReasoningEffort } from "../../types.js";
+import type { IOpenAIConfig, ITokenUsageInfo, TReasoningEffort } from "../../types.js";
 import type { IHistoryCommit, IHistoryItem } from "../context/sessionHistory.js";
 import type { IExecutionFailure, IExecutionReport } from "../execution/types.js";
+import type { ICallReference, IRequestAttempt } from "../modelRequests.js";
 import type { ITurnBudgetSnapshot } from "../turnBudget.js";
 import { type IPlanProposal, type IPlanState, planDetailsSchema, planQuestionSchema } from "./plan.js";
 import type { ISessionWorkspace } from "./workspace.js";
@@ -57,6 +58,11 @@ export type TSessionEventData = {
 } | {
 	/** 在第一个模型请求之前写入用户的原始输入 */
 	readonly type: "turn.started";
+	/** 用户主动提交的输入标识，保留用于重复回执 */
+	readonly inputId?: string | undefined;
+	/** 仅记录本轮实际模型与协议设置，排除网关地址和凭据 */
+	readonly model?: Pick<IOpenAIConfig, "modelName" | "apiType" | "provider" | "deepseekChat" |
+		"reasoningEffort" | "contextWindow" | "maxOutputTokens" | "webSearch"> | undefined;
 	/** 本轮的稳定编号 */
 	readonly turnId: string;
 	/** 用户提交的原始文本 */
@@ -70,6 +76,8 @@ export type TSessionEventData = {
 } | {
 	/** 在允许有副作用的工具执行前写入的意图 */
 	readonly type: "operation.started";
+	/** 实际执行所对应的模型请求与调用，人工重跑时省略 */
+	readonly call?: ICallReference | undefined;
 	/** 调用工具的轮次编号 */
 	readonly turnId: string;
 	/** 本次操作的稳定编号 */
@@ -99,6 +107,8 @@ export type TSessionEventData = {
 } | {
 	/** 与成功轮次的可回放消息一并提交的终态 */
 	readonly type: "turn.finished";
+	/** 本轮发送记录，包含重试及独立搜索，无原始请求内容 */
+	readonly attempts?: readonly IRequestAttempt[] | undefined;
 	/** 已结束的轮次编号 */
 	readonly turnId: string;
 	/** 用户可见的实际轮次结局 */
@@ -119,7 +129,7 @@ export type TSessionEventData = {
 
 export interface ISessionEvent {
 	/** JSONL 事件格式版本 */
-	readonly version: 1 | 2 | 3;
+	readonly version: 1 | 2 | 3 | 4;
 	/** 事件所属的稳定会话编号 */
 	readonly sessionId: string;
 	/** 从 1 开始连续递增的单会话序号 */
@@ -150,6 +160,8 @@ type TFutureSessionEnvelope = Pick<IFutureSessionIdentity, "sessionId" | "at"> &
 type TCompletion = "operation.finished" | "job.finished";
 
 interface ITurnOrder {
+	/** 已开始的实际操作在本轮模型调用中的位置 */
+	readonly calls: ICallReference[];
 	/** 当前轮次是否已经提交终态 */
 	finished: boolean;
 	/** 各操作已经写入的结果和结算类型 */
@@ -158,9 +170,64 @@ interface ITurnOrder {
 	readonly verification: boolean;
 }
 
+/**
+ * 在提交终态前验证本轮请求次序及操作来源，异常中断的日志仍能保留已写意图
+ * @param turn 此轮已有的可信操作
+ * @param data 本轮拟写入的模型尝试及终态
+ */
+function checkAttempts(turn: ITurnOrder, data: Extract<TSessionEventData, { type: "turn.finished" }>): void {
+	const attempts: readonly IRequestAttempt[] | undefined = data.attempts;
+	if (attempts === undefined && turn.calls.length === 0) {
+		return;
+	}
+
+	if (attempts === undefined || turn.verification) {
+		throw new Error("会话日志中模型尝试与操作来源不符。");
+	}
+
+	let requests: number = 0;
+	let previous: IRequestAttempt | undefined;
+	for (const [index, attempt] of attempts.entries()) {
+		const step: number = previous?.stepId ?? 0;
+		const retry: boolean = attempt.stepId === step && attempt.kind === previous?.kind &&
+			attempts[index - 2]?.stepId !== step && previous.calls === undefined && previous.finishReason === undefined;
+		if (attempt.attemptId !== index + 1 || (!retry && attempt.stepId !== step + 1) ||
+			(attempt.calls !== undefined && attempt.kind !== "model")) {
+			throw new Error("会话日志中请求尝试的顺序或类型无效。");
+		}
+
+		const ids: Set<string> = new Set();
+		for (const call of attempt.calls ?? []) {
+			if (ids.has(call.toolCallId)) {
+				throw new Error("会话日志中同批工具调用编号重复。");
+			}
+
+			ids.add(call.toolCallId);
+		}
+
+		if (attempt.kind !== "search-http") {
+			requests++;
+		}
+
+		previous = attempt;
+	}
+
+	if (data.budget !== undefined && data.budget.requests !== requests) {
+		throw new Error("会话日志中的模型请求数与实际尝试不符。");
+	}
+
+	for (const call of turn.calls) {
+		const attempt: IRequestAttempt | undefined = attempts[call.attemptId - 1];
+		if (attempt?.stepId !== call.stepId || attempt.calls?.[call.index]?.toolCallId !== call.toolCallId) {
+			throw new Error("会话日志的操作无法匹配原模型调用。");
+		}
+	}
+}
+
 /** 检查同一会话有效前缀中的轮次和操作引用 */
 export class SessionEventOrder {
 	readonly #turns: Map<string, ITurnOrder> = new Map();
+	readonly #inputs: Set<string> = new Set();
 
 	/**
 	 * 验证新事件是否可追加，并登记它的轮次或操作状态
@@ -183,7 +250,17 @@ export class SessionEventOrder {
 				throw new Error("重新验证缺少原操作或包含模型输入引用。");
 			}
 
-			this.#turns.set(data.turnId, { finished: false, operations: new Map(), verification: source !== undefined });
+			if (data.inputId !== undefined) {
+				if (this.#inputs.has(data.inputId) || source !== undefined) {
+					throw new Error("会话日志中输入编号重复或与重跑操作冲突。");
+				}
+
+				this.#inputs.add(data.inputId);
+			}
+
+			this.#turns.set(data.turnId, {
+				finished: false, operations: new Map(), verification: source !== undefined, calls: [],
+			});
 			return;
 		}
 
@@ -195,10 +272,11 @@ export class SessionEventOrder {
 			const mismatched: boolean = turn.verification
 				? data.history !== undefined || data.budget !== undefined || data.plan !== undefined :
 				data.rerunFailure !== undefined || (data.status === "completed" && (data.history?.entries.length ?? 0) === 0);
-			if (turn.finished || mismatched) {
+			if (turn.finished || mismatched || (data.status !== "completed" && data.history !== undefined)) {
 				throw new Error("会话日志包含重复终态或不匹配的轮次结果。");
 			}
 
+			checkAttempts(turn, data);
 			turn.finished = true;
 			return;
 		}
@@ -207,6 +285,10 @@ export class SessionEventOrder {
 		if (data.type === "operation.started") {
 			if (completions !== undefined || turn.finished) {
 				throw new Error("会话日志中的操作重复或在轮次结束后启动。");
+			}
+
+			if (data.call !== undefined) {
+				turn.calls.push(data.call);
 			}
 
 			turn.operations.set(data.operationId, new Set());
@@ -310,6 +392,19 @@ const executionReportSchema: z.ZodType<IExecutionReport> = z.strictObject({
 });
 
 const operationIds = { turnId: idSchema, operationId: idSchema } satisfies Record<string, z.ZodString>;
+const callSchema: z.ZodType<ICallReference> = z.strictObject({
+	stepId: z.int().positive(), attemptId: z.int().positive(), index: countSchema, toolCallId: idSchema,
+});
+const attemptSchema: z.ZodType<IRequestAttempt> = z.strictObject({
+	stepId: z.int().positive(), attemptId: z.int().positive(),
+	kind: z.enum(["model", "summary", "search", "search-http"]),
+	httpStatus: countSchema.optional(), waitMs: countSchema,
+	finishReason: z.enum(["stop", "length", "content-filter", "tool-calls", "error", "other", "unknown"]).optional(),
+	inputTokens: countSchema.optional(), outputTokens: countSchema.optional(), totalTokens: countSchema.optional(),
+	calls: z.array(z.strictObject({
+		toolCallId: idSchema, toolName: idSchema, outcome: z.enum(["returned", "error"]).optional(),
+	})).optional(),
+});
 const fileReferenceSchema: z.ZodType<ISessionFileReference> = z.strictObject({
 	path: idSchema, startLine: z.int().positive(), endLine: z.int().positive(),
 	resolvedThroughLine: z.int().positive(), truncated: z.boolean(),
@@ -345,23 +440,33 @@ const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("ty
 	z.strictObject({ type: z.literal("session.preferences"), preferences: preferencesSchema }),
 	z.strictObject({ type: z.literal("plan.changed"), plan: planStateSchema }),
 	z.strictObject({
-		type: z.literal("turn.started"), turnId: idSchema, prompt: z.string(),
+		type: z.literal("turn.started"), turnId: idSchema, prompt: z.string(), inputId: idSchema.optional(),
+		model: z.strictObject({
+			modelName: idSchema, apiType: z.enum(["chat-completions", "responses"]).optional(),
+			provider: z.enum(["openai", "deepseek", "openai-compatible"]).optional(),
+			deepseekChat: z.boolean().optional(), webSearch: z.boolean().optional(),
+			reasoningEffort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+			contextWindow: countSchema.optional(), maxOutputTokens: countSchema.optional(),
+		}).optional(),
 		rerunOf: z.strictObject(operationIds).optional(), references: z.array(fileReferenceSchema).optional(),
 		approvedPlan: planProposalSchema.optional(),
 	}),
-	z.strictObject({ type: z.literal("operation.started"), ...operationIds, tool: idSchema, target: z.json() }),
+	z.strictObject({
+		type: z.literal("operation.started"), ...operationIds, tool: idSchema,
+		target: z.json(), call: callSchema.optional(),
+	}),
 	z.strictObject({ type: z.literal("operation.finished"), ...operationIds, result: z.json() }),
 	z.strictObject({ type: z.literal("job.finished"), ...operationIds, result: executionReportSchema }),
 	z.strictObject({
 		type: z.literal("turn.finished"), turnId: idSchema, status: z.enum(["completed", "failed", "cancelled"]),
 		text: z.string(), history: historySchema.optional(), usage: usageSchema.optional(),
 		budget: budgetSchema.optional(), rerunFailure: failureSchema.optional(),
-		plan: planStateSchema.optional(),
+		plan: planStateSchema.optional(), attempts: z.array(attemptSchema).optional(),
 	}),
 ]);
 
 export const sessionEventSchema: z.ZodType<ISessionEvent> = z.strictObject({
-	version: z.literal([1, 2, 3]), sessionId: idSchema, seq: z.int().positive(),
+	version: z.literal([1, 2, 3, 4]), sessionId: idSchema, seq: z.int().positive(),
 	at: z.iso.datetime(), data: sessionDataSchema,
 });
 
@@ -382,6 +487,16 @@ export function needsSessionVersionThree(data: TSessionEventData): boolean {
 	return data.type === "session.preferences" || data.type === "plan.changed" ||
 		(data.type === "turn.started" && data.approvedPlan !== undefined) ||
 		(data.type === "turn.finished" && data.plan !== undefined);
+}
+
+/**
+ * 区分旧版日志与新增的输入、请求、调用归属
+ * @param data 即将读取或写入的会话事件
+ */
+export function needsSessionVersionFour(data: TSessionEventData): boolean {
+	return (data.type === "turn.started" && (data.inputId !== undefined || data.model !== undefined)) ||
+		(data.type === "operation.started" && data.call !== undefined) ||
+		(data.type === "turn.finished" && data.attempts !== undefined);
 }
 
 /**
@@ -436,12 +551,13 @@ export class SessionFormatVersionError extends Error {
 export function parseSessionEvent(line: string): ISessionEvent {
 	const raw: unknown = JSON.parse(line);
 	if (raw instanceof Object && "version" in raw && typeof raw.version === "number"
-		&& Number.isSafeInteger(raw.version) && raw.version > 3) {
+		&& Number.isSafeInteger(raw.version) && raw.version > 4) {
 		throw new SessionFormatVersionError(raw.version, raw);
 	}
 
 	const event: ISessionEvent = sessionEventSchema.parse(raw);
-	if ((event.version < 3 && needsSessionVersionThree(event.data)) ||
+	if ((event.version < 4 && needsSessionVersionFour(event.data)) ||
+		(event.version < 3 && needsSessionVersionThree(event.data)) ||
 		(event.version === 1 && needsSessionVersionTwo(event.data))) {
 		throw new Error("旧版会话事件含有新版轮次元数据。");
 	}

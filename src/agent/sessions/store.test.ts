@@ -234,15 +234,15 @@ async function keepDamagedLog(context: TestContext): Promise<void> {
 
 	const [created, started, finished]: string[] = (await readFile(log, "utf8")).trimEnd().split("\n");
 	assert.ok(created !== undefined && started !== undefined && finished !== undefined);
-	const future: string = started.replace("\"version\":1", "\"version\":4");
+	const future: string = started.replace("\"version\":1", "\"version\":5");
 	const badReference: string = JSON.stringify({
 		...writer.events[1], data: { type: "operation.finished", turnId: "one", operationId: "missing", result: {} },
 	});
 	const inputs: readonly [string, RegExp][] = [
 		[`${created}\nmissing-json\n${finished}\n`, /第 2 行损坏/u],
 		[`${created}\n${badReference}\n${finished}\n`, /第 2 行损坏/u],
-		[`${created}\n${future}\n${finished}\n`, /较新的版本 4/u],
-		[`${created}\n${future}`, /较新的版本 4/u],
+		[`${created}\n${future}\n${finished}\n`, /较新的版本 5/u],
+		[`${created}\n${future}`, /较新的版本 5/u],
 	];
 	for (const [simulatedLog, reason] of inputs) {
 		await writeFile(log, simulatedLog, "utf8");
@@ -268,12 +268,12 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	await writer.close();
 	const log: string = join(state, writer.id, "events.jsonl");
 	const original: string = await readFile(log, "utf8");
-	const future: string = original.replace("\"version\":1", "\"version\":4");
+	const future: string = original.replace("\"version\":1", "\"version\":5");
 	await writeFile(log, future, "utf8");
 	const reader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
 		assert.deepEqual(reader.events, []);
-		assert.match(reader.readOnlyReason ?? "", /较新的版本 4/u);
+		assert.match(reader.readOnlyReason ?? "", /较新的版本 5/u);
 		assert.equal(await readFile(log, "utf8"), future);
 		assert.equal((await store.list(workspace))[0]?.id, writer.id);
 		await assert.rejects(store.open({ executionRoot: join(workspace.executionRoot, "other") }, writer.id), /不属于/u);
@@ -285,13 +285,13 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	await assert.rejects(store.open(workspace, writer.id), /无法读取/u);
 	assert.deepEqual(await store.list(workspace), []);
 
-	const mixed: string = `${original}${JSON.stringify({ version: 4, seq: 2, sessionId: writer.id })}\n`;
+	const mixed: string = `${original}${JSON.stringify({ version: 5, seq: 2, sessionId: writer.id })}\n`;
 	await writeFile(log, mixed, "utf8");
 	assert.equal((await store.list(workspace))[0]?.id, writer.id);
 	const mixedReader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
 		assert.deepEqual(mixedReader.events, writer.events);
-		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 4/u);
+		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 5/u);
 		assert.equal(await readFile(log, "utf8"), mixed);
 	} finally {
 		await mixedReader.close();
@@ -488,7 +488,65 @@ async function restoreSessionPreferences(context: TestContext): Promise<void> {
 	assert.equal(active.archived, undefined);
 }
 
+/**
+ * 在旧日志上按需升级并核对新版调用、尝试和操作的跨事件引用
+ * @param context 使用真实 JSONL 文件和独占写入句柄
+ */
+async function resumeMixedVersions(context: TestContext): Promise<void> {
+	const { workspace, store }: IStoreFixture = await createFixture(context);
+	const writer: ISessionJournal = await store.create(workspace);
+	const finished: TSessionEventData = {
+		type: "turn.finished", turnId: "new", status: "failed", text: "断流",
+		budget: { requests: 2, activeMs: 15, approvalWaitMs: 0 },
+		attempts: [
+			{ attemptId: 1, stepId: 1, kind: "model", httpStatus: 429, waitMs: 1 },
+			{ attemptId: 2, stepId: 1, kind: "model", httpStatus: 200, waitMs: 2, finishReason: "tool-calls",
+				calls: [{ toolCallId: "patch", toolName: "applyPatch", outcome: "returned" }] },
+			{ attemptId: 3, stepId: 2, kind: "search-http", waitMs: 5 },
+		],
+	};
+	try {
+		assert.equal(writer.events[0]?.version, 1);
+		writer.append({ type: "turn.started", turnId: "old", prompt: "旧记录" });
+		assert.equal(writer.append({
+			type: "turn.finished", turnId: "old", status: "failed", text: "暂停",
+			budget: { requests: 0, activeMs: 0, approvalWaitMs: 0 },
+		}).version, 2);
+		assert.equal(writer.append({ type: "session.preferences", preferences: { title: "混合版本" } }).version, 3);
+		assert.equal(writer.append({
+			type: "turn.started", turnId: "new", inputId: "same", prompt: "继续",
+		}).version, 4);
+		writer.append({ type: "operation.started", turnId: "new", operationId: "write", tool: "applyPatch",
+			call: { stepId: 1, attemptId: 2, index: 0, toolCallId: "patch" }, target: {} });
+		const invalid: TSessionEventData[] = [
+			{ type: "turn.started", turnId: "copy", inputId: "same", prompt: "重复" },
+			{ ...finished, attempts: [] },
+			{ ...finished, budget: undefined, attempts: [{ stepId: 1, attemptId: 1, kind: "model", waitMs: 1 }] },
+			{ ...finished, attempts: [{ stepId: 1, attemptId: 2, kind: "model", waitMs: 2 }] },
+		];
+		for (const event of invalid) {
+			assert.throws(writer.append.bind(writer, event), /会话日志/u);
+		}
+
+		writer.append(finished);
+		writer.append({ type: "operation.finished", turnId: "new", operationId: "write", result: { status: "applied" } });
+	} finally {
+		await writer.close();
+	}
+
+	const reopened: ISessionJournal = await store.open(workspace, writer.id);
+	try {
+		assert.equal(reopened.readOnlyReason, undefined);
+		assert.deepEqual(reopened.events, writer.events);
+		assert.equal(reopened.events.at(-1)?.version, 4);
+		assert.equal(recoverSession(reopened.events).turns[1]?.effects.get("write")?.call?.attemptId, 2);
+	} finally {
+		await reopened.close();
+	}
+}
+
 const gitAvailable: boolean = spawnSync("git", ["--version"], { stdio: "ignore", windowsHide: true }).status === 0;
+void test("SessionStore 从 v1 到 v4 混合恢复并拒绝重复输入及错配的 attemptId", resumeMixedVersions);
 void test("SessionStore 恢复完整消息和晚到的 job.finished，并隔离执行根", restoreSession);
 void test("SessionStore 隐藏只有 session.created 的旧会话，保留已开始的中断和失败会话", omitLegacyEmptySession);
 void test("SessionStore 只有持有独占 IPC 的日志能备份并修复截断尾行", repairTruncatedTail);

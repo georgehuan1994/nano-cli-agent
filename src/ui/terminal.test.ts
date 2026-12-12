@@ -12,9 +12,10 @@ import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testin
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
 import type { IFileReferenceInput, IFileReferencePreview } from "../agent/sessions/fileReferences.js";
 import type { IReviewTurn } from "../agent/sessions/review.js";
+import type { TInputDecision } from "../agent/sessions/runtime.js";
 import type { ISessionSummary } from "../agent/sessions/store.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
-import type { ITerminalState, IToolMessage, TTerminalMessage } from "./controller.js";
+import type { IModelInput, ITerminalState, IToolMessage, TTerminalMessage } from "./controller.js";
 import { mountTerminal, type TTerminalController } from "./terminal.js";
 import { type ITerminalTheme, terminalTheme } from "./terminalTheme.js";
 
@@ -80,6 +81,9 @@ class LocalController implements TTerminalController {
 	public readonly referenceInputs: IFileReferenceInput[] = [];
 	public referenceFailure: string | undefined;
 	public referenceGate: Promise<void> | undefined;
+	public inputGate: Promise<void> | undefined;
+	public inputFailure: string | undefined;
+	public readonly inputs: IModelInput[] = [];
 	public readonly decisions: IDecision[] = [];
 	public readonly selections: [string, number, string | undefined][] = [];
 	public readonly reruns: [string, string][] = [];
@@ -131,6 +135,25 @@ class LocalController implements TTerminalController {
 		}
 
 		return Promise.resolve();
+	}
+
+	/**
+	 * 控制实际编辑器收到输入确认的时机，结算另由运行时测试覆盖
+	 * @param input 用户提交的原始版本和预检引用
+	 */
+	public async submitInput(input: IModelInput): Promise<TInputDecision> {
+		this.inputs.push(input);
+		if (this.inputGate !== undefined) {
+			await this.inputGate;
+		}
+
+		const { inputId, prompt, references }: IModelInput = input;
+		if (this.inputFailure !== undefined) {
+			return { status: "rejected", inputId, reason: this.inputFailure };
+		}
+
+		await this.submit(prompt, references);
+		return { status: "started", inputId, turnId: inputId, completion: Promise.resolve() };
 	}
 
 	/** 返回可由选择器筛选的路径列表 */
@@ -1202,6 +1225,102 @@ async function selectFileReference(): Promise<void> {
 	}
 }
 
+/** 预检期间连续按键或切换会话和模型都不能误发当前草稿 */
+async function retainStaleInput(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 90, height: 24 });
+	const app: LocalController = new LocalController();
+	app.update({ sessionId: "one", modelRevision: 1 });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		assert.ok(editor instanceof TextareaRenderable);
+		const text: string = "检查 @\"中文 路径.ts\":L1-L2 结尾";
+		await fixture.mockInput.pasteBracketedText(text);
+		fixture.mockInput.pressArrow("left");
+		const cursor: number = editor.cursorOffset;
+		for (const change of [{ sessionId: "two" }, { modelRevision: 2 }, { planning: true }, { planBlocked: true }]) {
+			let release: () => void = unexpectedExit;
+			/**
+			 * 在用户切换状态后才允许读取完成
+			 * @param resolve 本次文件预检的完成通知
+			 */
+			function hold(resolve: () => void): void {
+				release = resolve;
+			}
+
+			app.referenceGate = new Promise<void>(hold);
+			fixture.mockInput.pressEnter();
+			fixture.mockInput.pressEnter();
+			app.update(change);
+			release();
+			await fixture.flush();
+			assert.equal(editor.plainText, text);
+			assert.equal(editor.cursorOffset, cursor);
+			assert.equal(app.inputs.length, 0);
+		}
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 只有被接纳的原稿才清空，等待期间修改再还原的相同文本属于新版本 */
+async function acknowledgeDraft(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 90, height: 24 });
+	const app: LocalController = new LocalController();
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		assert.ok(editor instanceof TextareaRenderable);
+		const text: string = "  保留🙂原稿  ";
+		await fixture.mockInput.pasteBracketedText(text);
+		fixture.mockInput.pressArrow("left");
+		const cursor: number = editor.cursorOffset;
+		app.inputFailure = "日志写入失败";
+		fixture.mockInput.pressEnter();
+		app.update({ sessionSwitching: true });
+		// ConPTY 将文字和 Enter 一起交付时，原生编辑器可能等切换开始后才通知文字变化
+		editor.onContentChange?.({});
+		assert.equal(app.inputs[0]?.signal?.aborted, false);
+		app.update({ sessionId: "first", sessionSwitching: false });
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /日志写入失败/u);
+		assert.equal(editor.plainText, text);
+		assert.equal(editor.cursorOffset, cursor);
+		app.inputFailure = undefined;
+		let release: () => void = unexpectedExit;
+		/**
+		 * 暂缓本次确认以模拟用户继续编辑原稿
+		 * @param resolve 允许控制器交付此次确认
+		 */
+		function hold(resolve: () => void): void {
+			release = resolve;
+		}
+
+		app.inputGate = new Promise<void>(hold);
+		fixture.mockInput.pressEnter();
+		fixture.mockInput.pressEnter();
+		assert.equal(app.inputs.length, 2);
+		assert.notEqual(app.inputs[0].inputId, app.inputs[1]?.inputId);
+		assert.equal(editor.plainText, text);
+		await fixture.mockInput.pasteBracketedText("a");
+		fixture.mockInput.pressKey("\u007f");
+		release();
+		await fixture.flush();
+		assert.equal(editor.plainText, text);
+		assert.equal(editor.cursorOffset, cursor);
+		assert.equal(app.inputs[1]?.signal?.aborted, true);
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.equal(app.inputs.length, 3);
+		assert.notEqual(app.inputs[1].inputId, app.inputs[2]?.inputId);
+		assert.equal(editor.plainText, "");
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
 /** 检查 Plan 卡的自由输入、可见确认和对话草稿恢复 */
 async function planChoiceInput(): Promise<void> {
 	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 24, kittyKeyboard: true });
@@ -1341,6 +1460,8 @@ async function settingsSecretInput(): Promise<void> {
 
 void test("OpenTUI API Key 输入支持遮罩、粘贴和取消，不覆盖待发送草稿", settingsSecretInput);
 void test("OpenTUI 设置独占窄窗口，按模型 ID 筛选与编辑尺寸后恢复对话草稿", settingsChoiceInput);
+void test("OpenTUI 引用预检后会话、profile、模式或待答状态改变时保留原稿光标", retainStaleInput);
+void test("OpenTUI 连续 Enter 只发一次，拒收与晚到确认不清除已改稿的输入", acknowledgeDraft);
 void test("OpenTUI Plan 卡只确认已显示的选项，自由回答不覆盖对话草稿", planChoiceInput);
 void test("OpenTUI @ 文件选择在 Unicode 光标插入引用并保留过期草稿", selectFileReference);
 void test("OpenTUI 首页提供命令与快捷键帮助，窄屏审批返回后保留草稿", startAndHelp);

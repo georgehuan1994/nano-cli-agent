@@ -9,7 +9,8 @@ import { isAbsolute, join, resolve } from "node:path";
 
 import { acquireLocalWriteLock, releaseLocalWriteLock as releaseLock } from "../../localWriteLock.js";
 import {
-	type IFutureSessionIdentity, type ISessionEvent, needsSessionVersionThree, needsSessionVersionTwo, parseSessionEvent,
+	type IFutureSessionIdentity, type ISessionEvent, needsSessionVersionFour,
+	needsSessionVersionThree, needsSessionVersionTwo, parseSessionEvent,
 	readSessionPreferences,
 	SessionEventOrder, SessionFormatVersionError,
 	type TSessionEventData,
@@ -377,8 +378,9 @@ class SessionJournal implements ISessionJournal {
 		}
 
 		const previousVersion: ISessionEvent["version"] | undefined = this.#records.at(-1)?.version;
-		const version: ISessionEvent["version"] = previousVersion === 3 || needsSessionVersionThree(data) ? 3
-			: previousVersion === 2 || needsSessionVersionTwo(data) ? 2 : 1;
+		const version: ISessionEvent["version"] = previousVersion === 4 || needsSessionVersionFour(data) ? 4
+			: previousVersion === 3 || needsSessionVersionThree(data) ? 3
+				: previousVersion === 2 || needsSessionVersionTwo(data) ? 2 : 1;
 		const line: string = JSON.stringify({ version, sessionId: this.id, seq, at: new Date().toISOString(), data });
 		const stored: ISessionEvent = parseSessionEvent(line);
 		const bytes: Buffer = Buffer.from(`${line}\n`);

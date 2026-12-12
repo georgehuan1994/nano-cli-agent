@@ -54,8 +54,9 @@ export function usesDeepSeekChat(config: IOpenAIConfig): boolean {
 /**
  * 兼容 DeepSeek 网关的推理档位和工具分片格式
  * @param effort 兼容网关所声明并已选中的推理档位，省略时使用网关默认值
+ * @param transport 完成兼容转换后实际发出请求的入口
  */
-function compatibleDeepSeekFetch(effort: TReasoningEffort | undefined): typeof fetch {
+function compatibleDeepSeekFetch(effort: TReasoningEffort | undefined, transport: typeof fetch): typeof fetch {
 	/**
 	 * 在 SDK 完成 Chat 请求序列化后保留配置中的 reasoning_effort
 	 * @param input SDK 生成的 Chat Completions 请求地址
@@ -64,7 +65,7 @@ function compatibleDeepSeekFetch(effort: TReasoningEffort | undefined): typeof f
 	async function send(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
 		const request: Request = new Request(input, { ...init, redirect: "error" });
 		if (effort === undefined) {
-			return normalizeCompatibleDeepSeekStream(await fetch(request));
+			return normalizeCompatibleDeepSeekStream(await transport(request));
 		}
 
 		const body: unknown = await request.json();
@@ -72,7 +73,7 @@ function compatibleDeepSeekFetch(effort: TReasoningEffort | undefined): typeof f
 			throw new Error("Chat Completions 请求格式无效。");
 		}
 
-		const response: Response = await fetch(new Request(request, {
+		const response: Response = await transport(new Request(request, {
 			body: JSON.stringify({ ...body, reasoning_effort: effort }),
 		}));
 		return normalizeCompatibleDeepSeekStream(response);
@@ -194,8 +195,9 @@ const safeModelErrors: LanguageModelMiddleware = { wrapGenerate: safeGenerate, w
 /**
  * 创建供交互、评估和上下文压缩复用的模型
  * @param config 已校验的网关和模型配置
+ * @param transport 交互轮次可按用途提供带预算的发送入口
  */
-export function createOpenAIModel(config: IOpenAIConfig): LanguageModel {
+export function createOpenAIModel(config: IOpenAIConfig, transport: typeof fetch = fetch): LanguageModel {
 	const { baseURL, apiKey, modelName, reasoningEffort, provider, maxOutputTokens }: IOpenAIConfig = config;
 	const apiType: TModelApiType = modelApiType(config);
 	const settings: Parameters<typeof defaultSettingsMiddleware>[0]["settings"] = {
@@ -204,14 +206,14 @@ export function createOpenAIModel(config: IOpenAIConfig): LanguageModel {
 	let model: Parameters<typeof wrapLanguageModel>[0]["model"];
 	if (usesDeepSeekChat(config)) {
 		// 兼容网关只需 DeepSeek 消息结构，推理控制沿用自身公开的 Chat Completions 档位
-		const fetcher: typeof fetch | undefined = provider === "deepseek"
-			? undefined : compatibleDeepSeekFetch(reasoningEffort);
-		model = createDeepSeek({ baseURL, apiKey, ...(fetcher === undefined ? {} : { fetch: fetcher }) })(modelName);
+		const fetcher: typeof fetch = provider === "deepseek"
+			? transport : compatibleDeepSeekFetch(reasoningEffort, transport);
+		model = createDeepSeek({ baseURL, apiKey, fetch: fetcher })(modelName);
 		if (provider === "deepseek") {
 			settings.providerOptions = { deepseek: deepSeekOptions(reasoningEffort) };
 		}
 	} else {
-		const openai: OpenAIProvider = createOpenAI({ baseURL, apiKey });
+		const openai: OpenAIProvider = createOpenAI({ baseURL, apiKey, fetch: transport });
 		model = apiType === "responses" ? openai.responses(modelName) : openai.chat(modelName);
 		settings.providerOptions = { openai: {
 			...(reasoningEffort === undefined ? {} : { reasoningEffort }),
