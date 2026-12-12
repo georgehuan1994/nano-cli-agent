@@ -3,8 +3,9 @@ import { z } from "zod";
 
 import type { IOpenAIConfig, ITokenUsageInfo, TReasoningEffort } from "../../types.js";
 import type { IHistoryCommit, IHistoryItem } from "../context/sessionHistory.js";
+import { patchResultSchema } from "../execution/patchResult.js";
 import type {
-	IExecutionFailure, IExecutionReport, TExecutionIntent, TRecordedExecutionResult,
+	IExecutionFailure, IExecutionReport, IReadFileVersion, TExecutionIntent, TRecordedExecutionResult,
 } from "../execution/types.js";
 import type { ICallReference, ICallSummary, IRequestAttempt } from "../modelRequests.js";
 import type { ITurnBudgetSnapshot } from "../turnBudget.js";
@@ -13,6 +14,10 @@ import {
 	approvedProgress, type ITaskProgress, progressUpdateSchema, recordProgress, type TProgressChange,
 } from "./progress.js";
 import { callKey, previewSchemas, type TToolReceipt } from "./timeline.js";
+import {
+	type TVerificationCheck, type TVerificationVersion, verificationCheckSchema,
+	verificationVersionSchema,
+} from "./verification.js";
 import type { ISessionWorkspace } from "./workspace.js";
 
 export interface IVerificationSource {
@@ -23,6 +28,8 @@ export interface IVerificationSource {
 }
 
 export interface ISessionFileReference {
+	/** 正式接纳的引用对应的完整原文件摘要 */
+	readonly readVersion?: IReadFileVersion | undefined;
 	/** 相对于 Git 根或普通执行根的来源路径 */
 	readonly path: string;
 	/** 用户选择的首行，从 1 开始 */
@@ -80,6 +87,39 @@ export type TSessionEventData = {
 	/** 用户明确选择实施的当前版本，和实施轮原子写入 */
 	readonly approvedPlan?: IPlanProposal | undefined;
 } | {
+	/** 用户选定的检查在派发前绑定当时版本，检查结果只取真实命令收据 */
+	readonly type: "check.started";
+	/** 用户任务或明确重跑的轮次 */
+	readonly turnId: string;
+	/** 预留给本次命令的唯一操作编号 */
+	readonly operationId: string;
+	/** 同一检查的基线、实施后检查、有限修正复验和手动重跑 */
+	readonly phase: "baseline" | "verify" | "repair" | "rerun";
+	/** 用户选定的入口、范围与断言 */
+	readonly check: TVerificationCheck;
+	/** 当次入口的实际命令，重开会话时不依赖当前安装目录 */
+	readonly command: string;
+	/** 启动前从本地读取的工作区版本 */
+	readonly before: TVerificationVersion;
+} | {
+	/** 本次检查已结束等待并核对现场，缺少该记录不能推断验收通过 */
+	readonly type: "check.finished";
+	/** 与开始事件一致的轮次 */
+	readonly turnId: string;
+	/** 对应检查及实际命令的编号 */
+	readonly operationId: string;
+	/** 结束等待后的工作区版本 */
+	readonly after: TVerificationVersion;
+	/** 未取得作业收据时的具体原因 */
+	readonly failure?: IExecutionFailure | undefined;
+} | {
+	/** 已实际观察到文件或环境变化，原验收结果不能因文件回退而自动生效 */
+	readonly type: "check.invalidated";
+	/** 原始检查的轮次 */
+	readonly turnId: string;
+	/** 已经结算且观察到版本变化的检查 */
+	readonly operationId: string;
+} | {
 	/** 已接纳的实施报告或现场变化，在轮次终态之前持久化 */
 	readonly type: "progress.updated";
 	/** 当前实施轮次 */
@@ -110,6 +150,8 @@ export type TSessionEventData = {
 	readonly call: ICallReference;
 	/** 有界结果与可确认状态 */
 	readonly receipt: TToolReceipt;
+	/** 工具读取时经同一文件句柄确认的原始字节版本 */
+	readonly readVersion?: IReadFileVersion | undefined;
 } | {
 	/** 在允许有副作用的工具执行前写入的意图 */
 	readonly type: "operation.started";
@@ -167,7 +209,7 @@ export type TSessionEventData = {
 };
 
 /** 从创建到结算统一使用这一种会话格式 */
-export const SESSION_FORMAT_VERSION: number = 5;
+export const SESSION_FORMAT_VERSION: number = 6;
 
 export interface ISessionEvent {
 	/** JSONL 事件格式版本 */
@@ -190,6 +232,8 @@ interface IToolPosition extends ICallReference {
 }
 
 interface ITurnOrder {
+	/** 已在本轮预留的内置检查，结算后保留编号以拒绝重用 */
+	readonly checks: Map<string, Extract<TSessionEventData, { type: "check.started" }> | undefined>;
 	/** 已派发且尚未汇报的进度调用，单次调用只允许生效一次 */
 	readonly progressCalls: Set<string>;
 	/** 已分配位置的工具调用，用于校验结果配对 */
@@ -269,7 +313,7 @@ function recordTool(
 	turn: ITurnOrder, data: Extract<TSessionEventData, { type: "tool.started" | "tool.finished" }>,
 ): void {
 	const key: string = callKey(data.turnId, data.call);
-	const prior: ICallReference | undefined = turn.tools.get(key);
+	const prior: IToolPosition | undefined = turn.tools.get(key);
 	if (turn.finished || turn.verification || turn.resolved.has(key)) {
 		throw new Error("会话日志工具条目已结束或不属于实施轮次。");
 	}
@@ -287,6 +331,10 @@ function recordTool(
 	} else {
 		if (prior?.toolCallId !== data.call.toolCallId || prior.attemptId !== data.call.attemptId) {
 			throw new Error("会话日志工具结果缺少对应调用。");
+		}
+
+		if (data.readVersion !== undefined && (prior.tool !== "readFile" || data.receipt.state !== "done")) {
+			throw new Error("会话日志中只有成功的 readFile 能登记文件版本。");
 		}
 
 		turn.progressCalls.delete(key);
@@ -313,6 +361,22 @@ function bindOperation(turn: ITurnOrder, data: Extract<TSessionEventData, { type
 	}
 
 	turn.resolved.add(key);
+}
+
+/**
+ * 内置检查只能使用预留身份启动绑定的工作区命令，模型与手工重跑均不能冒用
+ * @param turn 本次实际执行所归属的轮次
+ * @param data 即将执行的操作意图
+ */
+function bindCheck(turn: ITurnOrder, data: Extract<TSessionEventData, { type: "operation.started" }>): void {
+	const check: Extract<TSessionEventData, { type: "check.started" }> | undefined = turn.checks.get(data.operationId);
+	if (check === undefined || data.call !== undefined || data.target.tool !== "execCommand" ||
+		data.target.request.action.kind !== "command" || data.target.request.inputMode !== "none" ||
+		data.target.request.scope !== "workspace" || data.target.request.cwd !== check.before.root ||
+		data.target.request.workspaceRoot !== check.before.root || !check.before.complete ||
+		data.target.request.action.command !== check.command) {
+		throw new Error("验收项与实际命令、版本或执行范围不符。");
+	}
 }
 
 /** 检查同一会话有效前缀中的轮次和操作引用 */
@@ -385,7 +449,7 @@ export class SessionEventOrder {
 		}
 
 		this.#turns.set(data.turnId, {
-			finished: false, operations: new Map(), verification: source !== undefined,
+			finished: false, operations: new Map(), checks: new Map(), verification: source !== undefined,
 			tools: new Map(), resolved: new Set(), progressCalls: new Set(),
 		});
 	}
@@ -413,6 +477,35 @@ export class SessionEventOrder {
 		const turn: ITurnOrder | undefined = this.#turns.get(data.turnId);
 		if (turn === undefined) {
 			throw new Error("会话日志引用了尚未开始的轮次。");
+		}
+
+		if (data.type === "check.started") {
+			if (turn.finished || turn.checks.has(data.operationId) || turn.operations.has(data.operationId) ||
+				turn.verification !== (data.phase === "rerun")) {
+				throw new Error("验收项操作编号或所属轮次无效。");
+			}
+
+			turn.checks.set(data.operationId, data);
+			return;
+		}
+
+		if (data.type === "check.invalidated") {
+			if (!turn.checks.has(data.operationId) || turn.checks.get(data.operationId) !== undefined) {
+				throw new Error("失效记录缺少已完成的检查。");
+			}
+
+			return;
+		}
+
+		if (data.type === "check.finished") {
+			const receipts: Set<TCompletion> | undefined = turn.operations.get(data.operationId);
+			if (turn.finished || !turn.checks.get(data.operationId) ||
+				(data.failure === undefined && (receipts === undefined || receipts.size === 0))) {
+				throw new Error("验收项缺少对应的执行记录或失败原因。");
+			}
+
+			turn.checks.set(data.operationId, undefined);
+			return;
 		}
 
 		if (data.type === "progress.updated") {
@@ -452,7 +545,9 @@ export class SessionEventOrder {
 				throw new Error("会话日志中的操作重复或在轮次结束后启动。");
 			}
 
-			if (turn.verification) {
+			if (turn.checks.has(data.operationId)) {
+				bindCheck(turn, data);
+			} else if (turn.verification) {
 				if (data.call !== undefined || (data.target.tool !== "execCommand" && data.target.tool !== "runCode")) {
 					throw new Error("重新验证只能直接运行已确认的命令。");
 				}
@@ -574,7 +669,9 @@ const attemptSchema: z.ZodType<IRequestAttempt> = z.strictObject({
 		toolCallId: idSchema, toolName: idSchema, outcome: z.enum(["returned", "error"]).optional(),
 	})).optional(),
 });
+const readVersionSchema: z.ZodType<IReadFileVersion> = z.strictObject({ path: idSchema, digest: z.hex().length(64) });
 const fileReferenceSchema: z.ZodType<ISessionFileReference> = z.strictObject({
+	readVersion: readVersionSchema.optional(),
 	path: idSchema, startLine: z.int().positive(), endLine: z.int().positive(),
 	resolvedThroughLine: z.int().positive(), truncated: z.boolean(),
 });
@@ -611,11 +708,7 @@ const intentSchema: z.ZodType<TExecutionIntent> = z.discriminatedUnion("tool", [
 ]);
 
 const operationResultSchema: z.ZodType<TRecordedExecutionResult> = z.union([
-	executionReportSchema, failureSchema,
-	z.strictObject({
-		status: z.enum(["applied", "conflict"]), applied: z.array(idSchema),
-		conflicts: z.array(z.strictObject({ path: idSchema, message: z.string() })),
-	}),
+	executionReportSchema, failureSchema, patchResultSchema,
 	z.strictObject({
 		status: z.enum(["ok", "denied", "unavailable", "spawn_failed", "cancelled", "not_found", "invalid_input"]),
 		wrote: z.boolean(), closed: z.boolean(), message: z.string().optional(),
@@ -644,6 +737,15 @@ const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("ty
 	z.strictObject({ type: z.literal("session.preferences"), preferences: preferencesSchema }),
 	z.strictObject({ type: z.literal("plan.changed"), plan: planStateSchema }),
 	z.strictObject({
+		type: z.literal("check.started"), ...operationIds, phase: z.enum(["baseline", "verify", "repair", "rerun"]),
+		check: verificationCheckSchema, command: idSchema, before: verificationVersionSchema,
+	}),
+	z.strictObject({
+		type: z.literal("check.finished"), ...operationIds, after: verificationVersionSchema,
+		failure: failureSchema.optional(),
+	}),
+	z.strictObject({ type: z.literal("check.invalidated"), ...operationIds }),
+	z.strictObject({
 		type: z.literal("progress.updated"), turnId: idSchema,
 		change: z.discriminatedUnion("kind", [
 			z.strictObject({ kind: z.literal("report"), call: callSchema, update: progressUpdateSchema,
@@ -669,6 +771,7 @@ const sessionDataSchema: z.ZodType<TSessionEventData> = z.discriminatedUnion("ty
 	}),
 	z.strictObject({
 		type: z.literal("tool.finished"), turnId: idSchema, call: callSchema, receipt: previewSchemas.result,
+		readVersion: readVersionSchema.optional(),
 	}),
 	z.strictObject({
 		type: z.literal("operation.started"), ...operationIds, target: intentSchema, call: callSchema.optional(),

@@ -43,6 +43,8 @@ Codex `codex-rs/core/src/tools/handlers/plan.rs:85` 将 `update_plan` 作为实�
 
 ## V2 · P1 把命令收据变成可核对的验收项
 
+M3.6 提供了[显式验收命令](../usage.md#选择检查和复验)，V2 与 V3 的实测结果见[标题筛选回环](m36-evaluation.md#标题筛选回环)。首版核对用户选定的版本范围。计划卡中的自然语言目标仍需用户判断覆盖是否充分。
+
 [现有审阅](../../src/agent/sessions/review.ts#L174)会汇总实际命令和解释器运行，优先取后台结算。[重跑](../../src/agent/sessions/runtime.ts#L496)已有独立轮次。保留这些证据，再建立「用户要求 → 检查 → 当时版本 → 实际操作 → 结果」的关联。
 
 | 需要说明 | 最少记录 |

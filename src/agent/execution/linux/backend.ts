@@ -1,20 +1,19 @@
+import type { BigIntStats } from "node:fs";
 import { type FileHandle, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stripVTControlCharacters } from "node:util";
 
 import { createFileBackend, type IFileAccess, type ITextFileReader } from "../files.js";
+import { PatchChannel } from "../patchWorker.js";
 import type {
 	ICommandBackend, IExecutionBackend, ILaunchRequest, IRunningProcess, TApplyPatchResult, TBackendExit, TBackendStart,
-	TOutputChannel, TPreparedPatch, TWriteScope,
+	TPreparedPatch, TWriteScope,
 } from "../types.js";
 import { type ILinuxPatch, prepareLinuxPatch } from "./patch.js";
 import { linuxFileFailure, listLinuxDirectory, openLinuxPath, openLinuxRead, resolveLinuxPath } from "./paths.js";
 import {
 	findLinuxPython, linuxChildEnvironment, linuxExecutionUnavailable, startLinuxProcess, type TLinuxOutput,
 } from "./process.js";
-
-const maxPatchResponseBytes: number = 8 * 1024 * 1024;
 
 /**
  * 从经核验的句柄读取内容，防止替换路径改变读取对象
@@ -36,7 +35,14 @@ const readLinuxFile: IFileAccess["file"] = async <T>(
 				return (await file.read(buffer)).bytesRead;
 			}
 
-			return await read(path, { read: receive });
+			const before: BigIntStats = await file.stat({ bigint: true });
+			const result: T = await read(path, { read: receive, size: Number(before.size) });
+			const after: BigIntStats = await file.stat({ bigint: true });
+			if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
+				throw new Error("文件在读取期间发生变化，请重新读取。");
+			}
+
+			return result;
 		} finally {
 			await file.close();
 		}
@@ -116,73 +122,16 @@ async function writePatch(plan: ILinuxPatch, scope: TWriteScope, signal: AbortSi
 	const sourceMode: boolean = import.meta.url.endsWith(".ts");
 	const worker: string = fileURLToPath(new URL(sourceMode ? "./sourcePatchWorker.mjs" : "./patchWorker.js",
 		import.meta.url));
-	const output: Buffer[] = [];
-	let size: number = 0;
-	/**
-	 * 收集可信 worker 返回的有界结果
-	 * @param channel 标准流通道
-	 * @param bytes worker 当前输出
-	 */
-	function receive(channel: TOutputChannel, bytes: Uint8Array): void {
-		if (channel === "stdout") {
-			size += bytes.byteLength;
-			if (size <= maxPatchResponseBytes) {
-				output.push(Buffer.from(bytes));
-			}
-		}
-	}
-
+	const channel: PatchChannel = new PatchChannel();
 	const result: TBackendStart = await startLinuxProcess({
 		workspaceRoot: plan.root, cwd: plan.root, scope, inputMode: "pipe", description: "应用补丁",
 		action: { kind: "command", command: "applyPatch" },
-	}, process.execPath, [worker, scope], linuxChildEnvironment(plan.root), receive, signal);
+	}, process.execPath, [worker, scope], linuxChildEnvironment(plan.root), channel.receive.bind(channel), signal);
 	if (result.status !== "started") {
 		return result;
 	}
 
-	const processHandle: IRunningProcess = result.process;
-	const protocolSignal: AbortSignal = new AbortController().signal;
-	let finished: boolean = false;
-	let cancellation: Promise<void> | undefined;
-
-	/** 无法交付取消时，使用监督器结束作业 */
-	function stopWorker(): Promise<void> {
-		return processHandle.stop();
-	}
-
-	/** 让 worker 停止后续变更并报告已发生的操作 */
-	function cancelPatch(): void {
-		cancellation ??= processHandle.writeStdin("cancel\n", protocolSignal).catch(stopWorker);
-	}
-
-	try {
-		signal.throwIfAborted();
-		const submitted: Promise<void> = processHandle.writeStdin(`${JSON.stringify(plan)}\n`, protocolSignal);
-		signal.addEventListener("abort", cancelPatch, { once: true });
-		await submitted;
-
-		const exit: TBackendExit = await result.process.exited;
-		finished = true;
-		if (exit.status !== "exited") {
-			return exit;
-		}
-
-		if (exit.exitCode !== 0 || size === 0 || size > maxPatchResponseBytes) {
-			return { status: "spawn_failed", message: "Linux 补丁 worker 未返回完整结果。" };
-		}
-
-		return JSON.parse(Buffer.concat(output).toString("utf8")) as TApplyPatchResult;
-	} catch (error) {
-		return { status: signal.aborted ? "cancelled" : "spawn_failed",
-			message: error instanceof Error ? stripVTControlCharacters(error.message) : "Linux 补丁写入失败。" };
-	} finally {
-		signal.removeEventListener("abort", cancelPatch);
-		if (!finished) {
-			await processHandle.stop();
-		}
-
-		await cancellation;
-	}
+	return channel.submit(result.process, plan, signal);
 }
 
 /** 在 Linux x64 上提供本地执行和结构化文件工具 */
@@ -215,10 +164,13 @@ export function createLinuxExecutionBackend(): IExecutionBackend {
 	 * @param root 启动时解析的工作区根
 	 * @param patch 用户或模型提供的补丁
 	 * @param signal 本次预检的有效期
+	 * @param versions 本会话内模型读取过的文件版本
 	 */
-	function preparePatch(root: string, patch: string, signal: AbortSignal): Promise<TPreparedPatch> {
+	function preparePatch(
+		root: string, patch: string, signal: AbortSignal, versions?: ReadonlyMap<string, string>,
+	): Promise<TPreparedPatch> {
 		return unavailable !== undefined ? Promise.resolve({ status: "unavailable", message: unavailable })
-			: prepareLinuxPatch(root, patch, signal, writePatch);
+			: prepareLinuxPatch(root, patch, signal, writePatch, versions);
 	}
 
 	return {

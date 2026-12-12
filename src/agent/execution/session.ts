@@ -2,6 +2,7 @@ import { once } from "node:events";
 import { isAbsolute, parse, relative, sep } from "node:path";
 
 import { ExecutionJobs } from "./jobs.js";
+import { applyPatchVersions } from "./patchResult.js";
 import type {
 	IApplyPatchInput,
 	IExecCommandInput,
@@ -14,6 +15,7 @@ import type {
 	ILaunchRequest,
 	IListFilesInput,
 	IReadFileInput,
+	IReadFileVersion,
 	IRecordedExecution,
 	IRunCodeInput,
 	ISearchFilesInput,
@@ -87,6 +89,8 @@ export interface IExecutionSessionOptions {
 	recordExecution?: TExecutionRecorder;
 	/** 在文件或作业可能产生副作用之前核对当前操作模式 */
 	allowsMutation?: () => boolean;
+	/** 当前日志中已交给模型的真实文件版本 */
+	readVersions?: ReadonlyMap<string, string>;
 }
 
 interface IExecutionState {
@@ -163,6 +167,7 @@ export class ExecutionSession {
 	readonly #allowsMutation: (() => boolean) | undefined;
 	readonly #lifetime: AbortController = new AbortController();
 	readonly #operations: Set<Promise<unknown>> = new Set();
+	readonly #readVersions: Map<string, string>;
 	#host: AbortController = new AbortController();
 	#approvals: Promise<void> = Promise.resolve();
 	#scope: TWriteScope;
@@ -181,6 +186,7 @@ export class ExecutionSession {
 		this.#approveHost = options.approveHost;
 		this.#recordExecution = options.recordExecution;
 		this.#allowsMutation = options.allowsMutation;
+		this.#readVersions = new Map(options.readVersions);
 		const backend: IExecutionBackend | undefined = options.backend;
 		this.#state = backend === undefined ? undefined : {
 			backend, jobs: new ExecutionJobs(backend.commands, this.#recordExecution),
@@ -579,6 +585,14 @@ export class ExecutionSession {
 	}
 
 	/**
+	 * 记录已交给模型的文件引用或工具读取，单纯预览不登记
+	 * @param version 已核验的文件版本
+	 */
+	public rememberReadVersion(version: IReadFileVersion): void {
+		this.#readVersions.set(version.path, version.digest);
+	}
+
+	/**
 	 * 读取有界文本页或二进制文件的类型
 	 * @param input 文件名和起始行、页长
 	 * @param context 工具调用上下文
@@ -594,10 +608,22 @@ export class ExecutionSession {
 		 * @param path 实际文件路径
 		 * @param signal 读取取消信号
 		 */
-		const read: TReadOperation<TReadFileResult> = (
+		const read: TReadOperation<TReadFileResult> = async (
 			backend: IExecutionBackend, path: string, signal: AbortSignal,
-		): Promise<TReadFileResult> =>
-			backend.files.readFile({ ...input, workspaceRoot: this.#root, path, startLine, maxLines }, signal, pageLimit);
+		): Promise<TReadFileResult> => {
+			const result: TReadFileResult = await backend.files.readFile(
+				{ ...input, workspaceRoot: this.#root, path, startLine, maxLines }, signal, pageLimit,
+			);
+			signal.throwIfAborted();
+			// 后台进度刷新、验证或审阅不能替模型更新已知版本
+			if (result.status === "ok" && result.version !== undefined &&
+				(context === undefined || context.toolCallId !== undefined)) {
+				this.rememberReadVersion({ path: result.path, digest: result.version });
+			}
+
+			return result;
+		};
+
 		return this.#read(requested, "file", context, read);
 	}
 
@@ -643,7 +669,7 @@ export class ExecutionSession {
 			state: IExecutionState, signal: AbortSignal,
 		): Promise<TApplyPatchResult> => {
 			const prepared: Awaited<ReturnType<IExecutionBackend["files"]["preparePatch"]>> =
-				await state.backend.files.preparePatch(this.#root, patch, signal);
+				await state.backend.files.preparePatch(this.#root, patch, signal, this.#readVersions);
 			signal.throwIfAborted();
 			if (prepared.status !== "prepared") {
 				return prepared;
@@ -678,6 +704,10 @@ export class ExecutionSession {
 				tool: "applyPatch", scope, paths,
 			}, context);
 			const result: TApplyPatchResult = await prepared.apply(scope, writeSignal);
+			if (result.status === "applied" || result.status === "conflict") {
+				applyPatchVersions(this.#readVersions, result);
+			}
+
 			// 后端未交回结果时保留未结算意图，续接时再核对磁盘
 			recorded?.finish(result);
 			return result;

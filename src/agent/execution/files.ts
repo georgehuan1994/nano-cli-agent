@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { posix } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -19,6 +19,8 @@ type TSkipped = NonNullable<IFileQueryPage["skipped"]>;
 type TSearchPage = Extract<TSearchFilesResult, { status: "ok" }>;
 
 export interface ITextFileReader {
+	/** 已核验文件的全部字节数，未知大小的流只按分页需求读取 */
+	readonly size?: number;
 	/** 从已经核验的普通文件读取下一段字节 */
 	read(buffer: Buffer): number | Promise<number>;
 }
@@ -368,7 +370,52 @@ async function readPage(
 		return { status: "ok", path: actual, lines };
 	}
 
-	return access.file(request.path, read);
+	/**
+	 * 文件版本覆盖同一已核验句柄的完整原始字节，不能将解码后的显示页冒充完整版本
+	 * @param actual 已解析文件名
+	 * @param handle 本次读取持有的文件句柄
+	 */
+	async function readVersioned(actual: string, handle: ITextFileReader): Promise<TReadFileResult> {
+		const hash: Hash = createHash("sha256");
+		let offset: number = 0;
+		let ended: boolean = false;
+		/**
+		 * 对真实读取过的范围计算摘要，保留 BOM 及原换行
+		 * @param buffer 同一读取过程复用的字节缓冲区
+		 */
+		async function receive(buffer: Buffer): Promise<number> {
+			const count: number = await handle.read(buffer);
+			ended = count === 0;
+			hash.update(buffer.subarray(0, count));
+			offset += count;
+			return count;
+		}
+
+		const result: TReadFileResult = await read(actual, { read: receive });
+		if (result.status !== "ok") {
+			return result;
+		}
+
+		// 常规源码页额外散列最多 1 MiB，避免大文件、未知长度的流拖慢有界读取
+		if (handle.size !== undefined && handle.size <= 1024 * 1024 && offset < handle.size) {
+			const block: Buffer = Buffer.alloc(65536);
+			while (offset < handle.size) {
+				signal.throwIfAborted();
+				if (await receive(block) === 0) {
+					break;
+				}
+
+				await setImmediate();
+			}
+		}
+
+		signal.throwIfAborted();
+		return (handle.size === undefined ? ended : offset === handle.size)
+			? { ...result, versionCoverage: "full", version: hash.digest("hex") }
+			: { ...result, versionCoverage: "partial" };
+	}
+
+	return access.file(request.path, readVersioned);
 }
 
 type TMatch = TSearchPage["matches"][number];

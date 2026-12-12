@@ -138,7 +138,8 @@ const policies = {
 		source: "execution",
 		mode: "implement",
 		effect: "edit",
-		guidance: "Use applyPatch for file edits, creation, and deletion.",
+		guidance: "Use applyPatch for file edits, creation, and deletion. Re-read changed or uncertain paths, " +
+			"preserve external edits and retry only unresolved changes with unique context. Never replay applied edits.",
 	},
 } satisfies Record<string, IToolPolicy>;
 

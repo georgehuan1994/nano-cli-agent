@@ -60,6 +60,7 @@ Codex 的 `Started`、`Steered` 和 `NotSubmitted` 表达 Core 的接纳。Nano 
 | 采样与调用 | 稳定步骤记录 `stepId`、`attemptId`、调用序号、`toolCallId`、来源与类别。跨轮复用的 provider ID 按轮和步骤隔离。 | 只读查询和拒绝也能还原位置。中途失联显示最近确认阶段，不能虚构结果。 |
 | 实际操作 | [现有执行记录](../../src/agent/sessions/runtime.ts#L700)在有效意图和执行结果处各落一次。增加与调用的持久关联，允许一次调用没有实际操作或含多个子操作。 | `operationId` 区分真实副作用。作业 ID 指执行后端返回的 `sessionId`，投影用 `jobId` 与对话会话区分。`job.finished` 可以晚于轮次结束。 |
 | 成功提交 | `turn.finished` 与本次成功历史、摘要边界、用量及 Plan 更新一起提交。手动重跑验证保留独立来源。 | 仅已提交消息组进入正常历史。失败、取消及未结算操作用独立恢复材料，不制造成功消息。 |
+| 文件与验收 | v6 的 `turn.started` 文件引用和 `tool.finished` 按实际读取保存可用的完整摘要。`operation.finished` 保留补丁收据。`check.started` 和 `check.finished` 核对当次操作与前后版本。 | [验收记录](../../src/agent/sessions/checkLedger.ts)按轮次和操作编号关联。发现版本变化后记录 `check.invalidated`，重开时保留过期结论。 |
 | 文本与附件 | R4 按稳定段落或工具边界记录顺序和有界内容。大证据由会话持有，带摘要、大小与缺失状态。 | 有原文引用时复用，截断或过期时明确说明。实时 token、旋转动画、PTY 字节和焦点无需逐帧落盘。 |
 
 保留 [JSONL 独占写入](../../src/agent/sessions/store.ts)与[顺序校验](../../src/agent/sessions/events.ts)。读写共用唯一的版本标识。每份会话从首条记录到最后一次后台结算都使用当前格式。遇到不支持的版本或混合版本，整份日志不进入列表，按 ID 打开时提示新建，原文件不变。当前格式中段损坏时，仍可只读查看有效前缀。测试断尾、写失败、双开、重复结算、晚到通知和非当前格式拒绝。后续重构直接更新协议与夹具，删除旧格式读写路径。

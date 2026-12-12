@@ -1,3 +1,5 @@
+import type { IPatchEvidence } from "./patchEvidence.js";
+
 export type TWriteScope = "workspace" | "host";
 export type TInputMode = "none" | "pipe" | "pty";
 export type TCodeLanguage = "javascript" | "python";
@@ -415,11 +417,22 @@ export type TListFilesResult = IExecutionFailure | {
 	nextCursor?: string | undefined;
 };
 
+export interface IReadFileVersion {
+	/** 读取句柄确认的真实绝对路径 */
+	readonly path: string;
+	/** 同一对象全部原始字节的 SHA-256 */
+	readonly digest: string;
+}
+
 export type TReadFileResult = IExecutionFailure | {
 	/** 文本读取完成 */
 	status: "ok";
 	/** 文件的实际路径 */
 	path: string;
+	/** 经同一读取句柄核对的全文件 SHA-256，部分读取不能作为版本 */
+	version?: string;
+	/** 是否具备可用于写入前核对的全文件摘要 */
+	versionCoverage?: "full" | "partial";
 	/** 各行及其来源行号 */
 	lines: IFileLine[];
 	/** 当前行还有剩余文本时，下一段的起始码点列 */
@@ -468,11 +481,26 @@ export type TSearchFilesResult = IExecutionFailure | IFileQueryPage & {
 	files?: string[];
 };
 
-interface IPatchConflict {
+export type TPatchReason = "read_changed" | "changed" | "not_found" | "already_exists" | "ambiguous" | "context" |
+	"binary" | "denied" | "cancelled" | "unconfirmed" | "invalid";
+
+export interface IPatchConflict {
 	/** 发生冲突的实际目标路径 */
 	path: string;
 	/** 快照已改变或补丁上下文不匹配等原因 */
 	message: string;
+	/** 冲突发生在整批预检还是实际写入 */
+	phase?: "preflight" | "commit" | undefined;
+	/** 用于区分重读、补充上下文和放弃写入的失败原因 */
+	reason?: TPatchReason | undefined;
+	/** 模型重试前需要执行的核对 */
+	hint?: string | undefined;
+	/** 当前文件中发生冲突的补丁段序号，从 1 开始 */
+	hunk?: number | undefined;
+	/** 模型读到或预检确认的文件摘要 */
+	expectedDigest?: string | undefined;
+	/** 实际核对时观察到的文件摘要 */
+	actualDigest?: string | undefined;
 }
 
 export type TApplyPatchResult = IExecutionFailure | {
@@ -482,6 +510,12 @@ export type TApplyPatchResult = IExecutionFailure | {
 	applied: string[];
 	/** 写入前或执行期间发现的冲突 */
 	conflicts: IPatchConflict[];
+	/** 已确认没有写入的路径，包含因整批预检失败而跳过的目标 */
+	unapplied?: string[] | undefined;
+	/** 无法确定最终状态的路径，重试前应先核实 */
+	uncertain?: string[] | undefined;
+	/** 同一操作已完成部分的有界真实差异 */
+	evidence?: readonly IPatchEvidence[] | undefined;
 };
 
 interface IResolvedFileRequest {
@@ -540,8 +574,11 @@ export interface IFileBackend {
 	 * @param workspaceRoot 会话启动时确认的工作区根
 	 * @param patch 原始补丁文本
 	 * @param signal 当前准备请求的取消信号
+	 * @param versions 按实际路径记录的最近一次模型读取版本
 	 */
-	preparePatch(workspaceRoot: string, patch: string, signal: AbortSignal): Promise<TPreparedPatch>;
+	preparePatch(
+		workspaceRoot: string, patch: string, signal: AbortSignal, versions?: ReadonlyMap<string, string>,
+	): Promise<TPreparedPatch>;
 }
 
 export interface IResolvePathRequest {

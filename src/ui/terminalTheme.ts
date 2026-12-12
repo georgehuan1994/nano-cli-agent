@@ -35,6 +35,8 @@ export interface ITerminalTheme {
 	readonly selectionAttributes: number;
 	/** 执行失败的状态颜色 */
 	readonly error: RGBA;
+	/** 实际差异中新增行的语义色，无颜色时仍保留文本加号 */
+	readonly addition: RGBA;
 }
 
 const black: TRgb = [0, 0, 0];
@@ -162,6 +164,8 @@ export function terminalTheme(palette?: TPalette, level: TColorLevel = "rgb"): I
 		selectionText: hasSelection ? readable([0, 0, 46], fill) : text,
 		selectionAttributes: TextAttributes.BOLD | (hasSelection ? 0 : TextAttributes.INVERSE),
 		error: level === "unknown" ? text : RGBA.fromIndex(1),
+		addition: level === "unknown" ? text : !rich || bg === undefined ? RGBA.fromIndex(2)
+			: readable(light ? [18, 113, 60] : [80, 196, 124], bg),
 	};
 }
 

@@ -117,6 +117,9 @@ const sectionStatus: Readonly<Record<IWorktreeDiffSection["status"], string>> = 
 	ready: "", empty: "没有文本差异", binary: "二进制文件", conflict: "合并冲突 · 无普通差异预览",
 	truncated: "差异超出预览上限",
 };
+const changeLabels: Readonly<Record<IReviewTurn["changes"][number]["state"], string>> = {
+	applied: "已修改", conflict: "冲突", unapplied: "未写入", uncertain: "待核实",
+};
 
 /**
  * 安全显示来自路径或命令的单行文字
@@ -134,7 +137,7 @@ function verificationTitle(evidence: IVerificationEvidence): string {
 	const previous: string = evidence.previousRun ? "上次运行 · " : "";
 	const attempt: string = evidence.attempt === true ? "重跑 · " : "";
 	const exit: string = evidence.exitCode === undefined ? "" : ` · 退出码 ${String(evidence.exitCode)}`;
-	return `${previous}${attempt}${statusTitle[evidence.status]}${exit} · ${singleLine(evidence.label)}`;
+	return `命令 · ${previous}${attempt}${statusTitle[evidence.status]}${exit} · ${singleLine(evidence.label)}`;
 }
 
 /**
@@ -152,7 +155,8 @@ function invocationLines(evidence: IVerificationEvidence): string[] {
  */
 function evidenceText(evidence: IVerificationEvidence): string {
 	return [
-		verificationTitle(evidence), ...invocationLines(evidence),
+		verificationTitle(evidence), `操作 #${evidence.operationId.slice(0, 8)} · 验收结论见轮次摘要`,
+		...invocationLines(evidence),
 		...(evidence.endedAt === undefined ? [] : [`结束 ${evidence.endedAt}`]),
 		...(evidence.reason === undefined ? [] : [evidence.reason]),
 		...(evidence.output === "" ? [] : ["", evidence.output]),
@@ -165,7 +169,7 @@ function evidenceText(evidence: IVerificationEvidence): string {
  * @param change 按事实记录的路径及结果
  */
 function changeTitle(change: IReviewTurn["changes"][number]): string {
-	return `${change.state === "applied" ? "已修改" : "冲突"} · ${change.path}` +
+	return `${changeLabels[change.state]} · ${singleLine(change.path)}` +
 		(change.message === undefined ? "" : `\n${change.message}`);
 }
 
@@ -178,16 +182,29 @@ function pendingTitle(pending: IReviewTurn["uncertain"][number]): string {
 }
 
 /**
- * 在验证位置展示原请求、补丁记录及未结算操作
+ * 在验证位置展示原请求、独立验收状态、补丁记录及未结算操作
  * @param turn 正在审阅的轮次
+ * @param checks 当前版本的实际验收项，上一轮不沿用新结果
  */
-function turnOverview(turn: IReviewTurn | undefined): string {
+function turnOverview(turn: IReviewTurn | undefined, checks: readonly string[]): string {
+	const report: string[] = checks.length === 0 ? [] : ["当前验收", ...checks, ""];
 	if (turn === undefined) {
-		return "该轮暂无验证记录";
+		return [...report, "该轮暂无验证记录"].join("\n");
+	}
+
+	const limited: boolean = (turn.limitations?.length ?? 0) > 0;
+	const net: string[] = turn.netChanges?.map(singleLine) ?? [];
+	if (turn.netChanges !== undefined) {
+		report.push("结构化补丁净变化", ...(net.length === 0 ? [limited ? "暂无可确认的路径" : "无"] : net));
+		if (limited && turn.limitations !== undefined) {
+			report.push(`范围受限 · ${turn.limitations.join("、")}`);
+		}
+
+		report.push("仅按提交时的文件摘要归并 · /diff 查看当前工作树", "");
 	}
 
 	return [
-		"原请求", turn.prompt, "", "补丁记录",
+		...report, "原请求", turn.prompt, "", "补丁记录",
 		...(turn.changes.length === 0 ? ["暂无"] : turn.changes.map(changeTitle)),
 		"", "待核实事项", ...(turn.uncertain.length === 0 ? ["暂无"] : turn.uncertain.map(pendingTitle)),
 	].join("\n");
@@ -210,12 +227,12 @@ export function reviewSummaryText(turn: IReviewTurn, restored: boolean): string 
 		: turn.status === "completed" ? "本轮结束" : turn.status === "cancelled" ? "本轮已取消" : "本轮停止";
 	const reason: string = turn.budgetReason === "request_limit" ? "已达到 30 次模型请求上限"
 		: turn.budgetReason === "activity_limit" ? "已达到 15 分钟活动时间上限" : "";
-	const evidence: string = latest === undefined ? "暂无已结算验证" : verificationTitle(latest);
+	const evidence: string = latest === undefined ? "暂无已结算命令" : verificationTitle(latest);
 	const pending: string = `待核实 ${String(turn.uncertain.length)}`;
 	const heading: string = reason === "" ? status : `${status} · ${reason}`;
 	const changes: string[] = [];
 	for (const change of turn.changes.slice(0, 2)) {
-		changes.push(`${change.state === "applied" ? "已修改" : "冲突"} ${singleLine(change.path)}`);
+		changes.push(`${changeLabels[change.state]} ${singleLine(change.path)}`);
 	}
 
 	return [heading, `${pending} · ${evidence}`, ...(changes.length === 0 ? [] : [changes.join(" · ")])].join("\n");
@@ -689,7 +706,7 @@ export class TerminalReview {
 		this.draw();
 	}
 
-	/** 实时结算时按操作 ID 留在原记录，首次打开优先显示命令 */
+	/** 实时结算时按操作 ID 留在原记录，首次打开优先显示当前验收，未选择验收流程时显示命令 */
 	private refreshVerification(): void {
 		if (this.scope === "changes") {
 			return;
@@ -698,7 +715,9 @@ export class TerminalReview {
 		const turn: IReviewTurn | undefined = this.review?.[this.scope];
 		const selected: string | undefined = this.rows[this.position.index]?.id;
 		const previous: readonly IVerificationRow[] = this.rows;
-		const rows: IVerificationRow[] = turn === undefined ? [] : [{ id: turn.id, label: "轮次摘要" }];
+		const checks: boolean = this.scope === "current" && (this.review?.checks?.length ?? 0) > 0;
+		const rows: IVerificationRow[] = turn === undefined ? [] :
+				[{ id: turn.id, label: checks ? "当前验收 · 轮次摘要" : "轮次摘要" }];
 		for (const evidence of turn?.verifications ?? []) {
 			if (!this.failuresOnly || (evidence.status !== "passed" && evidence.status !== "running")) {
 				rows.push({ id: evidence.operationId, label: verificationTitle(evidence), evidence });
@@ -707,7 +726,7 @@ export class TerminalReview {
 
 		this.verificationRows[this.scope] = rows;
 		if (previous[0]?.id !== rows[0]?.id || selected === undefined) {
-			this.position.index = rows.length > 1 ? 1 : 0;
+			this.position.index = !checks && rows.length > 1 ? 1 : 0;
 			this.position.line = 0;
 			return;
 		}
@@ -988,7 +1007,7 @@ export class TerminalReview {
 			if (item.visible && row !== undefined) {
 				const selected: boolean = this.diffRows.length > 0 && index === this.position.line;
 				item.fg = selected ? this.theme.selectionText : row.line?.kind === "deletion" ? this.theme.error :
-					row.line?.kind === "addition" ? this.theme.accent : this.theme.text;
+					row.line?.kind === "addition" ? this.theme.addition : this.theme.text;
 				item.bg = selected ? this.theme.selection : this.theme.background;
 				const anchor: ICommentAnchor | undefined = this.comments.size === 0 ? undefined : this.anchorFor(row);
 				const marked: boolean = anchor !== undefined && this.comments.has(JSON.stringify(anchor));
@@ -1027,9 +1046,9 @@ export class TerminalReview {
 		} else if (evidence !== undefined) {
 			content = evidenceText(evidence);
 		} else {
-			content = turnOverview(turn);
+			content = turnOverview(turn, this.scope === "current" ? this.review?.checks ?? [] : []);
 			if (turn !== undefined && this.failuresOnly && this.rows.length === 1) {
-				content = `暂无未通过的已结算验证\n\n${content}`;
+				content = `暂无未通过的已结算命令\n\n${content}`;
 			}
 		}
 

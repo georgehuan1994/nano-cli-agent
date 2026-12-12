@@ -58,6 +58,8 @@ export interface IWindowsFileHandle {
 	readonly [rawHandle]: THandle;
 	/** NTFS 卷与文件对象的组合身份 */
 	readonly identity: string;
+	/** 打开时由 NTFS 查询的文件字节数 */
+	readonly size: number;
 	/** NTFS 文件的硬链接数量 */
 	readonly links: number;
 	/**
@@ -356,6 +358,7 @@ function assignHandle(path: string, handle: THandle, api: IWin32Paths, info: Buf
 	const identity: string = info.subarray(28, 32).toString("hex") + ":" + info.subarray(44, 52).toString("hex");
 	return {
 		[rawHandle]: handle, identity, read, replace, remove, move,
+		size: info.readUInt32LE(32) * 2 ** 32 + info.readUInt32LE(36),
 		/** 访问时从实际对象刷新硬链接数 */
 		get links(): number {
 			return links();

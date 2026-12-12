@@ -1,5 +1,5 @@
 type TCommandAction = "help" | "status" | "permissions" | "home" | "new" | "resume" | "diff" | "review" |
-	"plan" | "model" | "settings" | "projects" | "rename" | "archive" | "doctor" | "exit";
+	"plan" | "model" | "settings" | "projects" | "rename" | "archive" | "doctor" | "verify" | "exit";
 
 interface ICommandDefinition {
 	/** 菜单与帮助显示的简要用途 */
@@ -33,6 +33,9 @@ export const terminalCommands = {
 	"/doctor": { action: "doctor", description: "check local readiness or test the gateway", acceptsArguments: true },
 	"/diff": { action: "diff", description: "inspect current Git changes", acceptsArguments: false },
 	"/review": { action: "review", description: "inspect verification and turn evidence", acceptsArguments: false },
+	"/verify-change": {
+		action: "verify", description: "--test path [--lint --types --fix] -- task", acceptsArguments: true,
+	},
 	"/exit": { action: "exit", description: "exit nca", acceptsArguments: false },
 } satisfies Readonly<Record<string, ICommandDefinition>>;
 
@@ -71,7 +74,7 @@ export function parseTerminalCommand(input: string): IParsedTerminalCommand | un
  * @param input 当前草稿原文
  */
 export function commandMatches(input: string): TTerminalCommand[] {
-	if (!/^\/[a-z]*$/iu.test(input)) {
+	if (!/^\/[a-z-]*$/iu.test(input)) {
 		return [];
 	}
 

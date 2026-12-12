@@ -46,7 +46,7 @@ export interface IReviewChange {
 	/** 后端回报的实际文件路径 */
 	readonly path: string;
 	/** 补丁实际写入或冲突状态 */
-	readonly state: "applied" | "conflict";
+	readonly state: "applied" | "conflict" | "unapplied" | "uncertain";
 	/** 冲突的后端说明 */
 	readonly message?: string;
 }
@@ -71,6 +71,10 @@ export interface IReviewTurn {
 	readonly budgetReason?: TTurnBudgetReason;
 	/** 可确认已写入的路径与冲突 */
 	readonly changes: readonly IReviewChange[];
+	/** 按该轮首尾摘要归并的结构化写入，不包含其他工作树变动 */
+	readonly netChanges?: readonly string[];
+	/** 不足以覆盖所有修改时的具体原因 */
+	readonly limitations?: readonly string[];
 	/** 原命令及附在本轮的重新验证记录 */
 	readonly verifications: readonly IVerificationEvidence[];
 	/** 仍需核对实际结果的操作 */
@@ -78,6 +82,8 @@ export interface IReviewTurn {
 }
 
 export interface ISessionReview {
+	/** 独立于命令退出码的当前验收结果，包含覆盖版本和操作引用 */
+	readonly checks?: readonly string[] | undefined;
 	/** 当前活动或最近一次模型轮次 */
 	readonly current?: IReviewTurn;
 	/** 当前轮之前的模型轮次 */
@@ -180,11 +186,107 @@ function patchChanges(effect: IRecordedEffect): IReviewChange[] {
 		changes.push({ path, state: "applied" });
 	}
 
+	const conflicts: Set<string> = new Set();
 	for (const { path, message } of result.conflicts) {
 		changes.push({ path, state: "conflict", message });
+		conflicts.add(path);
+	}
+
+	for (const path of result.unapplied ?? []) {
+		if (!conflicts.has(path)) {
+			changes.push({ path, state: "unapplied" });
+		}
+	}
+
+	for (const path of result.uncertain ?? []) {
+		changes.push({ path, state: "uncertain" });
 	}
 
 	return changes;
+}
+
+interface IFileDelta {
+	/** 第一次写入前的内容摘要，新增时不存在 */
+	readonly initial: string | undefined;
+	/** 最后一次写入的内容摘要，删除时不存在 */
+	latest: string | undefined;
+}
+
+/**
+ * 按路径验证每次提交的两端摘要，移动在原路径和新路径分别计入一次
+ * @param turn 只归并原始模型轮次的副作用
+ */
+function netChanges(turn: IRecordedTurn): Pick<IReviewTurn, "netChanges" | "limitations"> {
+	const changes: Map<string, IFileDelta> = new Map();
+	const excluded: Set<string> = new Set();
+	const limitations: Set<string> = new Set();
+
+	/**
+	 * 两次补丁间若发生外部编辑，无法将首尾变化全部归因于补丁
+	 * @param path 本次提交的实际目标
+	 * @param before 修改前摘要或缺失
+	 * @param after 修改后摘要或缺失
+	 */
+	function record(path: string, before: string | undefined, after: string | undefined): void {
+		const entry: IFileDelta | undefined = changes.get(path);
+		if (entry === undefined) {
+			changes.set(path, { initial: before, latest: after });
+		} else if (entry.latest === before) {
+			entry.latest = after;
+		} else {
+			excluded.add(path);
+			limitations.add("补丁间版本不连续");
+		}
+	}
+
+	for (const effect of turn.effects.values()) {
+		if (effect.target.tool !== "applyPatch") {
+			limitations.add("未覆盖命令或作业可能产生的修改");
+			continue;
+		}
+
+		const result: TRecordedExecutionResult | undefined = effect.result;
+		if (result === undefined || !("applied" in result)) {
+			if (unsettledEffect(effect)) {
+				limitations.add("补丁缺少最终收据");
+			}
+
+			continue;
+		}
+
+		const missing: Set<string> = new Set(result.applied);
+		for (const proof of result.evidence ?? []) {
+			const { beforePath, afterPath, beforeDigest, afterDigest }: typeof proof = proof;
+			if (beforePath !== undefined) {
+				record(beforePath, beforeDigest, afterPath === beforePath ? afterDigest : undefined);
+				missing.delete(beforePath);
+			}
+
+			if (afterPath !== undefined && afterPath !== beforePath) {
+				record(afterPath, undefined, afterDigest);
+				missing.delete(afterPath);
+			}
+		}
+
+		for (const path of missing) {
+			excluded.add(path);
+			limitations.add("部分已写路径缺少差异证据");
+		}
+
+		for (const path of result.uncertain ?? []) {
+			excluded.add(path);
+			limitations.add("部分路径仍待核实");
+		}
+	}
+
+	const paths: string[] = [];
+	for (const [path, entry] of changes) {
+		if (!excluded.has(path) && entry.initial !== entry.latest) {
+			paths.push(path);
+		}
+	}
+
+	return { netChanges: paths, limitations: [...limitations] };
 }
 
 /**
@@ -235,7 +337,12 @@ function reviewTurn(
 				verifications.push(evidence);
 			}
 
-			if (evidence?.status === "unverified" || (evidence === undefined && !active && unsettledEffect(effect))) {
+			const result: TRecordedExecutionResult | undefined = effect.result;
+			if (effect.target.tool === "applyPatch" && result !== undefined && "applied" in result &&
+				(result.uncertain?.length ?? 0) > 0) {
+				uncertain.push({ operationId: effect.id, tool: effect.target.tool,
+					detail: JSON.stringify(result.uncertain).slice(0, 1_200) });
+			} else if (evidence?.status === "unverified" || (evidence === undefined && !active && unsettledEffect(effect))) {
 				const detail: string = evidence?.label ?? JSON.stringify(effect.target);
 				uncertain.push({ operationId: effect.id, tool: effect.target.tool, detail: detail.slice(0, 1_200) });
 			}
@@ -259,7 +366,7 @@ function reviewTurn(
 	}
 
 	return {
-		id: turn.id, prompt: turn.prompt, changes, verifications, uncertain,
+		id: turn.id, prompt: turn.prompt, changes, verifications, uncertain, ...netChanges(turn),
 		...(turn.finish === undefined ? {} : { status: turn.finish.status }),
 		...(turn.finish?.budget?.reason === undefined ? {} : { budgetReason: turn.finish.budget.reason }),
 	};

@@ -4,11 +4,11 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stripVTControlCharacters } from "node:util";
 
+import { PatchChannel } from "../patchWorker.js";
 import type {
 	ICommandBackend, IExecutionBackend, IExecutionFailure, ILaunchRequest, IRunningProcess,
-	TApplyPatchResult, TBackendExit, TBackendStart, TOutputChannel, TWriteScope,
+	TApplyPatchResult, TBackendStart, TOutputChannel, TWriteScope,
 } from "../types.js";
 import { createWindowsFileBackend } from "./files.js";
 import { startWindowsHost } from "./host.js";
@@ -20,8 +20,6 @@ import { resolveWindowsPath, withVerifiedWindowsPath } from "./paths.js";
 import { startWindowsWorkspace, validateWindowsWorkspace } from "./workspace.js";
 
 type TReceiveOutput = (channel: TOutputChannel, bytes: Uint8Array) => void;
-
-const maxPatchReplyBytes: number = 1024 * 1024;
 
 /**
  * 将系统诊断转换成本地执行工具可读文本
@@ -243,32 +241,6 @@ function patchWorkerArguments(): readonly string[] {
 }
 
 /**
- * 判断可信子进程给出的 JSON 是否包含预期的补丁结果
- * @param value 解析出的 JSON
- */
-function isPatchResult(value: unknown): value is TApplyPatchResult {
-	if (typeof value !== "object" || !value || !("status" in value)) {
-		return false;
-	}
-
-	switch (value.status) {
-		case "applied":
-		case "conflict":
-			return "applied" in value && Array.isArray(value.applied) &&
-				"conflicts" in value && Array.isArray(value.conflicts);
-		case "cancelled":
-		case "unavailable":
-		case "spawn_failed":
-		case "denied":
-		case "invalid_input":
-		case "not_found":
-			return "message" in value && typeof value.message === "string";
-	}
-
-	return false;
-}
-
-/**
  * 将经过预检的补丁交给受限 Node worker，由同一个 Windows 约束写入
  * @param plan 跟随预检快照的补丁
  * @param signal 正在执行的工具调用生命周期
@@ -286,30 +258,8 @@ async function writeWorkspacePatch(plan: IWindowsPatch, signal: AbortSignal): Pr
 		return scratch;
 	}
 
-	const output: Uint8Array[] = [];
-	const diagnostics: Uint8Array[] = [];
-	let bytes: number = 0;
-	let diagnosticBytes: number = 0;
-	/**
-	 * 收集可信 worker 返回的有界结构化结果
-	 * @param channel 输出通道
-	 * @param chunk 本次收到的字节
-	 */
-	function receive(channel: TOutputChannel, chunk: Uint8Array): void {
-		if (channel === "stdout") {
-			bytes += chunk.byteLength;
-			if (bytes <= maxPatchReplyBytes) {
-				output.push(chunk);
-			}
-		} else if (channel === "stderr" && diagnosticBytes < 4096) {
-			const part: Uint8Array = chunk.subarray(0, 4096 - diagnosticBytes);
-			diagnostics.push(part);
-			diagnosticBytes += part.byteLength;
-		}
-	}
-
-	let tree: IRunningProcess | undefined;
-	let settled: boolean = false;
+	const channel: PatchChannel = new PatchChannel();
+	const receive: TReceiveOutput = channel.receive.bind(channel);
 	try {
 		signal.throwIfAborted();
 		const result: TBackendStart = await startWindowsWorkspace({
@@ -320,36 +270,11 @@ async function writeWorkspacePatch(plan: IWindowsPatch, signal: AbortSignal): Pr
 			return result;
 		}
 
-		tree = result.process;
-		await tree.writeStdin(JSON.stringify(plan), signal);
-		await tree.closeStdin(signal);
-		// worker 开始执行后等待受限写入的最终记录，以便保留部分已发生的修改
-		const exited: TBackendExit = await tree.exited;
-		settled = true;
-		if (exited.status !== "exited") {
-			return exited;
-		}
-
-		if (exited.exitCode !== 0 || bytes > maxPatchReplyBytes) {
-			const detail: string = stripVTControlCharacters(Buffer.concat(diagnostics).toString("utf8")).trim();
-			return {
-				status: "spawn_failed",
-				message: `受限补丁 worker 未返回完整结果（退出码 ${String(exited.exitCode)}）。 ${detail}`.trim(),
-			};
-		}
-
-		const reply: unknown = JSON.parse(Buffer.concat(output).toString("utf8"));
-		return isPatchResult(reply) ? reply : { status: "spawn_failed", message: "补丁 worker 返回了无效结果。" };
+		return await channel.submit(result.process, plan, signal);
 	} catch (error) {
 		return { status: signal.aborted ? "cancelled" : "spawn_failed", message: describeError(error) };
 	} finally {
-		try {
-			if (!settled) {
-				await tree?.stop();
-			}
-		} finally {
-			await finishScratch(scratch, receive);
-		}
+		await finishScratch(scratch, receive);
 	}
 }
 

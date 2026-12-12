@@ -166,7 +166,7 @@ export const executionToolDefinitions: TExecutionToolDefinitions = {
 	findFiles: { description: "按路径查找文件，Git 目录包含已跟踪及未忽略的新文件", inputSchema: findFilesSchema },
 	readFile: { description: "按行读取文本，长行按 nextLine 和 nextColumn 续读，二进制返回类型", inputSchema: readFileSchema },
 	searchFiles: { description: "在目录中按字面量查找文件内容，用返回的游标继续", inputSchema: searchFilesSchema },
-	applyPatch: { description: "按路径和上下文应用补丁，返回已修改的文件与冲突", inputSchema: applyPatchSchema },
+	applyPatch: { description: "按唯一上下文修改文件，返回实际差异、未执行路径、待核实路径与冲突原因", inputSchema: applyPatchSchema },
 };
 
 /**

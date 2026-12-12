@@ -2,6 +2,7 @@ import { inspect } from "node:util";
 
 import { z } from "zod";
 
+import type { TPatchReceipt } from "../execution/patchResult.js";
 import type { ICallReference } from "../modelRequests.js";
 import { type IToolOutcome, toolOutcome } from "../tools/catalog.js";
 import type { ISessionEvent, TSessionEventData } from "./events.js";
@@ -53,6 +54,8 @@ export interface IToolItem extends IItem {
 	readonly input: string;
 	/** 后台结算优先于提前交回的结果 */
 	readonly receipt?: TToolReceipt;
+	/** 仅使用本操作的原始提交收据，禁止从请求内容或当前工作树推断 */
+	readonly patch?: TPatchReceipt;
 	/** 失联时不能把未结算的作业显示为仍在运行 */
 	readonly uncertain?: true | undefined;
 }
@@ -417,7 +420,7 @@ export class ConversationTimeline {
 
 			const resolved: Pick<IToolItem, "input" | "target"> = toolPreview(prior.name, data.target);
 			this.#items[id] = {
-				...prior, operationId: data.operationId, target: resolved.target,
+				...prior, operationId: data.operationId, target: resolved.target === "" ? prior.target : resolved.target,
 				scope: "request" in data.target ? data.target.request.scope : data.target.scope,
 				// 不把模型提议当成真实修改，展开时仍可核对请求和实际目标
 				input: data.target.tool === "applyPatch"
@@ -431,14 +434,29 @@ export class ConversationTimeline {
 				this.#startedAt.delete(item.id);
 				const elapsed: number | undefined = start === undefined || at === undefined ? undefined
 					: Math.max(0, Date.parse(at) - start);
-				const receipt: TToolReceipt = toolReceipt(item.name, data.result, false, elapsed);
+				const patch: TPatchReceipt | undefined = item.name === "applyPatch" && "applied" in data.result
+					? data.result : undefined;
+				// 行内证据独立展示，通用输出不再复制已持久化的差异正文
+				const receipt: TToolReceipt = toolReceipt(item.name, patch === undefined ? data.result :
+						{ ...patch, evidence: undefined }, false, elapsed);
+				if (patch !== undefined && patch.applied.length === 0) {
+					const reason: typeof patch.conflicts[number]["reason"] = patch.conflicts[0]?.reason;
+					if ((patch.uncertain?.length ?? 0) > 0) {
+						receipt.state = "uncertain";
+					} else if (patch.conflicts.length === 1 && (reason === "cancelled" || reason === "denied")) {
+						receipt.state = reason;
+					}
+				}
+
 				if (data.type === "job.finished") {
 					this.#settled.add(item.id);
 					this.#queueJob(data, item, receipt);
 				}
 
 				// 轮次中断后仍可收到后端确认，迟到的收据应消除此前缺少结果的标记
-				this.#items[item.id] = { ...item, receipt, uncertain: undefined };
+				this.#items[item.id] = {
+					...item, receipt, uncertain: undefined, ...(patch === undefined ? {} : { patch }),
+				};
 			}
 		}
 	}

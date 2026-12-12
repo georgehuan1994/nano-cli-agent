@@ -6,6 +6,10 @@ import { commandMatches, parseTerminalCommand } from "./terminalCommands.js";
 /** 命令名忽略大小写，参数中的大小写和空白仍可由命令处理器使用 */
 function parseNamesAndArguments(): void {
 	assert.deepEqual(commandMatches("/PERM"), ["/permissions"]);
+	assert.deepEqual(commandMatches("/verify-"), ["/verify-change"]);
+	assert.deepEqual(parseTerminalCommand("/verify-change --test Test.test.js -- 修改"), {
+		action: "verify", argumentsText: "--test Test.test.js -- 修改",
+	});
 	assert.deepEqual(parseTerminalCommand(" /PerMISSIONS \"Some Path\"\nSecond "), {
 		action: "permissions", argumentsText: "\"Some Path\"\nSecond ",
 	});
