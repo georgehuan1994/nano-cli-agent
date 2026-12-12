@@ -43,9 +43,14 @@ function lateSettlement(): void {
 	const ledger: CheckLedger = new CheckLedger([]);
 	ledger.record({ type: "job.finished", turnId: "T0", operationId: "query", result: jobReport(request, "Q", 0) });
 	assert.deepEqual(ledger.lines(), []);
+	assert.deepEqual(ledger.summaries(), []);
+	ledger.record({ ...start, phase: "baseline", operationId: "before" });
+	assert.deepEqual(ledger.summaries(), []);
 	ledger.record(start);
 	ledger.record({ type: "operation.finished", turnId: "T1", operationId: "J1", result: jobReport(request, "one") });
 	assert.match(ledger.lines("T1").join("\n"), /运行中/u);
+	assert.equal(ledger.summaries("T1")[0]?.state, "running");
+	assert.equal(ledger.summaries()[0]?.state, "unverified");
 	const next: TVerificationVersion = { ...version, digest: "e".repeat(64) };
 	ledger.record({ ...start, turnId: "T2", phase: "rerun", operationId: "J2", before: next });
 	ledger.record({ type: "job.finished", turnId: "T2", operationId: "J2", result: jobReport(request, "two", 1) });
@@ -55,6 +60,7 @@ function lateSettlement(): void {
 	ledger.record({ type: "job.finished", turnId: "T1", operationId: "J1", result: jobReport(request, "one", 0) });
 	ledger.record({ type: "check.finished", turnId: "T1", operationId: "J1", after: version });
 	assert.deepEqual(ledger.lines(), rows);
+	assert.deepEqual(ledger.summaries(), [{ turnId: "T2", operationId: "J2", state: "failed" }]);
 }
 
 void test("SessionEventOrder 拒绝复用 operationId、伪造命令和无收据验收", enforceIdentity);

@@ -35,6 +35,6 @@ Nano CLI Agent（`nca`）是一个全屏终端助手。它支持 OpenAI、DeepSe
 
 要先规划跨文件改动，键入 `/plan`，再发送目标。可以回答澄清问题、修订计划，最后选「批准并实施」。用 `/projects` 浏览最近工作区，用 `/doctor` 检查本地环境。[规划与提问](docs/usage.md#规划与提问)
 
-对话里用 Alt+↑/↓ 选中工具步骤，Alt+Enter 查看详情。输入区为空时按 Ctrl+O 可展开最近一轮的全部步骤。后台命令退出后会更新原行。[对话时间线和工具步骤](docs/usage.md#对话时间线和工具步骤)
+对话里直接预览已写入的增删行。用 Alt+↑/↓ 选中工具步骤，Alt+Enter 查看详情。输入区为空时按 Ctrl+O 可展开最近一轮的全部步骤。后台命令结算后更新原行，普通命令的「退出 0」只表示进程退出码。上滚后按 Ctrl+End 或点击「回到底部」继续跟随。[对话时间线和工具步骤](docs/usage.md#对话时间线和工具步骤)
 
 展开 `applyPatch` 能看到当次实际写入的行内 diff。要让 Nano 在修改前后执行同一组检查，可以发送 `/verify-change --test src/picker.test.ts --file src/picker.ts --lint --types -- 为标题筛选补上大小写测试`。请把路径换成项目里的实际文件。仅在明确加上 `--fix` 时，流程才会尝试一次自动修正。[选择检查和复验](docs/usage.md#选择检查和复验)

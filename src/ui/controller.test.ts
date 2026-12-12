@@ -577,8 +577,11 @@ async function refreshWelcomeRevision(context: TestContext): Promise<void> {
 
 const gitAvailable: boolean = spawnSync("git", ["--version"], { stdio: "ignore", windowsHide: true }).status === 0;
 
-/** 通过纯本地 Plan 会话检查最近项目切换、归档和权限隔离 */
-async function switchRecentProject(): Promise<void> {
+/**
+ * 通过纯本地 Plan 会话检查最近项目切换、归档和权限隔离
+ * @param context 模拟项目列表绘制后目标会话已被外部移除
+ */
+async function switchRecentProject(context: TestContext): Promise<void> {
 	const directory: string = realpathSync.native(mkdtempSync(join(tmpdir(), "nca-recent-projects-")));
 	const alpha: string = join(directory, "alpha");
 	const beta: string = join(directory, "beta working tree");
@@ -592,27 +595,53 @@ async function switchRecentProject(): Promise<void> {
 		const firstId: string | undefined = first.snapshot().sessionId;
 		assert.ok(firstId !== undefined);
 		assert.equal(existsSync(join(alpha, ".nano-cli-agent-history.jsonl")), false);
+		await first.submit("/rename 同名会话");
 		await second.submit("/plan");
 		const secondId: string | undefined = second.snapshot().sessionId;
 		assert.ok(secondId !== undefined);
-		await second.submit("/rename 第二个工作区");
+		await second.submit("/rename 同名会话");
 		await second.submit("/archive");
 		assert.equal(second.snapshot().sessionId, undefined);
 		await first.submit("/projects");
 		const choice: ITerminalState["choice"] = first.snapshot().choice;
 		assert.ok(choice);
+		assert.equal(choice.projectRoot, alpha);
 		const project: number = choice.options.indexOf(beta);
 		assert.notEqual(project, -1);
+		first.dismissChoice(choice.id);
+		await first.submit("/projects");
 		await first.choose(choice.id, project);
+		assert.equal(first.snapshot().workspaceRoot, alpha);
+		assert.equal(first.snapshot().sessionId, firstId);
+		const current: ITerminalState["choice"] = first.snapshot().choice;
+		assert.ok(current);
+		/** 项目仍在磁盘上，但该执行根已查不到任何会话 */
+		function missingSessions(): Promise<never[]> {
+			return Promise.resolve([]);
+		}
+
+		context.mock.method(store, "list", missingSessions, { times: 1 });
+		await first.choose(current.id, current.options.indexOf(beta));
+		assert.equal(first.snapshot().workspaceRoot, alpha);
+		assert.equal(first.snapshot().sessionId, firstId);
+		assert.match(first.snapshot().sessionNotice ?? "", /已无可用会话/u);
+		await first.submit("/projects");
+		const refreshed: ITerminalState["choice"] = first.snapshot().choice;
+		assert.ok(refreshed);
+		await first.choose(refreshed.id, refreshed.options.indexOf(beta));
 		assert.equal(first.snapshot().workspaceRoot, beta);
 		assert.equal(first.snapshot().scope, "workspace");
 		assert.equal(first.snapshot().planning, false);
 		const sessions: ITerminalState["sessionPicker"] = first.snapshot().sessionPicker;
 		assert.equal(sessions?.length, 1);
-		assert.partialDeepStrictEqual(sessions[0], { id: secondId, title: "第二个工作区", archived: true });
+		assert.partialDeepStrictEqual(sessions[0], { id: secondId, title: "同名会话", archived: true });
 		await first.submit(`/resume ${firstId}`);
 		assert.match(first.snapshot().sessionNotice ?? "", /不属于当前执行根/u);
-		await first.unarchiveSession(secondId);
+		const unarchive: Promise<void> = first.unarchiveSession(secondId);
+		first.dismissSessionPicker();
+		await unarchive;
+		assert.equal(first.snapshot().sessionPicker, undefined);
+		await first.submit("/resume");
 		assert.notEqual(first.snapshot().sessionPicker?.[0]?.archived, true);
 		await first.submit(`/resume ${secondId}`);
 		assert.equal(first.snapshot().sessionId, secondId);

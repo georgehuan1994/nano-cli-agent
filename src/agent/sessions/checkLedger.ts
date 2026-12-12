@@ -10,6 +10,17 @@ import {
 export type TCheckStart = Extract<TSessionEventData, { type: "check.started" }>;
 type TCheckEnd = Extract<TSessionEventData, { type: "check.finished" }>;
 
+export interface ICheckSummary {
+	/** 原操作所属轮次，重跑有独立的轮次 */
+	readonly turnId: string;
+	/** 用于和本轮或重跑命令关联的实际操作 */
+	readonly operationId: string;
+	/** 当前版本的验收状态，未复核时不沿用上次结论 */
+	readonly state: TVerificationEvidence["state"];
+	/** 仅列出确实收集到的用例计数 */
+	readonly tests?: Pick<NonNullable<TVerificationEvidence["tests"]>, "passed" | "total">;
+}
+
 interface IAttempt {
 	/** 用户选择和执行前快照 */
 	readonly start: TCheckStart;
@@ -47,7 +58,7 @@ function checkLine(attempt: IAttempt, live: boolean): string {
 	const { check }: TCheckStart = start;
 	const label: string = current === undefined ? live ? "运行中" : "未验证" : labels[current.state];
 	const counts: TVerificationEvidence["tests"] = current?.tests;
-	const tests: string = counts === undefined ? "" :
+	const tests: string = counts === undefined || counts.total === 0 || current?.state === "stale" ? "" :
 		` · 用例 ${String(counts.passed)}/${String(counts.total)} 通过，跳过 ${String(counts.skipped)}`;
 	const reason: string = current?.reason ?? (attempt.end === undefined
 		? live ? "正在等待结算" : "未取得完整结算" : "工作区版本待复核");
@@ -186,6 +197,29 @@ export class CheckLedger {
 				invalidate({ type: "check.invalidated", turnId, operationId });
 			}
 		}
+	}
+
+	/**
+	 * 为界面保留与审阅相同的最近检查范围，基线不能当作验收
+	 * @param active 当前仍可收到结算的轮次
+	 */
+	public summaries(active?: string): ICheckSummary[] {
+		const summaries: ICheckSummary[] = [];
+		for (const { start, current, end } of [...this.#latest.values()].slice(-10).reverse()) {
+			if (start.phase === "baseline") {
+				continue;
+			}
+
+			const tests: TVerificationEvidence["tests"] = current?.tests;
+			summaries.push({
+				turnId: start.turnId, operationId: start.operationId,
+				state: current?.state ?? (start.turnId === active && end === undefined ? "running" : "unverified"),
+				...(tests !== undefined && tests.total > 0 && current?.state !== "stale"
+					? { tests: { passed: tests.passed, total: tests.total } } : {}),
+			});
+		}
+
+		return summaries;
 	}
 
 	/**

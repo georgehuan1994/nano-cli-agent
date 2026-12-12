@@ -1,8 +1,8 @@
 import { BoxRenderable, type KeyEvent, type RenderContext, TextRenderable } from "@opentui/core";
 
 import type { IFileReferencePreview } from "../agent/sessions/fileReferences.js";
+import { safeTerminalText } from "./terminalText.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
-import { safeTerminalText } from "./terminalTranscript.js";
 
 export interface IFilePickerSource {
 	/** 列出当前工作区中可浏览的相对路径 */

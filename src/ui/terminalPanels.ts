@@ -11,8 +11,9 @@ import {
 import type { ISessionSummary } from "../agent/sessions/store.js";
 import type { ITerminalState } from "./controller.js";
 import { commandNames, terminalCommands } from "./terminalCommands.js";
+import { type INavigationRow, TerminalNavigationRows } from "./terminalNavigation.js";
+import { safeTerminalText } from "./terminalText.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
-import { safeTerminalText } from "./terminalTranscript.js";
 
 export type TGuidePage = "help" | "status";
 const versionField: unknown = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
@@ -173,6 +174,7 @@ export class TerminalGuide {
 const sessionTimeFormat: Intl.DateTimeFormat = new Intl.DateTimeFormat("zh-CN", {
 	dateStyle: "short", timeStyle: "short", hourCycle: "h23",
 });
+const filterGraphemes: Intl.Segmenter = new Intl.Segmenter("zh-CN", { granularity: "grapheme" });
 
 /**
  * 整理现有会话的标题和分支，保证每项只占预留行
@@ -196,7 +198,7 @@ export class TerminalSessionPicker {
 	/** 输入区上方独占导航键的会话列表 */
 	public readonly view: BoxRenderable;
 	private readonly theme: ITerminalTheme;
-	private readonly rows: TextRenderable[] = [];
+	private readonly rows: TerminalNavigationRows;
 	private readonly filter: TextRenderable;
 	private readonly empty: TextRenderable;
 	private readonly details: TextRenderable;
@@ -210,13 +212,17 @@ export class TerminalSessionPicker {
 	private index: number = 0;
 	private pageSize: number = 1;
 	private height: number = 0;
+	private columns: number = 0;
+	private currentId: string | undefined;
+	private suspended: boolean = false;
 
 	/**
 	 * 建立按可见行复用的选择面板
 	 * @param context 当前终端渲染上下文
 	 * @param theme 当前终端的语义色板
+	 * @param activate 从当前窗口按确切 ID 恢复会话
 	 */
-	public constructor(context: RenderContext, theme: ITerminalTheme) {
+	public constructor(context: RenderContext, theme: ITerminalTheme, activate: (id: string) => void) {
 		this.theme = theme;
 		this.view = new BoxRenderable(context, {
 			id: "session-picker", width: "100%", flexDirection: "column", flexShrink: 0, visible: false,
@@ -229,13 +235,8 @@ export class TerminalSessionPicker {
 			fg: theme.text, width: "100%", height: 1, flexShrink: 0, truncate: true,
 		});
 		this.view.add(this.filter);
-		for (let slot: number = 0; slot < 8; slot++) {
-			const row: TextRenderable = new TextRenderable(context, {
-				height: 2, width: "100%", flexShrink: 0, wrapMode: "none", truncate: true, visible: false,
-			});
-			this.rows.push(row);
-			this.view.add(row);
-		}
+		this.rows = new TerminalNavigationRows(context, theme, activate, this.move.bind(this));
+		this.view.add(this.rows.view);
 
 		this.empty = new TextRenderable(context, {
 			content: "当前目录暂无可恢复的会话", fg: theme.muted, width: "100%", height: 1, flexShrink: 0,
@@ -263,10 +264,12 @@ export class TerminalSessionPicker {
 	/**
 	 * 在短终端保留对话空间，选择项个数随行高调整
 	 * @param height 分配给会话选择器的行数
+	 * @param columns 可显示的终端列数
 	 */
-	public resize(height: number): void {
-		if (this.height !== height) {
+	public resize(height: number, columns: number): void {
+		if (this.height !== height || this.columns !== columns) {
 			this.height = height;
+			this.columns = columns;
 			this.draw();
 		}
 	}
@@ -275,14 +278,27 @@ export class TerminalSessionPicker {
 	 * 显示控制器按最近活动排序的会话列表
 	 * @param items 未提供列表时隐藏选择面板
 	 * @param notice 当前选择器需要展示的恢复提醒
+	 * @param currentId 当前运行时已打开的会话
+	 * @param suspended 是否因临时审批隐藏，返回后恢复筛选与候选
 	 */
-	public show(items: readonly ISessionSummary[] | undefined, notice: string | undefined): void {
-		const reopening: boolean = !this.view.visible;
+	public show(items: readonly ISessionSummary[] | undefined, notice: string | undefined,
+		currentId?: string, suspended: boolean = false): void {
+		const hidden: boolean = !this.view.visible;
+		const reopening: boolean = hidden && !this.suspended;
+		this.suspended = suspended && !reopening;
 		this.view.visible = items !== undefined;
+		if (items === undefined) {
+			this.rows.cancel();
+			return;
+		}
+
+		const changed: boolean = hidden || this.notice.visible !== (notice !== undefined) ||
+			currentId !== this.currentId;
+		this.currentId = currentId;
 		this.notice.visible = notice !== undefined;
 		this.notice.content = notice === undefined ? "" : safeTerminalText(notice);
-		if (items !== undefined && (reopening || items !== this.source)) {
-			const selected: string | undefined = reopening ? undefined : this.selected?.id;
+		if (reopening || items !== this.source) {
+			const selected: string | undefined = this.selected?.id;
 			if (reopening) {
 				this.archived = false;
 				this.filtering = false;
@@ -290,7 +306,9 @@ export class TerminalSessionPicker {
 			}
 
 			this.source = items;
-			this.applyFilter(selected);
+			this.applyFilter(reopening ? undefined : selected, !reopening);
+		} else if (changed) {
+			this.draw();
 		}
 	}
 
@@ -305,11 +323,17 @@ export class TerminalSessionPicker {
 
 		if (this.filtering) {
 			if (key.name === "escape" || key.name === "return") {
+				if (key.repeated === true) {
+					return true;
+				}
+
 				this.filtering = false;
 				this.draw();
 			} else if (key.name === "backspace") {
-				this.query = Array.from(this.query).slice(0, -1).join("");
-				this.applyFilter();
+				const segments: Intl.Segments = filterGraphemes.segment(this.query);
+				const last: Intl.SegmentData | undefined = segments.containing(this.query.length - 1);
+				this.query = this.query.slice(0, last?.index ?? 0);
+				this.applyFilter(this.selected?.id);
 			} else if (key.sequence !== "" && /^[^\p{Cc}\p{Cs}]+$/u.test(key.sequence)) {
 				this.addFilterText(key.sequence);
 			} else {
@@ -347,8 +371,11 @@ export class TerminalSessionPicker {
 			return false;
 		}
 
-		this.query = Array.from(this.query + safeTerminalText(text).replace(/\s+/gu, " ")).slice(0, 100).join("");
-		this.applyFilter();
+		const query: string = this.query + safeTerminalText(text).replace(/\s+/gu, " ");
+		// 限制粘贴长度时保留完整组合字素
+		const boundary: Intl.SegmentData | undefined = filterGraphemes.segment(query).containing(100);
+		this.query = query.slice(0, boundary?.index);
+		this.applyFilter(this.selected?.id);
 		return true;
 	}
 
@@ -357,9 +384,9 @@ export class TerminalSessionPicker {
 	 * @param direction 向更近或更早的会话移动
 	 * @param page 为真时移动一屏，否则移动一项
 	 */
-	public move(direction: -1 | 1, page: boolean): void {
+	public move(direction: -1 | 1, page: boolean = false): void {
 		const index: number = Math.max(0, Math.min(this.items.length - 1,
-			this.index + direction * (page ? this.pageSize : 1)));
+			this.index < 0 ? 0 : this.index + direction * (page ? this.pageSize : 1)));
 		if (index !== this.index) {
 			this.index = index;
 			this.draw();
@@ -369,8 +396,9 @@ export class TerminalSessionPicker {
 	/**
 	 * 依据标题子串及归档状态重建列表
 	 * @param selected 更新前需要保留的会话 ID
+	 * @param refresh 后台刷新时禁止将原选择自动替换成另一项
 	 */
-	private applyFilter(selected?: string): void {
+	private applyFilter(selected?: string, refresh: boolean = false): void {
 		const query: string = this.query.trim().toLowerCase();
 		const archived: boolean = this.archived;
 		/**
@@ -390,7 +418,8 @@ export class TerminalSessionPicker {
 		}
 
 		this.items = this.source.filter(matches);
-		this.index = Math.max(0, this.items.findIndex(isSelected));
+		const found: number = this.items.findIndex(isSelected);
+		this.index = refresh ? found : Math.max(0, found);
 		this.draw();
 	}
 
@@ -400,33 +429,31 @@ export class TerminalSessionPicker {
 		this.filter.visible = this.archived || this.filtering || this.query !== "";
 		this.filter.content = `${status} · 标题筛选 ${this.query === "" ? "全部" : this.query}${this.filtering ? "▏" : ""}`;
 		this.filter.fg = this.filtering ? this.theme.text : this.theme.muted;
-		const padding: number = this.filter.visible ? 6 : 5;
-		this.pageSize = Math.max(1, Math.min(this.rows.length, Math.floor((this.height - padding) / 2)));
+		const padding: number = 3 + Number(this.filter.visible) + (this.notice.visible ? 2 : 0);
+		this.pageSize = this.rows.capacity(this.height - padding);
 		const first: number = Math.max(0, Math.min(this.index - Math.floor(this.pageSize / 2),
 			this.items.length - this.pageSize));
-		for (const [slot, row] of this.rows.entries()) {
-			const index: number = first + slot;
-			const entry: ISessionSummary | undefined = slot < this.pageSize ? this.items[index] : undefined;
-			row.visible = entry !== undefined;
-			if (entry !== undefined) {
-				const selected: boolean = index === this.index;
-				const flag: string = entry.incomplete ? "[未完成] " : "";
-				const branch: string = entry.branch === undefined ? "无分支" : sessionLabel(entry.branch);
-				const title: string = `${selected ? "› " : "  "}${flag}${sessionLabel(entry.title)}`;
-				row.content = `${title}\n  ${sessionTime(entry.updatedAt)} · ${branch}`;
-				row.attributes = selected ? this.theme.selectionAttributes : 0;
-				row.fg = selected ? this.theme.selectionText : this.theme.text;
-				row.bg = selected ? this.theme.selection : this.theme.background;
-			}
+		const visible: INavigationRow[] = [];
+		for (const [slot, entry] of this.items.slice(first, first + this.pageSize).entries()) {
+			const flag: string = entry.incomplete ? "[未完成] " : "";
+			const branch: string = entry.branch === undefined ? "无分支" : sessionLabel(entry.branch);
+			visible.push({
+				id: entry.id, selected: first + slot === this.index, current: entry.id === this.currentId,
+				title: flag + sessionLabel(entry.title),
+				detail: `${sessionTime(entry.updatedAt)} · ${branch} · #${sessionLabel(entry.id).slice(-7)}`,
+			});
 		}
 
+		this.rows.show(visible, this.filtering);
 		const selected: ISessionSummary | undefined = this.selected;
-		this.empty.visible = selected === undefined;
+		this.empty.visible = this.items.length === 0;
 		this.empty.content = this.query !== "" ? "没有匹配标题的会话"
 			: this.archived ? "当前目录暂无归档会话" : "当前目录暂无可恢复的会话";
-		this.details.visible = selected !== undefined;
-		this.details.content = selected === undefined ? "" : `ID ${safeTerminalText(selected.id)}`;
+		this.details.visible = !this.empty.visible;
+		this.details.content = selected === undefined ? "原会话已移出列表 · ↑/↓ 重新选择" : `ID ${safeTerminalText(selected.id)}`;
+		const action: string = selected === undefined ? "" : `Enter 恢复${this.archived ? " · U 取消归档" : ""} · `;
 		this.hint.content = this.filtering ? "Enter 完成筛选 · Esc 结束编辑"
-			: `↑/↓ 选择 · Enter 恢复${this.archived ? " · U 取消归档" : ""} · / 筛选 · A 切换归档 · Esc 返回`;
+			: this.columns < 62 ? `${action}${this.archived ? "A 返回" : "/ 筛选 · A 已归档"} · Esc`
+				: `↑/↓ 选择 · ${action}/ 筛选 · A 切换归档 · Esc 返回`;
 	}
 }

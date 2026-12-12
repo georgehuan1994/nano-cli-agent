@@ -1,18 +1,17 @@
 // 对话行的提示符和底色移植自 OpenAI Codex CLI 的 history_cell/messages.rs
 // 上游许可、版权及源码版本见 licenses/codex
-import { isAbsolute, relative, sep } from "node:path";
-import { stripVTControlCharacters } from "node:util";
 
 import {
 	BoxRenderable, fg, MarkdownRenderable, type MouseEvent, type Renderable, RenderableEvents, type RenderContext,
-	ScrollBoxRenderable, StyledText, SyntaxStyle, TextAttributes, type TextChunk, TextRenderable,
+	ScrollBoxRenderable, StyledText, type SyntaxStyle, TextAttributes, TextBufferRenderable, TextRenderable,
 } from "@opentui/core";
 
-import type { IPatchEvidence } from "../agent/execution/patchEvidence.js";
-import type { TPatchReceipt } from "../agent/execution/patchResult.js";
-import type { IPatchConflict } from "../agent/execution/types.js";
 import type { ITerminalState, TTerminalMessage } from "./controller.js";
+import { terminalClick } from "./terminalClick.js";
+import { terminalMarkdownOptions, terminalMarkdownStyle } from "./terminalMarkdown.js";
+import { safeTerminalText } from "./terminalText.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
+import { type IToolLayout, toolDetails, toolMarker, toolTitle } from "./terminalTools.js";
 
 interface IMessageRow {
 	/** 该消息在会话区中的布局 */
@@ -25,6 +24,13 @@ interface IMessageRow {
 	message: TTerminalMessage;
 	/** 是否展开工具的输入与输出 */
 	expanded: boolean;
+	/** 已排版的工具正文依赖项，焦点移动时只需更新标题 */
+	details?: {
+		/** 本次排版使用的不可变消息 */
+		readonly message: TTerminalMessage;
+		/** 上次排版时的宽度及展开状态 */
+		readonly layout: IToolLayout;
+	};
 }
 
 interface IToolGroup {
@@ -39,6 +45,35 @@ interface IToolGroup {
 }
 
 type TToolEntry = IMessageRow | IToolGroup;
+
+interface IReadingTarget {
+	/** 消息、工具组或正在流式生成的内容 */
+	readonly node: Renderable;
+	/** 这条记录所属轮次的原始提问 */
+	readonly prompt: IMessageRow | undefined;
+}
+
+/**
+ * 在将要重排的消息内找到贴近视口上沿的正文块
+ * @param node 一条消息或其中的 Markdown 子节点
+ * @param top 视口上沿的屏幕行号
+ */
+function readingBlock(node: Renderable, top: number): TextBufferRenderable | undefined {
+	if (node instanceof TextBufferRenderable) {
+		return node;
+	}
+
+	for (const child of node.getChildren()) {
+		if (child.visible && child.screenY + child.height > top) {
+			const block: TextBufferRenderable | undefined = readingBlock(child, top);
+			if (block !== undefined) {
+				return block;
+			}
+		}
+	}
+
+	return undefined;
+}
 
 /**
  * 只有结果已确认的只读工具可以归入一组
@@ -64,158 +99,6 @@ function isCalling(message: TTerminalMessage): boolean {
 	return message.role === "tool" && message.status === "执行中";
 }
 
-/**
- * 在过滤控制字符时保留可用于普通文本排版的字符
- * @param character 命中的控制字符
- */
-function keepTextLayout(character: string): string {
-	return character === "\n" || character === "\t" ? character : "";
-}
-
-/**
- * 将不受信任的输出作为文本呈现，保留普通换行和制表符
- * @param value 模型、工具或路径提供的原文
- */
-export function safeTerminalText(value: string): string {
-	return stripVTControlCharacters(value).replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, keepTextLayout);
-}
-
-const patchLabels: Record<IPatchEvidence["kind"], string> = {
-	add: "新增", delete: "删除", update: "修改", move: "移动",
-};
-
-/**
- * 即使后台按局部冲突交回，仍应明确显示取消、拒绝或结果未知
- * @param conflict 该文件未提交的实际原因
- */
-function conflictLabel(conflict: IPatchConflict): string {
-	return conflict.reason === "cancelled" ? "已取消" : conflict.reason === "denied" ? "已拒绝"
-		: conflict.reason === "unconfirmed" ? "待核实" : "冲突";
-}
-
-/**
- * 工作区内显示相对路径，外部文件保留绝对位置，不让路径换行冒充另一条记录
- * @param root 当前会话执行根
- * @param path 提交收据中的实际路径
- */
-function patchPath(root: string, path: string): string {
-	const local: string = isAbsolute(path) ? relative(root, path) : path;
-	const outside: boolean = local === ".." || local.startsWith(".." + sep) || isAbsolute(local);
-	return safeTerminalText(outside ? path : local).replace(/[\n\t]/gu, " ");
-}
-
-/**
- * 用同一份已确认的证据生成展开和折叠时的文件标题
- * @param root 当前执行根
- * @param proof 一次实际落盘的变更
- */
-function patchLabel(root: string, proof: IPatchEvidence): string {
-	const path: string = patchPath(root, proof.afterPath ?? proof.beforePath ?? "");
-	const paths: string = proof.kind === "move" ? `${patchPath(root, proof.beforePath ?? "")} → ${path}` : path;
-	const count: string = proof.additions === undefined ? "" : ` +${String(proof.additions)} -${String(proof.deletions)}`;
-	const note: string = proof.status === "truncated" ? " · 差异已截断" : proof.status === "binary" ? " · 二进制" : "";
-	return `${patchLabels[proof.kind]} ${paths}${count}${note}`;
-}
-
-/**
- * 首行只显示有限的目标与冲突数量，全部结果在详情中分列
- * @param root 当前执行根
- * @param patch 执行边界交回的补丁结果
- */
-function patchSummary(root: string, patch: TPatchReceipt): string {
-	const labels: string[] = [];
-	const files: readonly IPatchEvidence[] = patch.evidence ?? [];
-	for (const proof of files.slice(0, 2)) {
-		labels.push(patchLabel(root, proof));
-	}
-
-	if (files.length > 2) {
-		labels.push(`另 ${String(files.length - 2)} 项`);
-	}
-
-	if (patch.applied.length > 0 && files.length === 0) {
-		labels.push(`已写入 ${String(patch.applied.length)} 项 · 差异缺失`);
-	}
-
-	if (patch.conflicts[0] !== undefined) {
-		const first: string = patchPath(root, patch.conflicts[0].path);
-		const more: string = patch.conflicts.length > 1 ? ` 等 ${String(patch.conflicts.length)} 项` : "";
-		labels.push(`${conflictLabel(patch.conflicts[0])} ${first}${more}`);
-	}
-
-	if ((patch.uncertain?.length ?? 0) > 0) {
-		labels.push(`${String(patch.uncertain?.length)} 项待核实`);
-	}
-
-	return labels.join(" · ");
-}
-
-/**
- * 渲染真实补丁的前后行号、上下文与冲突，不从请求补丁或后来的文件状态拼装差异
- * @param root 当前执行根
- * @param patch 该次操作的确认收据
- * @param metadata 权限范围和耗时
- * @param theme 宿主终端的语义色
- */
-function patchDetails(root: string, patch: TPatchReceipt, metadata: string, theme: ITerminalTheme): StyledText {
-	const chunks: TextChunk[] = [];
-	const missing: Set<string> = new Set(patch.applied);
-	/**
-	 * 每行数据分开清理，避免终端转义污染下一行
-	 * @param text 要插入的一行文本
-	 * @param color 该行的语义颜色
-	 */
-	function append(text: string, color: ITerminalTheme["text"]): void {
-		chunks.push(fg(color)((chunks.length === 0 ? "" : "\n") + safeTerminalText(text)));
-	}
-
-	if (metadata !== "") {
-		append(metadata, theme.muted);
-	}
-
-	for (const conflict of patch.conflicts) {
-		const phase: string = conflict.phase === "preflight" ? "预检" : conflict.phase === "commit" ? "提交" : "";
-		const hunk: string = conflict.hunk === undefined ? "" : ` · 第 ${String(conflict.hunk)} 段`;
-		const path: string = patchPath(root, conflict.path);
-		append(`${phase}${conflictLabel(conflict)} · ${path}${hunk} · ${conflict.message}`, theme.error);
-		if (conflict.hint !== undefined) {
-			append(conflict.hint, theme.muted);
-		}
-	}
-
-	for (const path of patch.unapplied ?? []) {
-		append(`未写入 · ${patchPath(root, path)}`, theme.muted);
-	}
-
-	for (const path of patch.uncertain ?? []) {
-		append(`待核实 · ${patchPath(root, path)} · /diff 查看当前工作树`, theme.error);
-	}
-
-	for (const proof of patch.evidence ?? []) {
-		missing.delete(proof.beforePath ?? "");
-		missing.delete(proof.afterPath ?? "");
-		append(`已写入 · ${patchLabel(root, proof)}`, theme.text);
-		let digits: number = 1;
-		for (const line of proof.lines) {
-			digits = Math.max(digits, String(Math.max(line.oldLine ?? 0, line.newLine ?? 0)).length);
-		}
-
-		for (const line of proof.lines) {
-			const prefix: string = line.kind === "header" ? "" :
-				`${String(line.oldLine ?? "").padStart(digits)} ${String(line.newLine ?? "").padStart(digits)} │ `;
-			const color: ITerminalTheme["text"] = line.kind === "deletion" ? theme.error
-				: line.kind === "addition" ? theme.addition : line.kind === "header" ? theme.muted : theme.text;
-			append(prefix + line.text.replace(/\t/gu, "    "), color);
-		}
-	}
-
-	for (const path of missing) {
-		append(`已写入 · ${patchPath(root, path)} · 缺少差异证据，/diff 查看当前工作树`, theme.muted);
-	}
-
-	return new StyledText(chunks);
-}
-
 /** 渲染并跟踪可滚动的对话与单独展开的工具记录 */
 export class TerminalTranscript {
 	/** 对话区与其外侧的回到底部入口 */
@@ -224,8 +107,22 @@ export class TerminalTranscript {
 	public readonly view: ScrollBoxRenderable;
 	private readonly context: RenderContext;
 	private readonly theme: ITerminalTheme;
+	private columns: number;
 	private readonly markdownStyle: SyntaxStyle;
+	private interactive: boolean = true;
+	private browsing: boolean = false;
 	private readonly bottomLink: TextRenderable;
+	private readonly promptHeader: TextRenderable;
+	private promptId: number | undefined;
+	private following: boolean = true;
+	private tailVisible: boolean = true;
+	private newActivity: boolean = false;
+	private bottomLabel: string = "";
+	private readingRows: readonly IReadingTarget[] = [];
+	private reading: IReadingTarget | undefined;
+	private readingOffset: number = 0;
+	private resizeAnchor: Renderable | undefined;
+	private linkVersion: number = 0;
 	private readonly streamingRow: BoxRenderable;
 	private readonly streaming: MarkdownRenderable;
 	private readonly working: TextRenderable;
@@ -249,15 +146,11 @@ export class TerminalTranscript {
 	public constructor(context: RenderContext, theme: ITerminalTheme, header: StyledText) {
 		this.context = context;
 		this.theme = theme;
+		this.columns = context.width;
 		this.root = new BoxRenderable(context, {
 			width: "100%", flexDirection: "column", flexGrow: 1, flexBasis: 0, minHeight: 0,
 		});
-		this.markdownStyle = SyntaxStyle.fromStyles({
-			default: { fg: theme.text },
-			"markup.heading": { bold: true },
-			"markup.raw": { fg: theme.accent },
-			"markup.link": { fg: theme.accent, underline: true },
-		}, context.nativeScene);
+		this.markdownStyle = terminalMarkdownStyle(context, theme);
 		this.root.once(RenderableEvents.DESTROYED, this.markdownStyle.destroy.bind(this.markdownStyle));
 		this.view = new ScrollBoxRenderable(context, {
 			id: "conversation", flexGrow: 1, flexBasis: 0, width: "100%", minHeight: 0,
@@ -273,7 +166,7 @@ export class TerminalTranscript {
 			width: "100%", flexShrink: 0, flexDirection: "column", marginBottom: 1, visible: false,
 		});
 		this.streaming = new MarkdownRenderable(context, {
-			id: "streaming", syntaxStyle: this.markdownStyle, fg: theme.text, streaming: true,
+			id: "streaming", ...terminalMarkdownOptions(context, this.markdownStyle, theme), streaming: true,
 			width: "100%", flexShrink: 0, minWidth: 0,
 		});
 		this.streamingRow.add(this.streaming);
@@ -282,16 +175,149 @@ export class TerminalTranscript {
 		});
 		this.view.add(this.streamingRow);
 		this.view.add(this.working);
-		this.bottomLink = new TextRenderable(context, {
-			id: "conversation-latest", content: "  ↓ 回到底部 · Ctrl+End", fg: theme.accent,
-			height: 1, flexShrink: 0, visible: false, onMouseDown: this.clickBottomLink.bind(this),
+		this.promptHeader = new TextRenderable(context, {
+			id: "conversation-prompt", fg: theme.promptText, bg: theme.prompt, selectable: false,
+			width: "100%", height: 1, flexShrink: 0, truncate: true, wrapMode: "none", visible: false,
 		});
+		this.bottomLink = new TextRenderable(context, {
+			id: "conversation-latest", fg: theme.accent, alignSelf: "center", selectable: false, wrapMode: "none",
+			height: 1, flexShrink: 0, visible: false, truncate: true,
+			onMouse: terminalClick(this.clickBottomLink.bind(this), this.linkIdentity.bind(this)),
+		});
+		this.root.add(this.promptHeader);
 		this.root.add(this.view);
 		this.root.add(this.bottomLink);
-		const updateBottomLink: () => void = this.updateBottomLink.bind(this);
-		this.view.verticalScrollBar.onChange = updateBottomLink;
-		this.view.content.onSizeChange = updateBottomLink;
-		this.view.viewport.onSizeChange = updateBottomLink;
+	}
+
+	/** 仅在用户明确选中工具后显示操作提示 */
+	public get browsingTools(): boolean {
+		return this.browsing && this.selected !== undefined;
+	}
+
+	/** 记录完成绘制的阅读状态，和当前帧的可见范围保持一致 */
+	public refreshReading(): void {
+		if (!this.root.visible || this.view.viewport.height <= 0 || this.resizeAnchor !== undefined) {
+			return;
+		}
+
+		const top: number = this.view.viewport.screenY;
+		const end: number = top + this.view.viewport.height;
+		const tail: Renderable | undefined = this.working.visible ? this.working
+			: this.streamingRow.visible ? this.streamingRow : this.readingRows.at(-1)?.node;
+		// 末条的底边距没有正文，最后一行可读时即撤下回底按钮
+		this.following = this.view.scrollTop + this.view.viewport.height >= this.view.scrollHeight;
+		this.tailVisible = this.following || tail === undefined || tail.screenY + tail.height <= end;
+		if (this.tailVisible) {
+			this.newActivity = false;
+		}
+
+		this.reading = this.firstVisible(top);
+		this.readingOffset = (this.reading?.node.screenY ?? top) - top;
+		const prompt: IMessageRow | undefined = this.reading?.prompt;
+		// 一屏中已有更新的提问时，跟随模式不能把旧轮次的标题钉到最新答复上方
+		const title: boolean = this.root.height >= 9 && prompt !== undefined &&
+			(!this.following || prompt === this.readingRows.at(-1)?.prompt) &&
+			prompt.root.screenY + prompt.root.height <= top;
+		if (title && prompt?.message.role === "user" && this.promptId !== prompt.message.id) {
+			this.promptId = prompt.message.id;
+			this.promptHeader.content = ` › ${safeTerminalText(prompt.message.content).replace(/\s+/gu, " ").trim()}`;
+		}
+
+		if (this.promptHeader.visible !== title) {
+			this.promptHeader.visible = title;
+		}
+
+		this.updateBottomLink();
+	}
+
+	/**
+	 * 二分查找排版后的首条可读记录，流式输出期间不扫描全部历史
+	 * @param top 当前视口上沿的屏幕行号
+	 */
+	private firstVisible(top: number): IReadingTarget | undefined {
+		let start: number = 0;
+		let end: number = this.readingRows.length;
+		while (start < end) {
+			const middle: number = Math.floor((start + end) / 2);
+			const node: Renderable | undefined = this.readingRows[middle]?.node;
+			if (node !== undefined && node.screenY + node.height <= top) {
+				start = middle + 1;
+			} else {
+				end = middle;
+			}
+		}
+
+		const first: IReadingTarget | undefined = this.readingRows[start];
+		if (first === undefined && this.streamingRow.visible) {
+			return { node: this.streamingRow, prompt: this.readingRows.at(-1)?.prompt };
+		}
+
+		return first;
+	}
+
+	/**
+	 * 用实际栏宽直接生成首帧预览，缩放时按原文列偏移恢复阅读位置
+	 * @param columns 终端扣除外边距后分给对话区的宽度
+	 */
+	public resize(columns: number): void {
+		this.columns = columns;
+		const row: Renderable | undefined = this.reading?.node;
+		if (this.following || row === undefined || row.isDestroyed || this.resizeAnchor !== undefined) {
+			return;
+		}
+
+		const top: number = this.view.viewport.screenY;
+		const block: TextBufferRenderable | undefined = readingBlock(row, top);
+		const node: Renderable = block ?? row;
+		const offset: number = block === undefined ? this.readingOffset : node.screenY - top;
+		const source: number | undefined = block?.lineInfo.lineStartCols[Math.max(0, -offset)];
+		this.resizeAnchor = node;
+		/** 缩放完成后以同一原文列定位，期间回底或切换会话即取消 */
+		const restore: () => void = (): void => {
+			if (this.resizeAnchor !== node) {
+				return;
+			}
+
+			this.resizeAnchor = undefined;
+			if (node.isDestroyed || !node.visible) {
+				return;
+			}
+
+			let target: number = offset;
+			if (source !== undefined && block !== undefined && offset < 0) {
+				for (const [line, column] of block.lineInfo.lineStartCols.entries()) {
+					if (column > source) {
+						break;
+					}
+
+					target = -line;
+				}
+			}
+
+			this.view.scrollBy(node.screenY - this.view.viewport.screenY - target);
+		};
+
+		this.view.afterLayout(restore);
+	}
+
+	/**
+	 * 面板抢占时保留定位，撤下强焦点并禁止点击背后的工具
+	 * @param interactive 当前是否允许对话导航
+	 */
+	public setInteractive(interactive: boolean): void {
+		if (interactive !== this.interactive) {
+			this.interactive = interactive;
+			this.updateTool(this.selected);
+			this.updateBottomLink();
+		}
+	}
+
+	/** 恢复编辑区的提示，保留下次 Alt 操作的起点 */
+	public leaveTools(): void {
+		if (this.browsing) {
+			this.browsing = false;
+			this.updateTool(this.selected);
+		}
 	}
 
 	/**
@@ -301,40 +327,42 @@ export class TerminalTranscript {
 	public update(state: ITerminalState): void {
 		this.workspaceRoot = state.workspaceRoot;
 		if (this.lastMessages !== state.messages) {
-			const release: (() => void) | undefined = this.anchorReadingPosition(state.messages);
+			const row: Renderable | undefined = this.reading?.node;
+			const release: (() => void) | undefined = state.messages.length > 0 && !this.following &&
+				row !== undefined && !row.isDestroyed ? this.view.anchor(row) : undefined;
 			this.lastMessages = state.messages;
 			this.calling = state.messages.some(isCalling);
 			this.updateRows(state.messages);
+			if (state.messages.length === 0 && state.streamingText === undefined) {
+				this.resizeAnchor = undefined;
+				this.reading = undefined;
+				this.following = true;
+				this.tailVisible = true;
+				this.newActivity = false;
+				this.promptId = undefined;
+				this.promptHeader.visible = false;
+				this.updateBottomLink();
+			}
+
 			if (release !== undefined) {
 				this.view.afterLayout(release);
 			}
 		}
 
 		if (state.streamingText !== this.lastStream) {
+			if (!this.following && state.streamingText !== undefined && state.streamingText !== "") {
+				this.newActivity = true;
+			}
+
 			this.lastStream = state.streamingText;
 			this.streaming.content = safeTerminalText(state.streamingText ?? "");
 			this.streamingRow.visible = state.streamingText !== undefined && state.streamingText !== "";
 		}
 
 		this.working.visible = state.streamingText === "" && !this.calling;
-	}
-
-	/**
-	 * 历史命令补上退出码后可能多占一行，用户上滚时锚定仍可见的原记录
-	 * @param messages 即将渲染的条目，清空会话或跟随底部时不加约束
-	 */
-	private anchorReadingPosition(messages: readonly TTerminalMessage[]): (() => void) | undefined {
-		if (messages.length === 0 || !this.bottomLink.visible) {
-			return undefined;
+		if (this.newActivity) {
+			this.updateBottomLink();
 		}
-
-		for (const [index, row] of this.orderedRows.entries()) {
-			if (row.message === messages[index] && this.intersectsViewport(row.root)) {
-				return this.view.anchor(row.root);
-			}
-		}
-
-		return undefined;
 	}
 
 	/**
@@ -349,10 +377,16 @@ export class TerminalTranscript {
 			current.add(message.id);
 			let row: IMessageRow | undefined = this.rows.get(message.id);
 			if (row === undefined) {
+				this.newActivity ||= !this.following;
 				row = this.createRow(message);
 				this.rows.set(message.id, row);
 				this.updateRow(row);
 			} else if (row.message !== message) {
+				if (!this.following && message.role === "tool" && row.message.role === "tool" &&
+					(message.status !== row.message.status || message.exitCode !== row.message.exitCode)) {
+					this.newActivity = true;
+				}
+
 				row.message = message;
 				this.updateRow(row);
 				rowsChanged = true;
@@ -371,6 +405,10 @@ export class TerminalTranscript {
 
 		// 模型常逐 token 更新正文，只有消息变化时才重排工具组
 		if (rowsChanged) {
+			if (ordered.length === 0) {
+				this.leaveTools();
+			}
+
 			this.orderedRows = ordered;
 			this.updateGroups();
 		}
@@ -382,8 +420,12 @@ export class TerminalTranscript {
 			return false;
 		}
 
+		this.resizeAnchor = undefined;
+		this.following = true;
+		this.tailVisible = true;
+		this.newActivity = false;
 		this.view.scrollTo(Infinity);
-		this.bottomLink.visible = false;
+		this.updateBottomLink();
 		return true;
 	}
 
@@ -407,12 +449,14 @@ export class TerminalTranscript {
 	 * @param direction 负值选择前一项，正值选择后一项
 	 */
 	public selectTool(direction: -1 | 1): void {
+		this.browsing = true;
 		const position: number = this.selected === undefined ? -1 : this.toolEntries.indexOf(this.selected);
 		const selected: TToolEntry | undefined = this.toolEntries[Math.max(
 			0, Math.min(position + direction, this.toolEntries.length - 1),
 		)];
 		this.select(selected);
 		if (selected !== undefined) {
+			this.updateTool(selected);
 			this.view.scrollChildIntoView(selected.title);
 		}
 	}
@@ -531,17 +575,26 @@ export class TerminalTranscript {
 	 * @param entry 要展开或折叠的工具或只读组
 	 */
 	private toggle(entry: TToolEntry): void {
+		this.browsing = true;
 		this.select(entry);
+		const atTail: boolean = this.following && this.intersectsViewport(entry.title);
 		this.view.scrollChildIntoView(entry.title, { align: "nearest" });
-		// 工具输出可比整个视口更长，先锚定标题再改变行高
-		const release: () => void = this.view.anchor(entry.title);
+		// 跟随时让底部附近的工具直接露出正文，离底阅读则保持原位
+		const release: (() => void) | undefined = atTail ? undefined : this.view.anchor(entry.title);
 		entry.expanded = !entry.expanded;
 		this.updateTool(entry);
 		if (!("message" in entry)) {
 			this.updateGroups();
 		}
 
-		this.view.afterLayout(release);
+		/** 过长的详情改从标题开始读，短详情继续贴底 */
+		const reveal: () => void = (): void => {
+			if (entry.expanded && !entry.title.isDestroyed && entry.title.screenY < this.view.viewport.screenY) {
+				this.view.scrollChildIntoView(entry.title, { align: "start" });
+			}
+		};
+
+		this.view.afterLayout(release ?? reveal);
 	}
 
 	/** 对连续的成功只读记录建立稳定组，并保留组内的独立详情 */
@@ -550,9 +603,15 @@ export class TerminalTranscript {
 		const groupByRow: Map<IMessageRow, IToolGroup> = new Map<IMessageRow, IToolGroup>();
 		const used: Set<number> = new Set<number>();
 		const nodes: Renderable[] = [];
+		const reading: IReadingTarget[] = [];
+		let prompt: IMessageRow | undefined;
 		let boundary: number = 0;
 		let group: IToolGroup | undefined;
 		for (const [index, row] of this.orderedRows.entries()) {
+			if (row.message.role === "user") {
+				prompt = row;
+			}
+
 			if (index >= boundary) {
 				boundary = index + 1;
 				group = undefined;
@@ -567,6 +626,7 @@ export class TerminalTranscript {
 					group = this.getGroup(id, this.orderedRows.slice(index, boundary));
 					used.add(id);
 					nodes.push(group.title);
+					reading.push({ node: group.title, prompt });
 					visibleTools.push(group);
 				}
 			}
@@ -581,6 +641,10 @@ export class TerminalTranscript {
 			}
 
 			row.root.visible = group?.expanded ?? true;
+			if (row.root.visible) {
+				reading.push({ node: row.root, prompt });
+			}
+
 			if (row.root.visible && row.message.role === "tool") {
 				visibleTools.push(row);
 			}
@@ -594,6 +658,7 @@ export class TerminalTranscript {
 		}
 
 		this.groupByRow = groupByRow;
+		this.readingRows = reading;
 		this.toolEntries = visibleTools;
 		this.placeRows(nodes);
 		if (this.selected === undefined || !visibleTools.includes(this.selected)) {
@@ -613,7 +678,7 @@ export class TerminalTranscript {
 		const names: Set<string> = new Set();
 		for (const { message } of members) {
 			if (message.role === "tool" && message.target !== undefined && message.target !== "") {
-				names.add(safeTerminalText(message.target));
+				names.add(safeTerminalText(message.target).replace(/[\n\t]/gu, " "));
 				if (names.size === 2) {
 					break;
 				}
@@ -634,7 +699,7 @@ export class TerminalTranscript {
 		const group: IToolGroup = {
 			title: new TextRenderable(this.context, {
 				id: `conversation-group-${String(id)}`, width: "100%", flexShrink: 0, wrapMode: "word", marginBottom: 1,
-				onMouseDown: this.clickGroup.bind(this, id),
+				onMouse: terminalClick(this.clickGroup.bind(this, id)),
 			}),
 			expanded: members.some(hasOpenDetails),
 			count: members.length, targets,
@@ -672,7 +737,7 @@ export class TerminalTranscript {
 	 */
 	private clickGroup(id: number, event: MouseEvent): void {
 		const group: IToolGroup | undefined = this.groups.get(id);
-		if (event.button === 0 && group !== undefined) {
+		if (this.interactive && event.button === 0 && group !== undefined) {
 			event.stopPropagation();
 			this.toggle(group);
 		}
@@ -680,7 +745,22 @@ export class TerminalTranscript {
 
 	/** 只有已经离开最新位置时显示快速回到最新消息的入口 */
 	private updateBottomLink(): void {
-		this.bottomLink.visible = this.view.scrollTop < this.view.scrollHeight - this.view.viewport.height;
+		const visible: boolean = this.interactive && !this.tailVisible;
+		if (this.bottomLink.visible !== visible) {
+			this.linkVersion++;
+			this.bottomLink.visible = visible;
+		}
+
+		const label: string = ` ${this.newActivity ? "有新活动 · " : ""}↓ 回到底部 · Ctrl+End `;
+		if (visible && label !== this.bottomLabel) {
+			this.bottomLabel = label;
+			this.bottomLink.content = label;
+		}
+	}
+
+	/** 按下与松开之间隐藏过的回底控件不能接收旧点击 */
+	private linkIdentity(): number {
+		return this.linkVersion;
 	}
 
 	/**
@@ -688,7 +768,7 @@ export class TerminalTranscript {
 	 * @param event 当前鼠标事件
 	 */
 	private clickBottomLink(event: MouseEvent): void {
-		if (event.button === 0) {
+		if (this.interactive && this.bottomLink.visible && !this.tailVisible && event.button === 0) {
 			event.stopPropagation();
 			this.scrollToBottom();
 		}
@@ -705,7 +785,7 @@ export class TerminalTranscript {
 		 */
 		const click: (event: MouseEvent) => void = (event: MouseEvent): void => {
 			const row: IMessageRow | undefined = this.rows.get(message.id);
-			if (event.button === 0 && row !== undefined) {
+			if (this.interactive && event.button === 0 && row !== undefined) {
 				event.stopPropagation();
 				this.toggle(row);
 			}
@@ -720,20 +800,33 @@ export class TerminalTranscript {
 			...(user ? { backgroundColor: this.theme.prompt, paddingX: 1 } : {}),
 		});
 		const title: TextRenderable = new TextRenderable(this.context, {
-			attributes: TextAttributes.BOLD, wrapMode: "word", flexShrink: 0, visible: !assistant,
-			...(tool ? { width: "100%", onMouseDown: click } : { width: 2, height: 1 }),
+			attributes: tool ? 0 : TextAttributes.BOLD, wrapMode: "word", flexShrink: 0, visible: !assistant,
+			...(tool ? { width: "100%", onMouse: terminalClick(click) } : { width: 2, height: 1 }),
 		});
 		const body: TextRenderable | MarkdownRenderable = message.role === "assistant"
 			? new MarkdownRenderable(this.context, {
-					syntaxStyle: this.markdownStyle, fg: this.theme.text, width: "100%", flexShrink: 0, minWidth: 0,
+					...terminalMarkdownOptions(this.context, this.markdownStyle, this.theme),
+					width: "100%", flexShrink: 0, minWidth: 0,
 				})
 			: new TextRenderable(this.context, {
 					wrapMode: "word", fg: user ? this.theme.promptText : this.theme.text,
-					...(tool ? { flexShrink: 0, marginLeft: 2 } : { flexGrow: 1, flexBasis: 0, minWidth: 0 }),
+					...(tool ? { flexShrink: 0, width: "100%" } : { flexGrow: 1, flexBasis: 0, minWidth: 0 }),
 				});
 		root.add(title);
 		root.add(body);
-		return { root, title, body, message, expanded: false };
+		const row: IMessageRow = { root, title, body, message, expanded: false };
+		if (tool) {
+			/** 仅宽度变化时重算文件预览的折行预算，避免展开造成的高度变化触发重排 */
+			const resizeTool: () => void = (): void => {
+				if (root.width !== row.details?.layout.columns && root.width > 0) {
+					this.updateTool(row);
+				}
+			};
+
+			root.onSizeChange = resizeTool;
+		}
+
+		return row;
 	}
 
 	/**
@@ -750,10 +843,11 @@ export class TerminalTranscript {
 			return;
 		}
 
-		const selected: boolean = this.selected === entry;
-		entry.title.attributes = TextAttributes.BOLD | (selected ? TextAttributes.UNDERLINE : 0);
-		entry.title.fg = selected ? this.theme.accent : this.theme.muted;
-		entry.title.content = `${entry.expanded ? "▾" : "▸"} ${String(entry.count)} 项只读操作${entry.targets}`;
+		const selected: boolean = this.browsing && this.interactive && this.selected === entry;
+		const summary: string = `${entry.expanded ? "▾" : "▸"} ${String(entry.count)} 项只读操作${entry.targets}`;
+		entry.title.content = new StyledText([
+			...toolMarker(selected, this.theme), fg(selected ? this.theme.text : this.theme.muted)(summary),
+		]);
 	}
 
 	/**
@@ -763,31 +857,24 @@ export class TerminalTranscript {
 	private updateRow(row: IMessageRow): void {
 		const { message }: IMessageRow = row;
 		if (message.role === "tool") {
-			const expanded: boolean = row.expanded;
-			const selected: boolean = this.selected === row;
-			row.title.attributes = TextAttributes.BOLD | (selected ? TextAttributes.UNDERLINE : 0);
-			const failed: boolean = ["失败", "超时", "无法启动", "已拒绝", "不可用", "未找到"].includes(message.status);
-			row.title.fg = failed ? this.theme.error : selected ? this.theme.accent : this.theme.muted;
-			const exit: string = message.exitCode === undefined ? "" : ` (退出码 ${String(message.exitCode)})`;
-			const summary: string = message.patch === undefined ? safeTerminalText(message.target ?? "")
-				: patchSummary(this.workspaceRoot, message.patch);
-			const target: string = summary === "" ? "" : ` · ${summary}`;
-			const title: string = `${expanded ? "↳" : "•"} ${safeTerminalText(message.name)}`;
-			const hint: string = message.name === "applyPatch" && message.status === "待核实"
-				? " · /diff 查看当前工作树" : "";
-			row.title.content = `${title} · ${message.status}${exit}${target}${hint}`;
-			row.body.visible = expanded;
-			if (expanded && message.patch !== undefined && row.body instanceof TextRenderable) {
-				row.body.content = patchDetails(this.workspaceRoot, message.patch, message.metadata ?? "", this.theme);
+			const layout: IToolLayout = {
+				root: this.workspaceRoot,
+				columns: row.root.width > 0 ? row.root.width : this.columns,
+				widthMethod: this.context.widthMethod, theme: this.theme, expanded: row.expanded,
+				selected: this.browsing && this.interactive && this.selected === row,
+			};
+			row.title.content = toolTitle(message, layout);
+			const previous: IToolLayout | undefined = row.details?.layout;
+			if (row.details?.message === message && previous?.expanded === layout.expanded &&
+				previous.columns === layout.columns && previous.root === layout.root) {
 				return;
 			}
 
-			if (expanded) {
-				const detail: string = message.detail === undefined
-					? "" : `\n${message.detail.label}\n${safeTerminalText(message.detail.content)}`;
-				const metadata: string = message.metadata === undefined || message.metadata === "" ? ""
-					: `${safeTerminalText(message.metadata)}\n`;
-				row.body.content = `${metadata}输入\n${safeTerminalText(message.input)}${detail}`;
+			row.details = { message, layout };
+			const details: StyledText | undefined = toolDetails(message, layout);
+			row.body.visible = details !== undefined;
+			if (details !== undefined && row.body instanceof TextRenderable) {
+				row.body.content = details;
 			}
 
 			return;

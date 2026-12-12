@@ -290,7 +290,8 @@ export class SessionRuntime {
 		if (this.#cachedReview === undefined) {
 			const review: ISessionReview = sessionReview(this.#records.snapshot(), this.#restoredIds, this.#active?.id);
 			this.#cachedReview = this.#checks.hasChecks
-				? { ...review, checks: this.#checks.lines(this.#active?.id) } : review;
+				? { ...review, checks: this.#checks.lines(this.#active?.id),
+						checkSummaries: this.#checks.summaries(this.#active?.id) } : review;
 		}
 
 		return this.#cachedReview;

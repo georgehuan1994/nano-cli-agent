@@ -1,5 +1,7 @@
 # Codex CLI 工程研究
 
+**2026-12-12 专题补充**　[配色、排版与交互设计](codex-cli-study/07-visual-design-and-interaction.md) 对照三张实机截图、Codex CLI 0.177.3 发布源码与 Nano M3.6 的渲染结果，附焦点切换示意、行内 diff 用色和四种窗口尺寸的实测。下文保留早期工程研究的版本基线。
+
 研究基线为 Codex `68a2a735ea` 和 Nano `675c150`。截图单独对照标注版本 `rust-v0.172.0`。重点是终端中如何看清 Agent 的动作、核对差异和打开产物，再沿事件、执行与请求追到全工程。后续取舍见 [Nano 采用建议](codex-cli-nano-adoption.md)。
 
 ## 结论

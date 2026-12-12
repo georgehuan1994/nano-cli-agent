@@ -4,8 +4,8 @@ import {
 } from "@opentui/core";
 
 import type { ITerminalChoice } from "./terminalChoice.js";
+import { safeTerminalText } from "./terminalText.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
-import { safeTerminalText } from "./terminalTranscript.js";
 
 export interface ISettingsItem {
 	/** 显示在标题同行的简短值或状态 */

@@ -4,8 +4,8 @@ import {
 
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
 import type { TerminalController } from "./controller.js";
+import { safeTerminalText } from "./terminalText.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
-import { safeTerminalText } from "./terminalTranscript.js";
 
 interface ITerminalSlot {
 	/** 本次 PTY 连接的作业编号 */
@@ -32,6 +32,7 @@ export class TerminalPane {
 	private readonly slots: Map<string, ITerminalSlot> = new Map<string, ITerminalSlot>();
 	private jobs: IExecutionSummary[] = [];
 	private active: ITerminalSlot | undefined;
+	private suspended: ITerminalSlot | undefined;
 	private blocked: boolean = false;
 
 	/**
@@ -96,10 +97,21 @@ export class TerminalPane {
 	 * @param blocked 是否存在需要优先处理的应用交互
 	 */
 	public setBlocked(blocked: boolean): void {
+		if (blocked && !this.blocked && this.focused) {
+			this.suspended = this.active;
+		}
+
 		this.blocked = blocked;
 		this.view.visible = !blocked && this.active !== undefined;
 		if (blocked) {
 			this.active?.screen.blur();
+		} else if (this.suspended !== undefined) {
+			// 只交还原连接，不能让另一个作业接收审批后的输入
+			if (this.active === this.suspended) {
+				this.active.screen.focus();
+			}
+
+			this.suspended = undefined;
 		}
 	}
 
@@ -259,6 +271,10 @@ export class TerminalPane {
 		}
 
 		this.slots.delete(slot.id);
+		if (this.suspended === slot) {
+			this.suspended = undefined;
+		}
+
 		const active: boolean = this.active === slot;
 		if (active) {
 			this.active = undefined;

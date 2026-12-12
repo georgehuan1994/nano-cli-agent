@@ -2,6 +2,7 @@ import type {
 	IExecutionOutputPage, IExecutionReport, ILaunchRequest, TInputMode, TRecordedExecutionResult, TWriteScope,
 } from "../execution/types.js";
 import type { TTurnBudgetReason } from "../turnBudget.js";
+import type { ICheckSummary } from "./checkLedger.js";
 import { type IRecordedEffect, type IRecordedTurn, type ISessionRecovery, unsettledEffect } from "./recovery.js";
 
 export type TVerificationStatus = "running" | "passed" | "failed" | "spawn_failed" | "timed_out" |
@@ -82,6 +83,8 @@ export interface IReviewTurn {
 }
 
 export interface ISessionReview {
+	/** 供轮次摘要按操作关联的结构化状态，不从命令文字推断 */
+	readonly checkSummaries?: readonly ICheckSummary[];
 	/** 独立于命令退出码的当前验收结果，包含覆盖版本和操作引用 */
 	readonly checks?: readonly string[] | undefined;
 	/** 当前活动或最近一次模型轮次 */
