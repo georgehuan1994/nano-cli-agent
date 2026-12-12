@@ -1,6 +1,6 @@
-import { z } from "zod";
-
-import type { ILaunchRequest, TInputMode, TWriteScope } from "../execution/types.js";
+import type {
+	IExecutionOutputPage, IExecutionReport, ILaunchRequest, TInputMode, TRecordedExecutionResult, TWriteScope,
+} from "../execution/types.js";
 import type { TTurnBudgetReason } from "../turnBudget.js";
 import { type IRecordedEffect, type IRecordedTurn, type ISessionRecovery, unsettledEffect } from "./recovery.js";
 
@@ -67,7 +67,7 @@ export interface IReviewTurn {
 	readonly prompt: string;
 	/** 终态用于提示当前轮是否已经完成 */
 	readonly status?: "completed" | "failed" | "cancelled";
-	/** 已耗尽的轮次预算种类，旧会话可能省略 */
+	/** 仅预算耗尽时记录对应的限制 */
 	readonly budgetReason?: TTurnBudgetReason;
 	/** 可确认已写入的路径与冲突 */
 	readonly changes: readonly IReviewChange[];
@@ -86,31 +86,12 @@ export interface ISessionReview {
 	readonly restored?: IReviewTurn;
 }
 
-const launchSchema: z.ZodType<ILaunchRequest> = z.object({
-	workspaceRoot: z.string(), cwd: z.string(), description: z.string(), scope: z.enum(["host", "workspace"]),
-	inputMode: z.enum(["none", "pipe", "pty"]), action: z.discriminatedUnion("kind", [
-		z.object({ kind: z.literal("command"), command: z.string() }),
-		z.object({ kind: z.literal("code"), language: z.enum(["javascript", "python"]), source: z.string() }),
-	]),
-});
-
 /**
- * 提取日志中可信的有效启动请求，兼容缺少结构化目标的旧记录
+ * 仅执行入口的意图携带已通过会话校验的实际启动请求
  * @param effect 已确认工具边界提供的意图与结果
  */
 export function verificationRequest(effect: IRecordedEffect): ILaunchRequest | undefined {
-	const target: unknown = effect.target;
-	if ((effect.tool !== "execCommand" && effect.tool !== "runCode") ||
-		!(target instanceof Object) || !("request" in target) || !(target.request instanceof Object)) {
-		return undefined;
-	}
-
-	const request: z.ZodSafeParseResult<ILaunchRequest> = launchSchema.safeParse(target.request);
-	if (!request.success || request.data.action.kind !== (effect.tool === "execCommand" ? "command" : "code")) {
-		return undefined;
-	}
-
-	return request.data;
+	return "request" in effect.target ? effect.target.request : undefined;
 }
 
 /**
@@ -118,18 +99,13 @@ export function verificationRequest(effect: IRecordedEffect): ILaunchRequest | u
  * @param raw 当前可确认的工具结果
  * @param live 操作仍可能在本进程交回结算
  */
-function verificationStatus(raw: unknown, live: boolean): TVerificationStatus {
-	if (!(raw instanceof Object) || !("status" in raw)) {
-		return raw === undefined && live ? "running" : "unverified";
-	}
-
-	if (raw.status === "running" || raw.status === "stopping") {
+function verificationStatus(raw: TRecordedExecutionResult | undefined, live: boolean): TVerificationStatus {
+	if (raw === undefined || raw.status === "running" || raw.status === "stopping") {
 		return live ? "running" : "unverified";
 	}
 
 	if (raw.status === "exited") {
-		return !("exitCode" in raw) || typeof raw.exitCode !== "number" ? "unverified" :
-			raw.exitCode === 0 ? "passed" : "failed";
+		return raw.exitCode === undefined ? "unverified" : raw.exitCode === 0 ? "passed" : "failed";
 	}
 
 	if (raw.status === "timed_out" || raw.status === "stopped" || raw.status === "spawn_failed" ||
@@ -142,25 +118,19 @@ function verificationStatus(raw: unknown, live: boolean): TVerificationStatus {
 
 /**
  * 将作业日志转换成可展开的审阅正文
- * @param output 已到达的有界输出页，也可能是旧日志的未知值
+ * @param output 作业的有界输出页，启动前被拒绝或仍无收据时为空
  */
-function verificationOutput(output: unknown): Pick<IVerificationEvidence, "output" | "truncated"> {
-	if (!(output instanceof Object) || !("chunks" in output) || !Array.isArray(output.chunks)) {
+function verificationOutput(output?: IExecutionOutputPage): Pick<IVerificationEvidence, "output" | "truncated"> {
+	if (output === undefined) {
 		return { output: "", truncated: false };
 	}
 
 	const chunks: string[] = [];
-	const outputChunks: readonly unknown[] = output.chunks;
-	for (const chunk of outputChunks) {
-		if (chunk instanceof Object && "text" in chunk && typeof chunk.text === "string") {
-			chunks.push(chunk.text);
-		}
+	for (const chunk of output.chunks) {
+		chunks.push(chunk.text);
 	}
 
-	return {
-		output: chunks.join(""), truncated: ("truncated" in output && output.truncated === true) ||
-			("expired" in output && output.expired === true),
-	};
+	return { output: chunks.join(""), truncated: output.truncated || output.expired };
 }
 
 /**
@@ -174,9 +144,9 @@ function verificationOutput(output: unknown): Pick<IVerificationEvidence, "outpu
 function verification(
 	turn: IRecordedTurn, effect: IRecordedEffect, request: ILaunchRequest, recovered: boolean, active: boolean,
 ): IVerificationEvidence {
-	const raw: unknown = effect.settlement ?? effect.result;
-	const result: Partial<{ sessionId: string; output: unknown; exitCode: number; message: string }> =
-		raw instanceof Object ? raw : {};
+	const raw: TRecordedExecutionResult | undefined = effect.settlement ?? effect.result;
+	const job: IExecutionReport | undefined = raw !== undefined && "sessionId" in raw ? raw : undefined;
+	const reason: string | undefined = raw !== undefined && "message" in raw ? raw.message : undefined;
 	const status: TVerificationStatus = verificationStatus(raw, !recovered && (active || raw !== undefined));
 	const attempt: boolean = turn.rerunOf !== undefined;
 	const endedAt: string | undefined = status === "running" || status === "unverified"
@@ -186,11 +156,11 @@ function verification(
 		operationId: effect.id, turnId: turn.id, cwd: request.cwd, inputMode: request.inputMode, scope: request.scope,
 		label: action.kind === "command" ? action.command : `${action.language}\n${action.source}`,
 		status, attempt, previousRun: recovered && endedAt !== undefined,
-		...(status === "running" && typeof result.sessionId === "string" ? { jobId: result.sessionId } : {}),
+		...(status === "running" && job !== undefined ? { jobId: job.sessionId } : {}),
 		...(endedAt === undefined ? {} : { endedAt }),
-		...(typeof result.exitCode === "number" ? { exitCode: result.exitCode } : {}),
-		...(typeof result.message === "string" ? { reason: result.message } : {}),
-		...verificationOutput(result.output),
+		...(job?.exitCode === undefined ? {} : { exitCode: job.exitCode }),
+		...(reason === undefined ? {} : { reason }),
+		...verificationOutput(job?.output),
 		canRerun: !attempt && status !== "running" && status !== "unverified",
 	};
 }
@@ -200,28 +170,18 @@ function verification(
  * @param effect 结构化补丁的操作事实
  */
 function patchChanges(effect: IRecordedEffect): IReviewChange[] {
-	const result: unknown = effect.result;
-	if (effect.tool !== "applyPatch" || !(result instanceof Object)) {
+	const result: TRecordedExecutionResult | undefined = effect.result;
+	if (effect.target.tool !== "applyPatch" || result === undefined || !("applied" in result)) {
 		return [];
 	}
 
 	const changes: IReviewChange[] = [];
-	if ("applied" in result && Array.isArray(result.applied)) {
-		for (const path of result.applied) {
-			if (typeof path === "string") {
-				changes.push({ path, state: "applied" });
-			}
-		}
+	for (const path of result.applied) {
+		changes.push({ path, state: "applied" });
 	}
 
-	if ("conflicts" in result && Array.isArray(result.conflicts)) {
-		const rawConflicts: readonly unknown[] = result.conflicts;
-		for (const conflict of rawConflicts) {
-			if (conflict instanceof Object && "path" in conflict && typeof conflict.path === "string") {
-				const message: unknown = "message" in conflict ? conflict.message : undefined;
-				changes.push({ path: conflict.path, state: "conflict", ...(typeof message === "string" ? { message } : {}) });
-			}
-		}
+	for (const { path, message } of result.conflicts) {
+		changes.push({ path, state: "conflict", message });
 	}
 
 	return changes;
@@ -276,23 +236,23 @@ function reviewTurn(
 			}
 
 			if (evidence?.status === "unverified" || (evidence === undefined && !active && unsettledEffect(effect))) {
-				const detail: string = evidence?.label ?? JSON.stringify(effect.target ?? "");
-				uncertain.push({ operationId: effect.id, tool: effect.tool, detail: detail.slice(0, 1_200) });
+				const detail: string = evidence?.label ?? JSON.stringify(effect.target);
+				uncertain.push({ operationId: effect.id, tool: effect.target.tool, detail: detail.slice(0, 1_200) });
 			}
 		}
 
 		if (related.rerunOf !== undefined && related.effects.size === 0) {
 			const source: IRecordedEffect | undefined = turn.effects.get(related.rerunOf.operationId);
-			const request: ILaunchRequest | undefined = source === undefined ? undefined : verificationRequest(source);
-			if (request !== undefined) {
+			if (source !== undefined && "request" in source.target) {
+				// 人工重跑在启动前被拒绝时，意图来自原命令，结果只取本次重跑的失败原因
 				const evidence: IVerificationEvidence = verification(related, {
-					id: related.id, tool: source?.tool ?? "execCommand", target: source?.target,
-					result: related.finish?.rerunFailure,
+					id: related.id, target: source.target,
+					...(related.finish?.rerunFailure === undefined ? {} : { result: related.finish.rerunFailure }),
 					...(related.finishAt === undefined ? {} : { resultAt: related.finishAt }),
-				}, request, recovered, active);
+				}, source.target.request, recovered, active);
 				verifications.push(evidence);
 				if (evidence.status === "unverified") {
-					uncertain.push({ operationId: related.id, tool: source?.tool ?? "execCommand", detail: evidence.label });
+					uncertain.push({ operationId: related.id, tool: source.target.tool, detail: evidence.label });
 				}
 			}
 		}

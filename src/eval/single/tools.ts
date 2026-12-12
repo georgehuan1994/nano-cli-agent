@@ -1,18 +1,11 @@
-import { tool, type ToolSet } from "ai";
+import type { ToolSet } from "ai";
 import { z } from "zod";
 
 import { toolGuidance } from "../../agent/tools/catalog.js";
-import { executionToolDefinitions } from "../../agent/tools/execution.js";
+import { executionToolDefinitions as evaluationTools } from "../../agent/tools/execution.js";
 
-/** 单轮工具选择评估使用的工具声明 */
-export const evaluationTools = {
-	...executionToolDefinitions,
-	/** 旧用例仍可按原工具名读取 */
-	runCommand: tool({
-		description: "在项目目录中运行 Shell 命令。",
-		inputSchema: z.object({ command: z.string() }),
-	}),
-} satisfies ToolSet;
+/** 评估与运行时共用当前的工具声明 */
+export { evaluationTools };
 
 export type TEvalToolName = keyof typeof evaluationTools;
 

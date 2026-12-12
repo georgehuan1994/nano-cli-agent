@@ -872,7 +872,7 @@ export class SessionRuntime {
 		const turnId: string = turn.id;
 		let settlement: IExecutionReport | undefined;
 		this.#append({
-			type: "operation.started", turnId, operationId: id, tool: intent.tool, target: intent,
+			type: "operation.started", turnId, operationId: id, target: intent,
 			call: context?.toolCallId === undefined ? undefined : turn.requests?.reference(context.toolCallId),
 		});
 		if (turn.budget === undefined) {
@@ -999,7 +999,7 @@ export class SessionRuntime {
 			: this.#storageFailure ?? (exhausted === undefined ? message
 				: `${exhausted}已保存执行记录，发送新消息后可继续。`);
 		const failure: TSessionEventData = {
-			type: "turn.finished", turnId: turn.id, status, text, budget: limits, attempts: turn.requests?.attempts,
+			type: "turn.finished", turnId: turn.id, status, text, budget: limits, attempts: turn.requests?.attempts ?? [],
 			...(turn.preview === undefined || turn.preview.trim() === "" ? {} : { partial: excerpt(turn.preview) }),
 		};
 		try {
@@ -1128,7 +1128,7 @@ export class SessionRuntime {
 			this.#append({
 				type: "turn.finished", turnId: turn.id, status: "completed", text: result.text, history, usage: result.usage,
 				reportedJobs: this.#timeline.reportedJobs,
-				budget: budget.finish(), attempts: turn.requests?.attempts, ...(plan === undefined ? {} : { plan }),
+				budget: budget.finish(), attempts: turn.requests?.attempts ?? [], ...(plan === undefined ? {} : { plan }),
 			});
 			turn.completed = result;
 		};

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { type Mock, test, type TestContext } from "node:test";
 
 import { Laminar, LaminarAttributes } from "@lmnr-ai/lmnr";
-import type { ModelMessage } from "ai";
 
 import { traceTurn } from "../laminar.js";
 import type { IOpenAIConfig } from "../types.js";
@@ -22,7 +21,6 @@ const searchConfig: IOpenAIConfig = {
 };
 const searchReasoning: string = "先核对版本来源";
 const query: string = "示例 CLI 最新版本";
-const messages: ModelMessage[] = [{ role: "user", content: query }];
 const searchURL: string = "https://api.deepseek.com/v1/tools/search";
 const releaseURL: string = "https://example.com/releases/8.7.6";
 
@@ -114,7 +112,7 @@ async function unexpectedStreamShape(context: TestContext): Promise<void> {
 	}
 
 	context.mock.method(globalThis, "fetch", mockFetch);
-	const outcome: TRunOutcome = await runAgentOutcome(config, messages,
+	const outcome: TRunOutcome = await runAgentOutcome(config, new SessionHistory(), query,
 		{ onToken: tokens.push.bind(tokens), beforeCommit: unexpectedCommit });
 	assert.deepEqual(outcome, { gatewayFailure: "网关响应格式无效。" });
 	assert.deepEqual(tokens, ["先检查一下"]);
@@ -143,7 +141,7 @@ async function runWithoutSearchCapability(context: TestContext): Promise<void> {
 	function onToken(): void {}
 
 	const mocked: Mock<typeof fetch> = context.mock.method(globalThis, "fetch", mockFetch);
-	const response: IRunResult = await runAgent({ ...config, webSearch: true }, messages, { onToken });
+	const response: IRunResult = await runAgent({ ...config, webSearch: true }, new SessionHistory(), query, { onToken });
 	assert.equal(response.text, "可以回答本地问题");
 	assert.equal(mocked.mock.callCount(), 1);
 }
@@ -216,7 +214,7 @@ async function cancelAtActivityLimit(context: TestContext): Promise<void> {
 
 	context.mock.method(globalThis, "fetch", mockFetch);
 	const budget: TurnBudget = new TurnBudget({ now: readTime, schedule, maxActiveMs: 100 });
-	const pending: Promise<IRunResult> = runAgent(config, messages, { onToken, budget });
+	const pending: Promise<IRunResult> = runAgent(config, new SessionHistory(), query, { onToken, budget });
 	const signal: AbortSignal = await gateway;
 	const rejected: Promise<void> = assert.rejects(pending, { reason: "activity_limit" });
 	assert.ok(expire);
@@ -314,7 +312,7 @@ async function searchAndAnswer(context: TestContext): Promise<void> {
 	const requests: Request[] = mockTurn(context, Response.json({ results: [result] }), answer);
 	const events: TToolEvent[] = [];
 	const tokens: string[] = [];
-	const response: IRunResult = await runAgent(searchConfig, messages, {
+	const response: IRunResult = await runAgent(searchConfig, new SessionHistory(), query, {
 		onToolEvent: events.push.bind(events),
 		onToken: tokens.push.bind(tokens),
 	});
@@ -380,7 +378,7 @@ async function explainUnauthorizedSearch(context: TestContext): Promise<void> {
 	const requests: Request[] = mockTurn(context, new Response("unauthorized", { status: 401 }), answer);
 	const events: TToolEvent[] = [];
 	const tokens: string[] = [];
-	const response: IRunResult = await runAgent(searchConfig, messages, {
+	const response: IRunResult = await runAgent(searchConfig, new SessionHistory(), query, {
 		onToolEvent: events.push.bind(events),
 		onToken: tokens.push.bind(tokens),
 	});
@@ -495,7 +493,9 @@ async function closingAndJobHints(context: TestContext): Promise<void> {
 
 	context.mock.method(globalThis, "fetch", fetchModel);
 	try {
-		const result: IRunResult = await runAgent(config, messages, { onToken, budget, lateJobContext });
+		const result: IRunResult = await runAgent(config, new SessionHistory(), query, {
+			onToken, budget, lateJobContext,
+		});
 		assert.equal(result.text, "无法回查");
 		assert.equal(prompts.length, 3);
 		assert.doesNotMatch(prompts[0] ?? "", /waitForExit|reuse existing code|J7|Change strategy/u);
@@ -596,12 +596,21 @@ function toolResult(body: IChatRequest, id: string): IHistoryToolResult {
 function recordCommand(session: SessionHistory, quote: string, expected: string): void {
 	const turn: HistoryTurn = session.begin(quote);
 	const toolCallId: string = "command-1";
-	const toolName: string = "runCommand";
+	const toolName: string = "execCommand";
+	const text: string = "通过 ✅\n".repeat(1_200) + expected;
+	const endCursor: number = Buffer.byteLength(text);
 	turn.stage([
-		{ role: "assistant", content: [{ type: "tool-call", toolCallId, toolName, input: { command: "pnpm test" } }] },
+		{ role: "assistant", content: [{
+			type: "tool-call", toolCallId, toolName, input: { command: "pnpm test", description: "运行测试" },
+		}] },
 		{ role: "tool", content: [{
 			type: "tool-result", toolCallId, toolName,
-			output: { type: "text", value: "通过 ✅\n".repeat(1_200) + expected },
+			output: { type: "json", value: {
+				sessionId: "job-1", status: "exited", exitCode: 1, scope: "workspace", cwd: ".", description: "运行测试",
+				inputMode: "none", durationMs: 100, startedAt: 1, startCursor: 0, endCursor,
+				output: { startCursor: 0, nextCursor: endCursor, endCursor, chunks: [{ channel: "stdout", text }],
+					truncated: false, expired: false },
+			} },
 		}] },
 		{ role: "assistant", content: "有一条断言失败" },
 	]);
@@ -625,7 +634,7 @@ async function recoverAfterCompaction(context: TestContext): Promise<void> {
 
 	const tokens: string[] = [];
 	const onToken: (value: string) => number = tokens.push.bind(tokens);
-	const filler: string = " mango".repeat(4_500);
+	const filler: string = " mango".repeat(5_700);
 	const summary: string = "已完成先前的验证，具体日志和要求保存在会话档案";
 	const summaryTurns: Set<string> = new Set();
 	let currentInput: string = "";
@@ -648,7 +657,7 @@ async function recoverAfterCompaction(context: TestContext): Promise<void> {
 			assert.ok(!visible.includes("这轮摘要应失败"));
 			return streamCompletion({ role: "assistant", tool_calls: [
 				toolCall(0, "find-user", "searchHistory", { role: "user", query: "校验规约" }),
-				toolCall(1, "find-log", "searchHistory", { role: "tool", toolName: "runCommand", query: prefix }),
+				toolCall(1, "find-log", "searchHistory", { role: "tool", toolName: "execCommand", query: prefix }),
 			] }, "tool_calls");
 		}
 
@@ -715,7 +724,7 @@ async function recoverAfterCompaction(context: TestContext): Promise<void> {
 	context.mock.method(globalThis, "fetch", mockFetch);
 	// 先用宽松预算写入完整历史，再让小窗口通过同一个网关生成摘要
 	await runAgent(config, session, "继续分析", { onToken, projectInstructions });
-	const beforeFailure: HistoryTurn = session.begin([]);
+	const beforeFailure: typeof session.committed = session.committed;
 	const summaryOnly: TurnBudget = new TurnBudget({ maxRequests: 1 });
 	currentInput = "这轮摘要占用唯一请求";
 	try {
@@ -731,9 +740,7 @@ async function recoverAfterCompaction(context: TestContext): Promise<void> {
 
 	rejectSummary = true;
 	await assert.rejects(runAgent(limited, session, "这轮摘要应失败", { onToken, projectInstructions }), /摘要/);
-	const afterFailure: HistoryTurn = session.begin([]);
-	assert.deepEqual(afterFailure.entries, beforeFailure.entries);
-	assert.deepEqual(afterFailure.checkpoint, beforeFailure.checkpoint);
+	assert.equal(session.committed, beforeFailure);
 	rejectSummary = false;
 	for (let iteration: number = 0; iteration < 4; iteration++) {
 		currentInput = `记录第 ${String(iteration)} 轮分析`;
@@ -762,7 +769,7 @@ async function rejectOversizedInstructions(context: TestContext): Promise<void> 
 	const configWithWindow: IOpenAIConfig = { ...config, contextWindow: 8_000 };
 	const projectInstructions: IProjectInstructions = { path: "AGENTS.md", text: " project".repeat(8_000) };
 	const tokens: string[] = [];
-	await assert.rejects(runAgent(configWithWindow, messages, {
+	await assert.rejects(runAgent(configWithWindow, new SessionHistory(), query, {
 		onToken: tokens.push.bind(tokens), projectInstructions,
 	}), /系统提示.*超过输入预算/u);
 	assert.equal(mock.mock.callCount(), 0);
@@ -821,7 +828,7 @@ async function traceWithoutPayloads(context: TestContext): Promise<void> {
 
 	/** 开启一次真实模型和工具流，网络由 fetch 夹具隔离 */
 	function run(): Promise<IRunResult> {
-		return runAgent(searchConfig, messages, { onToken: start });
+		return runAgent(searchConfig, new SessionHistory(), query, { onToken: start });
 	}
 
 	/** 将未脱敏的本地错误交给调用方 */

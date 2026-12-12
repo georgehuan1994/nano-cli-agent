@@ -11,12 +11,15 @@ import type {
 	IExecutionBackend, ILaunchRequest, IResolvePathRequest, TApplyPatchResult, TBackendExit, TBackendStart,
 	TOutputChannel, TPreparedPatch, TResolvedPath, TWriteScope,
 } from "../execution/types.js";
+import type { ICallReference, ICallSummary } from "../modelRequests.js";
 import { TURN_REQUEST_LIMIT } from "../turnBudget.js";
+import { jobReport, modelFinish, modelStart } from "./eventFixtures.js";
+import { SESSION_FORMAT_VERSION } from "./events.js";
 import type { IPlanQuestion, IPlanState } from "./plan.js";
 import { SessionRuntime, type TRuntimeEvent } from "./runtime.js";
 import {
-	type ISessionJournal, type ISessionWorkspace, readSessionWorkspace, SessionStore,
-	type TSessionEvent, type TSessionEventData,
+	type ISessionEvent, type ISessionJournal, type ISessionWorkspace, readSessionWorkspace, SessionStore,
+	type TSessionEventData,
 } from "./store.js";
 
 const config: IOpenAIConfig = {
@@ -103,7 +106,7 @@ async function runtimeFixture(
 	const target: string = join(root, "tracked.txt");
 	await writeFile(target, "before\n");
 	const id: string = "test-session";
-	const saved: TSessionEvent[] = [];
+	const saved: ISessionEvent[] = [];
 	const attempts: TSessionEventData["type"][] = [];
 	const requests: Request[] = [];
 	const effects: TEffectEvent[] = [];
@@ -113,13 +116,14 @@ async function runtimeFixture(
 	 * 写入日志或模拟磁盘返回错误
 	 * @param data 本次尝试写入的事实
 	 */
-	function append(data: TSessionEventData): TSessionEvent {
+	function append(data: TSessionEventData): ISessionEvent {
 		attempts.push(data.type);
 		if (data.type === failOn) {
 			throw new Error("模拟磁盘写入失败");
 		}
 
-		const event: TSessionEvent = { version: 1, sessionId: id, seq: saved.length + 1, at: "", data };
+		const event: ISessionEvent = { version: SESSION_FORMAT_VERSION,
+			sessionId: id, seq: saved.length + 1, at: new Date().toISOString(), data };
 		saved.push(event);
 		return event;
 	}
@@ -316,7 +320,7 @@ async function compareRecovery(context: TestContext): Promise<void> {
 	const intent: TSessionEventData | undefined = fixture.journal.events[3]?.data;
 	assert.equal(intent?.type, "operation.started");
 	assert.deepEqual(intent.call, { stepId: 1, attemptId: 1, index: 0, toolCallId: "patch-call" });
-	const prefix: TSessionEvent[] = [...fixture.journal.events];
+	const prefix: ISessionEvent[] = [...fixture.journal.events];
 	await fixture.runtime.startTurn("核对现场");
 	await fixture.runtime.close();
 	const resumed: SessionRuntime = new SessionRuntime({
@@ -391,17 +395,21 @@ async function rerunWithFreshApproval(context: TestContext): Promise<void> {
 	};
 	const workspaceSource: typeof source = { ...source, operationId: "workspace-command" };
 	const workspaceRequest: ILaunchRequest = { ...original, scope: "workspace" };
-	fixture.journal.append({ type: "turn.started", turnId: source.turnId, prompt: "核对测试状态" });
-	fixture.journal.append({
-		type: "operation.started", ...source, tool: "execCommand", target: { tool: "execCommand", request: original },
-	});
-	fixture.journal.append({ type: "operation.finished", ...source, result: { status: "exited", exitCode: 1 } });
-	fixture.journal.append({
-		type: "operation.started", ...workspaceSource, tool: "execCommand",
-		target: { tool: "execCommand", request: workspaceRequest },
-	});
-	fixture.journal.append({ type: "operation.finished", ...workspaceSource, result: { status: "exited", exitCode: 0 } });
-	fixture.journal.append({ type: "turn.finished", turnId: source.turnId, status: "failed", text: "网关断开" });
+	fixture.journal.append(modelStart(source.turnId, "核对测试状态"));
+	const calls: ICallSummary[] = [];
+	for (const [index, request] of [original, workspaceRequest].entries()) {
+		const { turnId, operationId }: typeof source = index === 0 ? source : workspaceSource;
+		const call: ICallReference = { index, attemptId: 1, stepId: 1, toolCallId: operationId };
+		calls.push({ toolName: "execCommand", toolCallId: operationId });
+		fixture.journal.append({ type: "tool.started", tool: "execCommand", call, turnId,
+			input: "{}", target: "echo verified" });
+		fixture.journal.append({ type: "operation.started", turnId, operationId, call,
+			target: { tool: "execCommand", request } });
+		fixture.journal.append({ type: "operation.finished", turnId, operationId,
+			result: jobReport(request, operationId, index === 0 ? 1 : 0) });
+	}
+
+	fixture.journal.append(modelFinish(source.turnId, "网关断开", "failed", calls));
 	await fixture.runtime.close();
 	const approvals: IHostApproval[] = [];
 	const launches: ILaunchRequest[] = [];
@@ -597,7 +605,7 @@ async function persistPlanAnswer(context: TestContext): Promise<void> {
 		const originalQuestion: IPlanQuestion | undefined = runtime.plan.question;
 		assert.ok(originalQuestion !== undefined);
 		const questionId: string = originalQuestion.id;
-		assert.equal(journal.events.at(-1)?.version, 5);
+		assert.equal(journal.events.at(-1)?.version, SESSION_FORMAT_VERSION);
 		await runtime.close();
 
 		const reopened: ISessionJournal = await store.open(workspace, journal.id);
@@ -614,7 +622,7 @@ async function persistPlanAnswer(context: TestContext): Promise<void> {
 		await runtime.close();
 
 		const interrupted: ISessionJournal = await store.open(workspace, journal.id);
-		interrupted.append({ type: "turn.started", turnId: "interrupted-answer", prompt: "tracked.txt" });
+		interrupted.append(modelStart("interrupted-answer", "tracked.txt"));
 		await interrupted.close();
 		const answered: ISessionJournal = await store.open(workspace, journal.id);
 		runtime = new SessionRuntime({ config, workspaceRoot: root, journal: answered });

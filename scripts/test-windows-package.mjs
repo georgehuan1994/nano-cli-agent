@@ -133,54 +133,30 @@ async function verifyWindowsInstaller(node, bundle, fixture) {
 	assert.deepEqual(JSON.parse(readFileSync(settings, "utf8")), JSON.parse(sample));
 	const previous = readFileSync(current, "utf8");
 
-	const legacy = doctorFixtureSettings();
-	legacy.schemaVersion = 1;
-	const { apiKey, models } = legacy.providers.fixture;
-	const alternateKey = "doctor-alternate-fixture-key";
-	delete legacy.providers.fixture.apiKey;
-	models["doctor-fixture"].apiKey = apiKey;
-	models["doctor-alternate"].apiKey = alternateKey;
-	const conflictingText = `${JSON.stringify(legacy, undefined, "  ")}\n`;
-	writeFileSync(settings, conflictingText);
-
-	/**
-	 * 确认不同模型密钥会阻止安装，诊断只引用网关
-	 * @param error 旧模型凭据冲突诊断
-	 */
-	function reportsCredentialConflict(error) {
-		assert.ok(error instanceof Error);
-		assert.match(error.message, /fixture/u);
-		assert.match(error.message, /API Key|凭据/u);
-		assert.match(error.message, /拆分|统一/u);
-		assert.ok(!error.message.includes(apiKey) && !error.message.includes(alternateKey));
-		return true;
-	}
-
-	await assert.rejects(installWindowsBundle(bundle, root, skipUserPath), reportsCredentialConflict);
-	assert.equal(readFileSync(settings, "utf8"), conflictingText);
+	const outdated = JSON.stringify({ ...doctorFixtureSettings(), schemaVersion: 1 });
+	writeFileSync(settings, outdated);
+	await assert.rejects(installWindowsBundle(bundle, root, skipUserPath), /schemaVersion/u);
+	assert.equal(readFileSync(settings, "utf8"), outdated);
 	assert.equal(readFileSync(current, "utf8"), previous);
 	assert.equal(readdirSync(versions).length, 1);
 
-	models["doctor-alternate"].apiKey = apiKey;
-	const legacyText = `${JSON.stringify(legacy, undefined, "  ")}\n`;
-	writeFileSync(settings, legacyText);
-
+	const configuration = `${JSON.stringify(doctorFixtureSettings(), undefined, "  ")}\n`;
+	writeFileSync(settings, configuration);
 	/** 模拟 PATH 注册失败 */
 	function failUserPath() {
 		throw new Error("fixture PATH registration failed");
 	}
 
 	await assert.rejects(installWindowsBundle(bundle, root, failUserPath), /fixture PATH registration failed/u);
-	assert.equal(readFileSync(settings, "utf8"), legacyText);
+	assert.equal(readFileSync(settings, "utf8"), configuration);
 	assert.equal(readFileSync(current, "utf8"), previous);
 	assert.equal(readdirSync(versions).length, 1);
 
 	await installWindowsBundle(bundle, root, skipUserPath);
 	assert.notEqual(readFileSync(current, "utf8"), previous);
-	const upgraded = readFileSync(settings, "utf8");
-	assert.deepEqual(JSON.parse(upgraded), doctorFixtureSettings());
+	assert.equal(readFileSync(settings, "utf8"), configuration);
 	await installWindowsBundle(bundle, root, skipUserPath);
-	assert.equal(readFileSync(settings, "utf8"), upgraded);
+	assert.equal(readFileSync(settings, "utf8"), configuration);
 }
 
 /** 在独立目录安装常规打包产物，从 pnpm 生成的命令驱动真实 Windows 终端 */

@@ -6,5 +6,5 @@
 		"rootDir": "src",
 		"outDir": "dist"
 	},
-	"exclude": ["src/**/*.test.ts", "src/eval/acceptance/**"]
+	"exclude": ["src/**/*.test.ts", "src/agent/sessions/eventFixtures.ts", "src/eval/acceptance/**"]
 }

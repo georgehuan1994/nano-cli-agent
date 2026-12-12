@@ -6,6 +6,7 @@ import { MockLanguageModelV2 } from "ai/test";
 import { countTokens } from "gpt-tokenizer";
 
 import type { IOpenAIConfig } from "../../types.js";
+import { INTERACTIVE_SYSTEM_PROMPT } from "../system/prompt.js";
 import { readHistoryItem } from "../tools/history.js";
 import { ContextWindow } from "./contextWindow.js";
 import { type HistoryTurn, SessionHistory } from "./sessionHistory.js";
@@ -25,9 +26,11 @@ const config: IOpenAIConfig = {
  */
 function toolStep(id: string, text: string): ModelMessage[] {
 	return [
-		{ role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: "runCommand", input: {} }] },
+		{ role: "assistant", content: [{
+			type: "tool-call", toolCallId: id, toolName: "execCommand", input: { command: "pnpm test", description: "测试" },
+		}] },
 		{ role: "tool", content: [{
-			type: "tool-result", toolCallId: id, toolName: "runCommand", output: { type: "text", value: text },
+			type: "tool-result", toolCallId: id, toolName: "execCommand", output: { type: "text", value: text },
 		}] },
 	];
 }
@@ -40,6 +43,18 @@ function summaryModel(): MockLanguageModelV2 {
 			finishReason: "stop", usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 }, warnings: [],
 		},
 	});
+}
+
+/**
+ * 通过实际轮次提交完成一组问答，供窗口裁剪测试使用
+ * @param session 保留之前轮次的会话
+ * @param question 当前问题
+ * @param answer 已生成的完整答复
+ */
+function commitAnswer(session: SessionHistory, question: string, answer: string): void {
+	const turn: HistoryTurn = session.begin(question);
+	turn.stage([{ role: "assistant", content: answer }]);
+	turn.commit(turn.checkpoint);
 }
 
 /** 验证超过预算的用户请求在本地被拦截 */
@@ -62,7 +77,8 @@ async function longToolTurn(): Promise<void> {
 	const turn: HistoryTurn = session.begin(question);
 	const window: ContextWindow = new ContextWindow(config, {}, model, turn);
 	assert.deepEqual(await window.prepare(), [{ role: "user", content: question }]);
-	turn.stage(toolStep("call-older", " 文件日志".repeat(2_400)));
+	// 保持在作业单项 8 KiB 上限内，确保窗口裁剪仍需分批总结原文
+	turn.stage(toolStep("call-older", "日志 🧪".repeat(680)));
 	const preview: ModelMessage[] = await window.prepare();
 	const itemId: string | undefined = turn.entries[2]?.items[0]?.id;
 	assert.ok(itemId !== undefined);
@@ -106,27 +122,34 @@ void test("ContextWindow 在同一轮溢出时预览工具结果并按完整 too
 /** 验证超过触发线后选用满足 25% 目标的最早切点 */
 async function compactToQuarter(): Promise<void> {
 	const model: MockLanguageModelV2 = summaryModel();
+	const session: SessionHistory = new SessionHistory();
+	const first: string = " first".repeat(4_000);
+	const second: string = " second".repeat(1_800);
+	commitAnswer(session, "检查第一项", first);
+	commitAnswer(session, "检查第二项", second);
+	const third: HistoryTurn = session.begin("检查第三项");
 	const history: ModelMessage[] = [
 		{ role: "user", content: "检查第一项" },
-		{ role: "assistant", content: " first".repeat(4_000) },
+		{ role: "assistant", content: first },
 		{ role: "user", content: "检查第二项" },
-		{ role: "assistant", content: " second".repeat(1_800) },
+		{ role: "assistant", content: second },
 		{ role: "user", content: "检查第三项" },
 	];
-	const turn: HistoryTurn = new SessionHistory().begin(history);
-	const window: ContextWindow = new ContextWindow({ ...config, contextWindow: 10_000 }, {}, model, turn);
-	assert.deepEqual(await window.prepare(), history);
+	const wide: IOpenAIConfig = { ...config, contextWindow: 10_000 };
+	const initial: ContextWindow = new ContextWindow(wide, {}, model, third);
+	assert.deepEqual(await initial.prepare(), history);
 	assert.equal(model.doGenerateCalls.length, 0);
 
-	const recent: ModelMessage[] = [
-		{ role: "user", content: "检查第四项" },
-		{ role: "assistant", content: " fourth".repeat(600) },
-		{ role: "user", content: "继续检查" },
-	];
-	turn.stage([{ role: "assistant", content: " third".repeat(2_000) }, ...recent]);
+	third.stage([{ role: "assistant", content: " third".repeat(2_000) }]);
+	third.commit(initial.checkpoint);
+	const fourth: string = " fourth".repeat(600);
+	commitAnswer(session, "检查第四项", fourth);
+	const window: ContextWindow = new ContextWindow(wide, {}, model, session.begin("继续检查"));
 	assert.deepEqual(await window.prepare(), [
 		{ role: "assistant", content: "[历史会话摘要]\n保留用户的版本约束" },
-		...recent,
+		{ role: "user", content: "检查第四项" },
+		{ role: "assistant", content: fourth },
+		{ role: "user", content: "继续检查" },
 	]);
 	assert.equal(window.checkpoint.through, 6);
 }
@@ -141,15 +164,13 @@ async function emptySummary(): Promise<void> {
 			finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [],
 		},
 	});
-	const first: HistoryTurn = new SessionHistory().begin([
-		{ role: "user", content: "保留路径" },
-		{ role: "assistant", content: " 字段".repeat(2_000) },
-		{ role: "user", content: "再查一次" },
-	]);
-	const window: ContextWindow = new ContextWindow(config, {}, model, first);
+	const session: SessionHistory = new SessionHistory();
+	commitAnswer(session, "保留路径", " 字段".repeat(2_000));
+	const turn: HistoryTurn = session.begin("再查一次");
+	const window: ContextWindow = new ContextWindow(config, {}, model, turn);
 	await assert.rejects(window.prepare(), /摘要为空或超出预算/u);
-	assert.deepEqual(window.checkpoint, first.checkpoint);
-	assert.equal(first.entries.length, 3);
+	assert.deepEqual(window.checkpoint, turn.checkpoint);
+	assert.equal(turn.entries.length, 3);
 }
 
 void test("ContextWindow 收到空 summary 时保留原始档案和覆盖边界", emptySummary);
@@ -162,11 +183,9 @@ async function rejectTruncatedSummary(): Promise<void> {
 			finishReason: "length", usage: { inputTokens: 7, outputTokens: 5, totalTokens: 12 }, warnings: [],
 		},
 	});
-	const turn: HistoryTurn = new SessionHistory().begin([
-		{ role: "user", content: "请保留现有改动" },
-		{ role: "assistant", content: " 文件".repeat(2_000) },
-		{ role: "user", content: "继续" },
-	]);
+	const session: SessionHistory = new SessionHistory();
+	commitAnswer(session, "请保留现有改动", " 文件".repeat(2_000));
+	const turn: HistoryTurn = session.begin("继续");
 	const window: ContextWindow = new ContextWindow(config, {}, model, turn);
 	await assert.rejects(window.prepare(), /摘要未完整生成/u);
 	assert.equal(model.doGenerateCalls.length, 1);
@@ -195,20 +214,19 @@ async function boundHugeToolOutput(): Promise<void> {
 
 void test("ContextWindow 未配置窗口时为 MiB 级输出保留限长预览和原始 ID", boundHugeToolOutput);
 
-/** 验证 system 角色跨轮持续生效，大型归档的摘要只提交有 ID 的摘录 */
+/** 验证系统提示仅用于本次主请求，大型归档的摘要只提交有 ID 的摘录 */
 async function pinSystemInstructions(): Promise<void> {
 	const model: MockLanguageModelV2 = summaryModel();
 	const session: SessionHistory = new SessionHistory();
-	const pinned: ModelMessage = { role: "system", content: "始终按 UTC 输出" };
-	const old: HistoryTurn = session.begin([pinned, { role: "user", content: "扫描日志" }]);
-	old.stage(toolStep("large", "失败数据".repeat(80_000)));
+	const old: HistoryTurn = session.begin("扫描日志");
+	old.stage(toolStep("large", "失败 🧪".repeat(80_000)));
 	old.stage([{ role: "assistant", content: "执行结束" }]);
 	old.commit(old.checkpoint);
 	const next: HistoryTurn = session.begin("继续检查");
 	const window: ContextWindow = new ContextWindow(config, {}, model, next);
-	const projected: ModelMessage[] = await window.prepare();
-	assert.deepEqual(projected[0], pinned);
-	assert.deepEqual(projected[2], { role: "user", content: "继续检查" });
+	const projected: ModelMessage[] = await window.prepare(INTERACTIVE_SYSTEM_PROMPT + "\n始终按 UTC 输出");
+	assert.deepEqual(projected[1], { role: "user", content: "继续检查" });
+	assert.doesNotMatch(JSON.stringify(projected), /始终按 UTC 输出/u);
 	assert.ok(window.checkpoint.through > 0);
 	assert.equal(model.doGenerateCalls.length, 1);
 	assert.ok(JSON.stringify(model.doGenerateCalls[0]?.prompt).length < 2_000);
@@ -217,11 +235,13 @@ async function pinSystemInstructions(): Promise<void> {
 	next.commit(window.checkpoint);
 	const last: HistoryTurn = session.begin("再查");
 	const lastWindow: ContextWindow = new ContextWindow(config, {}, model, last);
-	assert.deepEqual((await lastWindow.prepare())[0], pinned);
+	const final: ModelMessage[] = await lastWindow.prepare(INTERACTIVE_SYSTEM_PROMPT + "\n按本地时间输出");
+	assert.deepEqual(final[1], { role: "user", content: "再查" });
+	assert.doesNotMatch(JSON.stringify(final), /始终按 UTC 输出|按本地时间输出/u);
 	assert.ok(lastWindow.checkpoint.through > window.checkpoint.through);
 }
 
-void test("ContextWindow 两次压缩仍保留 system 原文并限制长日志摘要成本", pinSystemInstructions);
+void test("ContextWindow 两次压缩均不归档 system 提示并限制长日志摘要成本", pinSystemInstructions);
 
 /** 验证为单步预算缩短历史分页时仍指向原始条目及正确的下一码点 */
 async function keepReadSource(): Promise<void> {

@@ -1,4 +1,4 @@
-import { modelMessageSchema } from "ai";
+import { type ModelMessage, modelMessageSchema } from "ai";
 import { z } from "zod";
 
 import { readDataset } from "../dataset.js";
@@ -7,10 +7,29 @@ import type { IMockTestCommand } from "./backend.js";
 import { directorySchema, type IMockDirectory, type IResolvedEntry, type IWorkspaceOperation, type IWorkspaceResult,
 	lookup, patchTarget, readWorkspace, searchWorkspace } from "./workspace.js";
 
+/**
+ * 预填消息只允许引用当前评估工具，防止失效的数据进入模型请求
+ * @param message 已通过 SDK 校验的完整消息
+ */
+function knownTools(message: ModelMessage): boolean {
+	if (typeof message.content !== "string") {
+		for (const part of message.content) {
+			if ((part.type === "tool-call" || part.type === "tool-result") &&
+				!evaluationToolName.safeParse(part.toolName).success) {
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+const messageSchema: z.ZodType<ModelMessage> = modelMessageSchema.refine(knownTools, "预填消息引用了未声明的工具");
+
 const schema = {
 	input: z.union([
 		z.object({ prompt: z.string().min(1), messages: z.never().optional() }),
-		z.object({ messages: z.array(modelMessageSchema).min(1), prompt: z.never().optional() }),
+		z.object({ messages: z.array(messageSchema).min(1), prompt: z.never().optional() }),
 	]),
 	target: z.object({
 		originalTask: z.string().min(1),

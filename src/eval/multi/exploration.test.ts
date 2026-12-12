@@ -4,6 +4,7 @@ import { type Mock, test, type TestContext } from "node:test";
 
 import { z } from "zod";
 
+import { SessionHistory } from "../../agent/context/sessionHistory.js";
 import { ExecutionSession } from "../../agent/execution/session.js";
 import { runAgent, type TToolEvent } from "../../agent/runAgent.js";
 import { MockExecutionBackend } from "./backend.js";
@@ -115,7 +116,7 @@ async function probe(context: TestContext, batches: IProbeCall[][]): Promise<IPr
 	const stub: Mock<typeof fetch> = context.mock.method(globalThis, "fetch", respond);
 	try {
 		await runAgent({ modelName: "probe", apiKey: "offline", baseURL: "https://offline.invalid/v1" },
-			[{ role: "user", content: "定位邮件通知的 send() 实现、调用者和邻近失败测试。" }],
+			new SessionHistory(), "定位邮件通知的 send() 实现、调用者和邻近失败测试。",
 			{ executionSession, onToken: discard, onToolEvent: observe });
 		assert.deepEqual(failures, []);
 		for (const operation of operations) {
@@ -130,11 +131,11 @@ async function probe(context: TestContext, batches: IProbeCall[][]): Promise<IPr
 }
 
 /**
- * 相同检出对照旧参数和新筛选方式，不调用真实模型
+ * 相同检出对照全文检索和按路径过滤的检索，不调用真实模型
  * @param context 记录实际进入请求的回传数据量
  */
 async function compareExploration(context: TestContext): Promise<void> {
-	const legacy: IProbeCost = await probe(context, [
+	const baseline: IProbeCost = await probe(context, [
 		[{ name: "searchFiles", input: { query: "send()" } }],
 		[
 			{ name: "readFile", input: { path: "a/caller.ts" } }, { name: "readFile", input: { path: "b/caller.ts" } },
@@ -145,11 +146,11 @@ async function compareExploration(context: TestContext): Promise<void> {
 		{ name: "findFiles", input: { glob: "**/send*.ts" } },
 		{ name: "searchFiles", input: { query: "send()", glob: "**/*.ts", contextLines: 1 } },
 	]]);
-	context.diagnostic(JSON.stringify({ legacy, filtered }));
-	assert.equal(legacy.unfiltered, 1);
+	context.diagnostic(JSON.stringify({ baseline, filtered }));
+	assert.equal(baseline.unfiltered, 1);
 	assert.equal(filtered.unfiltered, 0);
-	assert.ok(filtered.requests < legacy.requests);
-	assert.ok(filtered.bytes < legacy.bytes);
+	assert.ok(filtered.requests < baseline.requests);
+	assert.ok(filtered.bytes < baseline.bytes);
 }
 
 void test("runAgent 同名实现离线对照记录定位前 Chat 请求与工具正文 UTF-8 字节", compareExploration);

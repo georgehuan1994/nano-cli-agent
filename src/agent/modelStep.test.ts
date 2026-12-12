@@ -100,7 +100,7 @@ async function verifyFinishReasons(): Promise<void> {
 				});
 				assert.equal(tokens.join(""), "正文");
 				assert.equal("gatewayFailure" in outcome, reason !== "stop", JSON.stringify({ reason, outcome }));
-				assert.equal(history.begin([]).entries.length, reason === "stop" ? 2 : 0);
+				assert.equal(history.committed.entries.length, reason === "stop" ? 2 : 0);
 			}
 		}
 

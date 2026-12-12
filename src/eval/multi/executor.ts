@@ -77,7 +77,6 @@ export async function runMultiturnCase(
 		result = await generateText({
 			model,
 			system: `${SYSTEM_PROMPT} ${evaluationGuidance(tools)}`,
-			// 预填历史的工具名与调用标识保留原样，本轮工具使用当前定义
 			...(data.messages === undefined ? { prompt: data.prompt } : { messages: data.messages }),
 			tools,
 			stopWhen: stepCountIs(data.config.maxSteps),

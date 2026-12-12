@@ -10,12 +10,12 @@ function locateLog(): void {
 	const before: string = "前🚀".repeat(3200);
 	turn.stage([{
 		role: "tool", content: [{
-			type: "tool-result", toolName: "runCommand", toolCallId: "log-1",
+			type: "tool-result", toolName: "execCommand", toolCallId: "log-1",
 			output: { type: "text", value: before + "expected=🦊 actual=🐯\n" + "行".repeat(8000) },
 		}],
 	}]);
 	const result: ReturnType<typeof searchHistory> = searchHistory(turn, {
-		query: "expected", role: "tool", toolName: "runCommand",
+		query: "expected", role: "tool", toolName: "execCommand",
 	});
 	const item: (typeof result.items)[number] | undefined = result.items[0];
 	assert.ok(item);
@@ -89,9 +89,9 @@ function distinguishToolErrors(): void {
 	const turn: HistoryTurn = new SessionHistory().begin("读取两个出口状态");
 	turn.stage([{
 		role: "tool", content: [
-			{ type: "tool-result", toolName: "runCommand", toolCallId: "ok", output: { type: "text", value: "exit" } },
+			{ type: "tool-result", toolName: "execCommand", toolCallId: "ok", output: { type: "text", value: "exit" } },
 			{
-				type: "tool-result", toolName: "runCommand", toolCallId: "fail",
+				type: "tool-result", toolName: "execCommand", toolCallId: "fail",
 				output: { type: "error-text", value: "exit" },
 			},
 		],

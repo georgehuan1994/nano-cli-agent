@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import type { ICallReference, ICallSummary } from "../modelRequests.js";
+import { modelFinish, modelStart } from "./eventFixtures.js";
 import { type ISessionRecovery, recoverSession, recoveryContext } from "./recovery.js";
 import { type ISessionReview, sessionReview } from "./review.js";
 import { type ISessionJournal, type ISessionWorkspace, SessionStore } from "./store.js";
+import { ConversationTimeline } from "./timeline.js";
 
 /** 并行工具逆序结束时，按意图顺序恢复各自结果和待核实事项 */
 async function recoverParallelOperations(): Promise<void> {
@@ -18,20 +21,24 @@ async function recoverParallelOperations(): Promise<void> {
 	try {
 		writer = await store.create(workspace);
 		const turnId: string = "parallel";
-		writer.append({ type: "turn.started", turnId, prompt: "同时修改三个文件" });
+		writer.append(modelStart(turnId, "同时修改三个文件"));
+		const calls: ICallSummary[] = [];
+		for (const operationId of ["first", "second", "third"]) {
+			const call: ICallReference = {
+				stepId: 1, attemptId: 1, index: calls.length, toolCallId: "patch-" + operationId,
+			};
+			calls.push({ toolName: "applyPatch", toolCallId: call.toolCallId });
+			const path: string = operationId + ".txt";
+			writer.append({ type: "tool.started", turnId, tool: "applyPatch", call, input: "替换内容", target: path });
+			writer.append({ type: "operation.started", turnId, operationId, call,
+				target: { tool: "applyPatch", scope: "workspace", paths: [path] } });
+		}
+
 		writer.append({
-			type: "operation.started", turnId, operationId: "first", tool: "applyPatch", target: ["first.txt"],
+			type: "operation.finished", turnId, operationId: "second",
+			result: { status: "applied", applied: ["second.txt"], conflicts: [] },
 		});
-		writer.append({
-			type: "operation.started", turnId, operationId: "second", tool: "applyPatch", target: ["second.txt"],
-		});
-		writer.append({
-			type: "operation.started", turnId, operationId: "third", tool: "applyPatch", target: ["third.txt"],
-		});
-		writer.append({
-			type: "operation.finished", turnId, operationId: "second", result: { status: "applied", applied: ["second.txt"] },
-		});
-		writer.append({ type: "turn.finished", turnId, status: "cancelled", text: "用户取消" });
+		writer.append(modelFinish(turnId, "用户取消", "cancelled", calls));
 		writer.append({
 			type: "operation.finished", turnId, operationId: "first", result: {
 				status: "conflict", applied: ["first.txt"], conflicts: [{ path: "conflict.txt", message: "文件已变化" }],
@@ -42,6 +49,14 @@ async function recoverParallelOperations(): Promise<void> {
 		resumed = await store.open(workspace, writer.id);
 		const recovery: ISessionRecovery = recoverSession(resumed.events);
 		assert.deepEqual([...recovery.turns[0]?.effects.keys() ?? []], ["first", "second", "third"]);
+		const timeline: ConversationTimeline = new ConversationTimeline(resumed.events);
+		assert.equal(timeline.items.length, 5);
+		const late: typeof timeline.items[number] | undefined = timeline.items[1];
+		assert.ok(late?.role === "tool");
+		assert.equal(late.call.toolCallId, "patch-first");
+		assert.equal(late.receipt?.state, "partial");
+		assert.equal(late.uncertain, undefined);
+		assert.partialDeepStrictEqual(timeline.items[3], { role: "tool", operationId: "third", uncertain: true });
 		const context: string = recoveryContext(recovery) ?? "";
 		assert.match(context, /first\.txt.*已记录结果.*conflict/u);
 		assert.match(context, /second\.txt.*已记录结果.*applied/u);

@@ -666,7 +666,7 @@ export class ContextWindow {
 
 	/**
 	 * 每次主模型请求前组装要发送的消息
-	 * 压缩后，用一条以 [历史会话摘要] 开头的 assistant 消息代替旧历史，同时保留近期消息、系统消息和本轮问题
+	 * 压缩后，用一条以 [历史会话摘要] 开头的 assistant 消息代替旧历史，保留近期消息和本轮问题
 	 * @param systemPrompt 本步骤含作业和预算反馈的系统提示
 	 * @returns 下一次 streamText 请求使用的消息列表
 	 */
@@ -704,25 +704,9 @@ export class ContextWindow {
 		const high: number = inputBudget(size, this.config.maxOutputTokens);
 		const low: number = Math.min(high, Math.floor(size * 0.25));
 
-		// 找到本轮需要持续保留的用户请求
-		const currentUserRequest: IHistoryEntry | undefined = entries.find((e: IHistoryEntry): boolean =>
-			e.turn === currentTurn && e.message.role === "user");
-
-		/**
-		 * 保留显式 system 指令和本轮原始问题
-		 * @param entry 待检查的归档消息
-		 */
-		function isCurrentRequestOrSystem(entry: IHistoryEntry): boolean {
-			return entry === currentUserRequest || entry.message.role === "system";
-		}
-
-		let pinnedWeight: number = this.fixedTokens;
-		const pinned: IHistoryEntry[] = entries.filter(isCurrentRequestOrSystem);
-		for (const entry of pinned) {
-			pinnedWeight += this.weight(entry.message, encoding);
-		}
-
-		// 必须保留的内容本身就放不下时，压缩其他历史也没有用
+		// 系统提示由当前请求提供，历史中只需固定本轮唯一的用户输入
+		const currentUserRequest: IHistoryEntry = this.turn.request;
+		const pinnedWeight: number = this.fixedTokens + this.weight(currentUserRequest.message, encoding);
 		checkPinnedWeight(pinnedWeight, high);
 
 		// through 是从开头已被摘要覆盖的消息条数，suffix 从第一条未覆盖的消息开始
@@ -732,23 +716,17 @@ export class ContextWindow {
 		let suffix: readonly IHistoryEntry[] = entries.slice(through);
 
 		/**
-		 * 用一条摘要消息代替已覆盖的历史，系统消息和本轮问题如被切掉则原样补回
+		 * 用一条摘要消息代替已覆盖的历史，本轮问题如被切掉则原样补回
 		 * @param historySummary 本次请求使用的摘要，空字符串表示不插入摘要消息
 		 * @param uncoveredEntries 从摘要覆盖位置开始仍直接发送的档案
 		 */
 		function buildMessages(historySummary: string, uncoveredEntries: readonly IHistoryEntry[]): ModelMessage[] {
 			const result: ModelMessage[] = [];
-			for (const entry of pinned) {
-				if (entry.message.role === "system" && !uncoveredEntries.includes(entry)) {
-					result.push(entry.message);
-				}
-			}
-
 			if (historySummary !== "") {
 				result.push(summaryMessage(historySummary, entries.slice(0, through)));
 			}
 
-			if (currentUserRequest !== undefined && !uncoveredEntries.includes(currentUserRequest)) {
+			if (!uncoveredEntries.includes(currentUserRequest)) {
 				result.push(currentUserRequest.message);
 			}
 
@@ -782,7 +760,7 @@ export class ContextWindow {
 			// 先按摘要的最大长度预留空间，再估算还要用摘要代替多少旧消息
 			let remaining: number = pinnedWeight + outputLimit + 16;
 			for (const entry of suffix) {
-				if (!isCurrentRequestOrSystem(entry)) {
+				if (entry !== currentUserRequest) {
 					remaining += this.weight(entry.message, encoding);
 				}
 			}
@@ -795,7 +773,7 @@ export class ContextWindow {
 					break;
 				}
 
-				if (!isCurrentRequestOrSystem(entry)) {
+				if (entry !== currentUserRequest) {
 					remaining -= this.weight(entry.message, encoding);
 				}
 
@@ -814,7 +792,7 @@ export class ContextWindow {
 			}
 
 			// 压缩前：[旧摘要, 待压缩的旧消息, 保留的近期消息]
-			// 压缩后：[新摘要, 保留的近期消息]，必要时补回系统消息和本轮问题
+			// 压缩后：[新摘要, 保留的近期消息]，必要时补回本轮问题
 			// 这里重建发给模型的列表，不会删除 entries 中的原始记录
 			suffix = entries.slice(through);
 			messages = buildMessages(summary, suffix);

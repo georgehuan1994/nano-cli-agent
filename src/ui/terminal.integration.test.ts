@@ -1036,7 +1036,7 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		assert.equal(proposal.data.tool, "execCommand");
 		assert.equal(intent?.data.type, "operation.started");
 		assert.deepEqual(intent.data.call, proposal.data.call);
-		assert.equal(intent.data.tool, "execCommand");
+		assert.equal(intent.data.target.tool, "execCommand");
 		assert.equal(intent.data.turnId, turn.data.turnId);
 		if (killed) {
 			assert.ok(started === undefined || started.data.type === "operation.finished");
