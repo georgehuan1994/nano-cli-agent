@@ -34,16 +34,16 @@ function call(index: number, name: string, input: object): object {
  */
 function checkFrame(frame: string): void {
 	let last: number = -1;
-	for (const item of ["用户时间线", "正文甲", "readFile · 已完成", "applyPatch · 已完成",
-		"execCommand · 通过 (退出码 0)", "正文乙"]) {
+	for (const item of ["用户时间线", "正文甲", "读取 file.txt · 已完成", "补丁 file.txt · 已完成",
+		"运行 verify · 退出 0", "正文乙"]) {
 		const position: number = frame.indexOf(item);
 		assert.ok(position > last, `${item} 顺序错误或不可见\n${frame}`);
 		assert.equal(position, frame.lastIndexOf(item), frame);
 		last = position;
 	}
 
-	assert.match(frame, /readFile · 已完成 · file.txt/u);
-	assert.match(frame, /execCommand · 通过 \(退出码 0\) · verify/u);
+	assert.doesNotMatch(frame, /运行 verify · 通过/u);
+	assert.match(frame, /缺少差异证据/u);
 }
 
 /**
@@ -148,7 +148,9 @@ async function renderConversation(context: TestContext): Promise<void> {
 		fixture.mockInput.pressKey("o", { ctrl: true });
 		await fixture.flush();
 		const expanded: string = fixture.captureCharFrame();
-		assert.match(expanded, /工作区 · 作业 .+ · \d+ ms/u);
+		assert.match(expanded, /readFile · \d+ ms/u);
+		assert.match(expanded, /applyPatch · 工作区/u);
+		assert.match(expanded, /execCommand · 工作区 · 作业 .+ · \d+ ms · 退出码 0/u);
 		assert.match(expanded, /测试通过/u);
 		await controller.submit("/new");
 		await reopened.initialize({ id });

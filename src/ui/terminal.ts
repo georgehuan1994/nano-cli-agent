@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import {
 	bold, BoxRenderable, type CliRenderer, type CliRendererErrorEvent, CliRenderEvents, createCliRenderer, dim, fg,
 	type KeyEvent, measureEditText, type MouseEvent, type PasteEvent, type RenderContext, ScrollBoxRenderable, t,
-	TextareaRenderable, TextAttributes, TextRenderable,
+	TextareaRenderable, TextAttributes, type TextChunk, TextRenderable,
 } from "@opentui/core";
 
 import { hasFileReferences, type IFileReferenceInput } from "../agent/sessions/fileReferences.js";
@@ -16,6 +16,7 @@ import type { IApprovalView, TApprovalDecision } from "./approvals.js";
 import type { IModelInput, ITerminalState, TerminalController } from "./controller.js";
 import { copyReviewPath, openReviewInVSCode } from "./reviewEditor.js";
 import { TerminalChoicePanel } from "./terminalChoice.js";
+import { terminalClick } from "./terminalClick.js";
 import {
 	commandMatches, commandNames, parseTerminalCommand, terminalCommands, type TTerminalAction, type TTerminalCommand,
 } from "./terminalCommands.js";
@@ -24,10 +25,11 @@ import { TerminalPane } from "./terminalPane.js";
 import {
 	displayDirectory, sessionHeader, TerminalGuide, TerminalSessionPicker, type TGuidePage,
 } from "./terminalPanels.js";
-import { reviewSummaryText, TerminalReview, type TReviewView } from "./terminalReview.js";
+import { reviewSummary, TerminalReview, type TReviewView } from "./terminalReview.js";
 import { TerminalSettings } from "./terminalSettings.js";
+import { safeTerminalText } from "./terminalText.js";
 import { type ITerminalTheme, readTerminalTheme, terminalTheme } from "./terminalTheme.js";
-import { safeTerminalText, TerminalTranscript } from "./terminalTranscript.js";
+import { TerminalTranscript } from "./terminalTranscript.js";
 import { shortenTerminalPath, TerminalWelcome, type TWelcomeAction } from "./terminalWelcome.js";
 
 /** 渲染器只持有交互所需的控制器接口 */
@@ -164,11 +166,17 @@ class TerminalView {
 	private readonly settings: TerminalSettings;
 	private readonly review: TerminalReview;
 	private readonly reviewSummary: TextRenderable;
+	private readonly reviewAlert: TextRenderable;
+	private readonly diffLink: TextRenderable;
+	private readonly evidenceLink: TextRenderable;
 	private readonly reviewLinks: BoxRenderable;
 	private readonly transcript: TerminalTranscript;
 	private readonly welcome: TerminalWelcome;
 	private readonly terminal: TerminalPane;
 	private readonly composer: BoxRenderable;
+	private readonly marker: TextRenderable;
+	private composerActive: boolean | undefined;
+	private toolsActive: boolean = false;
 	private readonly editor: TextareaRenderable;
 	private readonly filePicker: TerminalFilePicker;
 	private readonly commandMenu: BoxRenderable;
@@ -190,6 +198,7 @@ class TerminalView {
 	private inputBlocked: boolean = false;
 	private approvalId: string | undefined;
 	private paintedApprovalId: string | undefined;
+	private readonly approvalKeys: Set<string> = new Set();
 	private paintedChoiceId: string | undefined;
 	private guidePage: TGuidePage | undefined;
 	private matches: readonly TTerminalCommand[] = [];
@@ -238,8 +247,8 @@ class TerminalView {
 		});
 		this.layout = new BoxRenderable(context, { id: "nano", height: "100%", flexDirection: "column" });
 		this.guide = new TerminalGuide(context, theme);
-		this.picker = new TerminalSessionPicker(context, theme);
-		this.choice = new TerminalChoicePanel(context, theme);
+		this.picker = new TerminalSessionPicker(context, theme, this.resumeFromList.bind(this));
+		this.choice = new TerminalChoicePanel(context, theme, this.chooseProject.bind(this));
 		this.settings = new TerminalSettings(context, theme);
 		this.review = new TerminalReview(context, theme, {
 			close: this.returnFromReview.bind(this), draft: this.acceptReviewDraft.bind(this),
@@ -247,17 +256,24 @@ class TerminalView {
 			file: this.reviewFileAction.bind(this),
 		});
 		this.reviewSummary = new TextRenderable(context, {
-			id: "review-summary", width: "100%", flexShrink: 0, maxHeight: 3, truncate: true, fg: theme.muted,
+			id: "review-summary", flexGrow: 1, flexBasis: 0, minWidth: 0, height: 1, truncate: true,
+			wrapMode: "none", fg: theme.muted,
+		});
+		this.reviewAlert = new TextRenderable(context, {
+			id: "review-alert", width: "100%", flexShrink: 0, maxHeight: 2, wrapMode: "word", fg: theme.error,
 		});
 		this.reviewLinks = new BoxRenderable(context, { height: 1, flexDirection: "row", flexShrink: 0 });
-		this.reviewLinks.add(new TextRenderable(context, {
-			id: "review-link-diff", content: "/diff 改动", width: 12, truncate: true, fg: theme.accent,
-			onMouseDown: this.clickReview.bind(this, "changes"),
-		}));
-		this.reviewLinks.add(new TextRenderable(context, {
-			id: "review-link-evidence", content: "/review 验证", width: 14, truncate: true, fg: theme.accent,
-			onMouseDown: this.clickReview.bind(this, "verification"),
-		}));
+		this.diffLink = new TextRenderable(context, {
+			id: "review-link-diff", height: 1, flexShrink: 0, fg: theme.link, attributes: TextAttributes.UNDERLINE,
+			onMouse: terminalClick(this.clickReview.bind(this, "changes"), this.reviewIdentity.bind(this)),
+		});
+		this.evidenceLink = new TextRenderable(context, {
+			id: "review-link-evidence", height: 1, flexShrink: 0, fg: theme.link, attributes: TextAttributes.UNDERLINE,
+			onMouse: terminalClick(this.clickReview.bind(this, "verification"), this.reviewIdentity.bind(this)),
+		});
+		this.reviewLinks.add(this.reviewSummary);
+		this.reviewLinks.add(this.diffLink);
+		this.reviewLinks.add(this.evidenceLink);
 		this.transcript = new TerminalTranscript(context, theme, sessionHeader());
 		this.welcome = new TerminalWelcome(context, theme, this.runWelcomeAction.bind(this));
 		this.terminal = new TerminalPane(
@@ -266,7 +282,8 @@ class TerminalView {
 		this.editor = new TextareaRenderable(context, {
 			id: "composer", flexGrow: 1, flexBasis: 0, minWidth: 0, wrapMode: "word",
 			backgroundColor: theme.composer, focusedBackgroundColor: theme.composer,
-			textColor: theme.text, placeholderColor: theme.muted, cursorColor: theme.text,
+			textColor: theme.quietText, focusedTextColor: theme.composerText,
+			placeholderColor: theme.composerHint, cursorColor: theme.composerText,
 			onSubmit: this.submitDraft.bind(this),
 			keyBindings: [
 				{ name: "return", action: "submit" },
@@ -280,9 +297,10 @@ class TerminalView {
 			...(theme.composerRule === undefined ? { paddingY: 1 }
 				: { border: ["top", "bottom"], borderColor: theme.composerRule }),
 		});
-		this.composer.add(new TextRenderable(context, {
-			content: t`${bold("›")} `, fg: theme.accent, width: 2, flexShrink: 0,
-		}));
+		this.marker = new TextRenderable(context, {
+			content: t`${bold("›")} `, fg: theme.composerMarker, width: 2, flexShrink: 0,
+		});
+		this.composer.add(this.marker);
 		this.composer.add(this.editor);
 		this.filePicker = new TerminalFilePicker(context, theme, {
 			fileReferencePaths: controller.fileReferencePaths.bind(controller),
@@ -312,7 +330,7 @@ class TerminalView {
 		this.layout.add(this.transcript.root);
 		this.layout.add(this.welcome.root);
 		this.layout.add(this.terminal.view);
-		this.layout.add(this.reviewSummary);
+		this.layout.add(this.reviewAlert);
 		this.layout.add(this.reviewLinks);
 		this.layout.add(this.dock);
 		this.dock.add(this.guide.view);
@@ -358,7 +376,7 @@ class TerminalView {
 		}
 
 		this.approval.add(new TextRenderable(context, {
-			content: t`${dim("Press enter to confirm or esc to cancel")}`, fg: theme.text,
+			content: "Press enter to confirm or esc to cancel", fg: theme.muted,
 			wrapMode: "word", flexShrink: 0, marginX: 1,
 		}));
 		this.dock.add(this.approval);
@@ -509,12 +527,12 @@ class TerminalView {
 		}
 
 		this.picker.show(!approving && !switching && choice === undefined ? state.sessionPicker : undefined,
-			state.sessionNotice);
+			state.sessionNotice, state.sessionId, approving);
 		if (this.paintedChoiceId !== choice?.id) {
 			this.paintedChoiceId = undefined;
 		}
 
-		this.choice.show(choice?.menu === undefined ? choice : undefined);
+		this.choice.show(choice?.menu === undefined ? choice : undefined, approving);
 		this.settings.show(choice?.menu === undefined ? undefined : choice);
 		const canReview: boolean = !approving && !switching && !this.picker.view.visible && choice === undefined;
 		const busy: boolean = state.streamingText !== undefined || state.reviewRunning === true;
@@ -528,11 +546,17 @@ class TerminalView {
 		this.layout.visible = !this.review.view.visible && !this.settings.view.visible;
 		const current: NonNullable<ITerminalState["review"]>["current"] = state.review?.current;
 		const restored: boolean = current !== undefined && current.id === state.review?.restored?.id;
-		this.reviewSummary.visible = current !== undefined && (restored || (!busy && current.status !== undefined))
+		this.reviewLinks.visible = current !== undefined && (restored || (!busy && current.status !== undefined))
 			&& canReview && this.layout.visible;
-		this.reviewLinks.visible = this.reviewSummary.visible;
-		if (current !== undefined && this.reviewSummary.visible) {
-			this.reviewSummary.content = reviewSummaryText(current, restored);
+		if (current !== undefined && this.reviewLinks.visible) {
+			const summary: ReturnType<typeof reviewSummary> = reviewSummary(
+				current, restored, state.review?.checkSummaries ?? [], this.columns < 60,
+			);
+			this.reviewSummary.content = summary.title;
+			this.reviewAlert.content = summary.alert;
+			this.reviewAlert.visible = summary.alert !== "";
+		} else {
+			this.reviewAlert.visible = false;
 		}
 
 		this.composer.visible = !approving;
@@ -560,8 +584,8 @@ class TerminalView {
 		const terminalRows: number = this.terminal.view.visible ? this.terminal.view.height : 0;
 		this.dockRows = Math.max(1, this.renderer.height - terminalRows - this.composerHeight - 5);
 		this.guide.resize(this.columns, this.dockRows);
-		this.picker.resize(this.renderer.height - this.composerHeight - 2);
-		this.choice.resize(this.renderer.height - this.composerHeight - 5);
+		this.picker.resize(this.renderer.height - this.composerHeight - 2, this.columns);
+		this.choice.resize(this.renderer.height - this.composerHeight - 5, this.columns);
 		this.filePicker.resize(this.dockRows);
 		this.commandMenu.visible = !this.inputBlocked && !this.terminal.focused && !this.filePicker.view.visible
 			&& this.matches.length > 0;
@@ -578,11 +602,38 @@ class TerminalView {
 			|| this.guide.view.visible;
 	}
 
+	/** 当前对话导航能否接收工具操作，保证提示和实际路由一致 */
+	private get conversationActive(): boolean {
+		return !this.inputBlocked && !this.terminal.focused && !this.dock.visible;
+	}
+
+	/** 面板和工具获得操作焦点后，草稿仍保留在同一个原生编辑器中 */
+	private updateFocus(): void {
+		this.transcript.setInteractive(this.conversationActive);
+		this.toolsActive = this.conversationActive && this.transcript.browsingTools;
+		const active: boolean = this.conversationActive && !this.toolsActive;
+		if (this.composerActive === active) {
+			return;
+		}
+
+		this.composerActive = active;
+		this.footerText = "";
+		const theme: ITerminalTheme = this.theme;
+		this.composer.backgroundColor = active ? theme.composer : theme.quiet;
+		this.marker.fg = active ? theme.composerMarker : theme.quietText;
+		this.editor.backgroundColor = theme.quiet;
+		this.editor.focusedBackgroundColor = active ? theme.composer : theme.quiet;
+		this.editor.focusedTextColor = active ? theme.composerText : theme.quietText;
+		const prompt: string = this.columns >= 50 ? "Ask nca about your project" : "Ask nca";
+		this.editor.placeholder = active ? t`${prompt} · ${fg(theme.composerMarker)("/")} for commands` : "";
+	}
+
 	/**
-	 * 计算输入下方的模型、目录、权限和本地运行状态
+	 * 按可用宽度分配模型、权限、目录与会话标识
 	 * @param state 控制器提供的当前状态
+	 * @param showStatus 当前视图是否保留底栏
 	 */
-	private updateStatus(state: ITerminalState): void {
+	private updateIdentity(state: ITerminalState, showStatus: boolean): void {
 		const contextUsed: number | undefined = state.usage?.contextTokens;
 		const context: string = this.columns >= 64 && contextUsed !== undefined
 			&& state.contextWindow !== undefined && state.contextWindow > 0
@@ -591,18 +642,34 @@ class TerminalView {
 		const scope: string = state.planning === true ? "Plan（只读）" : !state.executionAvailable ? "本地不可用"
 			: state.scope === "workspace" ? "工作区" : "宿主";
 		const widthMethod: RenderContext["widthMethod"] = this.layout.ctx.widthMethod;
-		const available: number = this.columns - measureEditText(` · ${scope} · ${context}`, { widthMethod });
+		const identity: string = state.sessionId === undefined || this.columns < 90 ? "" :
+			` · #${state.sessionId.slice(0, 8)}`;
+		const available: number = this.columns - measureEditText(` · ${scope} · ${context}${identity}`, { widthMethod });
 		const model: string = shortenTerminalPath(state.model + effort, Math.max(1, available - 10), widthMethod);
 		const directory: string = shortenTerminalPath(displayDirectory(state.workspaceRoot),
 			available - measureEditText(model, { widthMethod }), widthMethod);
-		const footer: string = this.welcome.root.visible ? "" : `${model} · ${scope} · ${directory}${context}`;
-		const showStatus: boolean = this.composer.visible && !this.picker.view.visible;
+		const footer: string = this.welcome.root.visible ? "" : `${model} · ${scope} · ${directory}${identity}${context}`;
 		this.footer.visible = showStatus && footer !== "";
 		if (footer !== this.footerText) {
 			this.footerText = footer;
-			this.footer.content = footer;
+			const theme: ITerminalTheme = this.theme;
+			const permission: ReturnType<typeof fg> = fg(scope === "宿主" ? theme.error : theme.text);
+			const workspace: TextChunk = fg(theme.code)(directory);
+			const session: TextChunk = fg(theme.bullet)(identity);
+			this.footer.content = this.composerActive === true
+				? t`${fg(theme.heading)(model)} · ${permission(scope)} · ${workspace}${session}${context}`
+				: footer;
 		}
+	}
 
+	/**
+	 * 根据按键归属展示当前动作与本地运行状态
+	 * @param state 控制器提供的当前状态
+	 */
+	private updateStatus(state: ITerminalState): void {
+		this.updateFocus();
+		const showStatus: boolean = this.composer.visible && !this.picker.view.visible && !this.choice.view.visible;
+		this.updateIdentity(state, showStatus);
 		const lines: string[] = [];
 		if (this.referenceError !== undefined) {
 			lines.push(safeTerminalText(this.referenceError));
@@ -614,19 +681,25 @@ class TerminalView {
 			lines.push("正在切换会话…");
 		} else if (this.confirmation !== undefined) {
 			lines.push(confirmationHint[this.confirmation]);
+		} else if (this.terminal.focused) {
+			lines.push("F6 返回对话 · F7 切换作业");
+		} else if (this.guide.view.visible) {
+			lines.push(this.guidePage === "help" ? "PgUp/PgDn · ? / Esc 关闭" : "PgUp/PgDn · Esc 关闭");
+		} else if (this.commandMenu.visible) {
+			lines.push("↑/↓ 选择 · Tab 补全 · Enter 执行 · Esc 返回");
+		} else if (this.toolsActive) {
+			lines.push("Alt+↑/↓ 定位 · Alt+Enter 详情 · Esc 返回");
 		} else if (state.sessionReadOnly === true) {
 			lines.push("会话只读 · /new 新建 · /resume 切换");
 		} else if (state.checkStatus !== undefined) {
 			lines.push(`${state.checkStatus} · Ctrl+C 取消`);
 		} else if (state.reviewRunning === true) {
 			lines.push("正在重新验证 · Ctrl+C 取消");
-		} else if (state.streamingText !== undefined && !this.terminal.focused) {
+		} else if (state.streamingText !== undefined) {
 			const unsent: string = this.editor.plainText.trim() === "" ? "运行中" : "Draft not sent";
 			lines.push(`${unsent} · Esc ×2 中断 · Ctrl+C 取消`);
-		} else if (this.guide.view.visible) {
-			lines.push(this.guidePage === "help" ? "PgUp/PgDn · ? / Esc 关闭" : "PgUp/PgDn · Esc 关闭");
 		} else if (this.terminal.hasJobs) {
-			lines.push(this.terminal.focused ? "F6 返回对话 · F7 切换作业" : "F6 去交互终端 · F7 切换作业");
+			lines.push("F6 去交互终端 · F7 切换作业");
 		}
 
 		if (state.sessionNotice !== undefined) {
@@ -708,6 +781,7 @@ class TerminalView {
 	private updateDraft(): void {
 		// 原生 content-changed 通知可能晚于同一批输入中的 Enter，只有文字变化才使确认失效
 		if (this.draftText !== this.editor.plainText) {
+			this.transcript.leaveTools();
 			this.draftText = this.editor.plainText;
 			this.draftRevision++;
 			this.submittingInput?.abort();
@@ -971,10 +1045,15 @@ class TerminalView {
 	 * @param event 宿主收到的点击
 	 */
 	private clickReview(view: TReviewView, event: MouseEvent): void {
-		if (event.button === 0 && !this.inputBlocked && !this.terminal.focused) {
+		if (event.button === 0 && this.conversationActive && this.reviewLinks.visible) {
 			event.stopPropagation();
 			this.openReview(view);
 		}
+	}
+
+	/** 固定鼠标按下时的轮次，不能误开切换后的记录 */
+	private reviewIdentity(): string | undefined {
+		return this.controller.snapshot().review?.current?.id;
 	}
 
 	/** 返回来自审阅工作区的原对话 */
@@ -994,6 +1073,37 @@ class TerminalView {
 	}
 
 	/**
+	 * 松开鼠标和按下回车均需核对原会话仍在列表中
+	 * @param id 用户确认的完整会话标识
+	 */
+	private resumeFromList(id: string): void {
+		const state: ITerminalState = this.controller.snapshot();
+		if (state.approval !== undefined || state.sessionSwitching === true || !this.picker.view.visible) {
+			return;
+		}
+
+		for (const item of state.sessionPicker ?? []) {
+			if (item.id === id) {
+				void this.controller.submit(`/resume ${id}`);
+				return;
+			}
+		}
+	}
+
+	/**
+	 * 仅对仍在屏幕上的项目列表提交鼠标选择
+	 * @param id 项目选择请求标识
+	 * @param index 已按项目路径重新定位的行号
+	 */
+	private chooseProject(id: string, index: number): void {
+		const state: ITerminalState = this.controller.snapshot();
+		if (id === this.paintedChoiceId && id === state.choice?.id && this.choice.view.visible && index >= 0 &&
+			state.approval === undefined && state.sessionSwitching !== true) {
+			void this.controller.choose?.(id, index);
+		}
+	}
+
+	/**
 	 * 会话列表独占键盘，选择项使用完整 ID 请求控制器恢复
 	 * @param key 当前真实按键
 	 */
@@ -1009,7 +1119,7 @@ class TerminalView {
 		} else if (key.name === "return" && freshPress(key)) {
 			const id: string | undefined = this.picker.selected?.id;
 			if (id !== undefined) {
-				void this.controller.submit(`/resume ${id}`);
+				this.resumeFromList(id);
 			}
 		} else if (key.name === "u" && freshPress(key)) {
 			const selected: TerminalSessionPicker["selected"] = this.picker.selected;
@@ -1051,7 +1161,8 @@ class TerminalView {
 		}
 
 		if (enter) {
-			if (!this.choice.startEditor() && (!this.choice.editing || this.choice.answer.trim() !== "")) {
+			if (this.choice.selected >= 0 && !this.choice.startEditor() &&
+				(!this.choice.editing || this.choice.answer.trim() !== "")) {
 				void this.controller.choose?.(id, this.choice.selected, this.choice.editing ? this.choice.answer : undefined);
 			}
 		} else if (key.name === "up" || key.name === "down") {
@@ -1266,15 +1377,16 @@ class TerminalView {
 	 */
 	private approvalKey(key: KeyEvent, approval: IApprovalView, cancel: boolean): void {
 		consume(key);
-		if (cancel) {
-			if (freshPress(key)) {
-				this.controller.cancelTurn();
-			}
-
+		if (this.paintedApprovalId !== approval.id || !freshPress(key)) {
 			return;
 		}
 
-		if (this.paintedApprovalId !== approval.id || !freshPress(key) || !plainKey(key)) {
+		if (cancel) {
+			this.controller.cancelTurn();
+			return;
+		}
+
+		if (!plainKey(key)) {
 			return;
 		}
 
@@ -1352,7 +1464,15 @@ class TerminalView {
 	 * @param busy 当前是否有正在运行的模型轮次
 	 */
 	private handleEscape(busy: boolean): void {
-		if (!this.closePanel() && !this.transcript.closeDetails() && busy && this.confirm("interrupt")) {
+		if (this.closePanel()) {
+			return;
+		}
+
+		if (this.transcript.closeDetails() || this.transcript.browsingTools) {
+			this.transcript.leaveTools();
+			this.clearConfirmation();
+			this.updateStatus(this.controller.snapshot());
+		} else if (busy && this.confirm("interrupt")) {
 			this.controller.cancelTurn();
 		}
 	}
@@ -1384,11 +1504,23 @@ class TerminalView {
 	private readonly onKey: (key: KeyEvent) => void = (key: KeyEvent): void => {
 		const interrupt: boolean = controlKey(key, "c");
 		const escape: boolean = key.name === "escape" && plainKey(key);
+		const state: ITerminalState = this.controller.snapshot();
+		if (state.approval !== undefined) {
+			this.approvalKeys.add(key.name);
+		} else if (freshPress(key)) {
+			this.approvalKeys.delete(key.name);
+		}
+
+		// 底层编辑器或 PTY 恢复后不能接收上一层长按的键
+		if (!freshPress(key) && (this.approvalKeys.has(key.name) || key.name === "return" || escape || interrupt)) {
+			consume(key);
+			return;
+		}
+
 		if ((this.confirmation === "interrupt" && !escape) || (this.confirmation === "quit" && !interrupt)) {
 			this.onFocusChange();
 		}
 
-		const state: ITerminalState = this.controller.snapshot();
 		if (state.approval !== undefined) {
 			this.approvalKey(key, state.approval, escape || interrupt);
 			return;
@@ -1517,18 +1649,25 @@ class TerminalView {
 			if (freshPress(key)) {
 				this.toggleHelp();
 			}
-		} else if (controlKey(key, "o") && this.editor.plainText === "") {
+		} else if (this.conversationActive && controlKey(key, "o") && this.editor.plainText === "") {
 			consume(key);
 			if (freshPress(key)) {
 				this.transcript.toggleLatestTurnDetails();
 			}
 		} else if ((key.meta || key.option) && (key.name === "up" || key.name === "down")) {
 			consume(key);
-			this.transcript.selectTool(key.name === "up" ? -1 : 1);
+			if (!this.guide.view.visible) {
+				this.transcript.selectTool(key.name === "up" ? -1 : 1);
+				this.updateStatus(this.controller.snapshot());
+			}
 		} else if ((key.meta || key.option) && key.name === "return") {
 			consume(key);
-			this.transcript.toggleSelected();
-		} else if (key.ctrl && key.name === "end" && this.transcript.scrollToBottom()) {
+			// Alt+Enter 始终由本地处理，不能落到编辑器作为发送按键
+			if (!this.guide.view.visible) {
+				this.transcript.toggleSelected();
+				this.updateStatus(this.controller.snapshot());
+			}
+		} else if (this.conversationActive && key.ctrl && key.name === "end" && this.transcript.scrollToBottom()) {
 			consume(key);
 		} else if (key.name === "pageup" || key.name === "pagedown") {
 			consume(key);
@@ -1576,7 +1715,8 @@ class TerminalView {
 	 * @param key 终端解析的释放事件
 	 */
 	private readonly onKeyRelease: (key: KeyEvent) => void = (key: KeyEvent): void => {
-		if (this.inputBlocked || (plainKey(key) && (key.name === "f6" || key.name === "f7"))) {
+		if (this.approvalKeys.delete(key.name) || this.inputBlocked ||
+			(plainKey(key) && (key.name === "f6" || key.name === "f7"))) {
 			consume(key);
 		}
 	};
@@ -1624,6 +1764,13 @@ class TerminalView {
 		this.paintedApprovalId = this.approvalId;
 		this.paintedChoiceId = this.settings.id ?? this.choice.id;
 		this.review.markPainted();
+		if (this.layout.visible) {
+			this.transcript.refreshReading();
+			if (this.toolsActive !== (this.conversationActive && this.transcript.browsingTools)) {
+				this.updateStatus(this.controller.snapshot());
+			}
+		}
+
 		if (!this.inputBlocked && !this.terminal.focused) {
 			if (this.updateCommandMatches()) {
 				this.updateDraft();
@@ -1641,11 +1788,13 @@ class TerminalView {
 
 	/** 在较矮的终端保留对话空间，并更新交互窗格布局 */
 	private readonly onResize: () => void = (): void => {
-		this.columns = Math.max(1, Math.min(96, this.renderer.width - 4));
+		this.columns = Math.max(1, Math.min(144, this.renderer.width - 4));
+		this.transcript.resize(this.columns);
 		this.layout.width = this.columns;
 		this.settings.resize(this.columns, this.renderer.height);
-		const prompt: string = this.columns >= 50 ? "Ask nca about your project" : "Ask nca";
-		this.editor.placeholder = t`${dim(`${prompt} · `)}${fg(this.theme.accent)("/")}${dim(" for commands")}`;
+		this.composerActive = undefined;
+		this.diffLink.content = this.columns < 60 ? " /diff" : "  /diff 改动";
+		this.evidenceLink.content = this.columns < 60 ? " /review" : "  /review 验证";
 		this.welcome.resize(this.columns, this.renderer.height);
 		this.resizeComposer();
 		this.resizeApproval();

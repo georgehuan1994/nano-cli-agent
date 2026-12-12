@@ -11,6 +11,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
+import { EmbeddedTerminalRenderable } from "@opentui/core";
+import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
+
 import type {
 	IRunningProcess, TBackendExit, TBackendStart, TExecutionResult, TOutputChannel,
 } from "../agent/execution/types.js";
@@ -358,6 +361,47 @@ async function addInstalledReviewComment(terminal: IConpty, path: string, text: 
 }
 
 /**
+ * 重放 ConPTY 增量绘制，核对退出审阅后的编辑器与同屏轮次状态
+ * @param terminal 真实安装包产生的终端输出
+ * @param since 本次按键前的字节流位置
+ */
+async function verifyReturnedFrame(terminal: IConpty, since: number): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 132, height: 34 });
+	try {
+		const screen: EmbeddedTerminalRenderable = new EmbeddedTerminalRenderable(fixture.renderer.root.ctx, {
+			width: 132, height: 34, cols: 132, rows: 34,
+		});
+		fixture.renderer.root.add(screen);
+		await fixture.flush();
+		const deadline: number = performance.now() + 7_000;
+		let offset: number = 0;
+		let frame: string = "";
+		do {
+			const data: string = terminal.output();
+			if (data.length > offset) {
+				// 原生终端会用光标定位跳过未改动的空格，只看去除控制符的输出会把相邻词粘起来
+				screen.write(data.slice(offset));
+				offset = data.length;
+				await fixture.flush();
+				frame = screen.screen().text;
+				if (offset > since && frame.includes("Ask nca") && frame.includes("/review 验证")) {
+					break;
+				}
+			}
+
+			await delay(25);
+		} while (performance.now() < deadline);
+
+		assert.ok(offset > since, "未收到退出审阅后的绘制");
+		assert.match(frame, /Ask nca/u);
+		assert.match(frame, /本轮结束 · 退出 0.*\/diff 改动.*\/review 验证/u);
+		assert.doesNotMatch(frame, /确认重新运行验证|重跑 · 通过/u);
+	} finally {
+		await fixture.dispose();
+	}
+}
+
+/**
  * 通过已安装 CLI 核对阅读差异、就地批注和实际重跑
  * @param terminal 已通过回环模型实际运行首条验证的终端
  * @param workspace Windows 发布包启动使用的独立工作目录
@@ -408,11 +452,11 @@ async function verifyInstalledReview(terminal: IConpty, workspace: string): Prom
 	const rerunStart: number = offset();
 	await press("\r");
 	// ConPTY 可能只重绘由「运行中」变为退出码的单元格
-	await waitFor(/重跑 · (?:运行中[\s\S]*?)?通过 ·\s*退出码 0/u, rerunStart);
+	await waitFor(/重跑 · (?:运行中[\s\S]*?)?退出 0/u, rerunStart);
 	assert.equal(await readFile(sentinel, "utf8"), "written in workspace");
 	const closeStart: number = offset();
 	await press("\u001b");
-	await waitFor("Ask nca", closeStart);
+	await verifyReturnedFrame(terminal, closeStart);
 }
 
 /**
@@ -1055,7 +1099,7 @@ async function selfDevelopmentBaseline(scenario: TSelfDevelopmentCase): Promise<
 		active = await startConpty(invocation(workspace, scratch, port, undefined, "resume", id));
 		await active.waitFor("Ask nca", 0, 20_000);
 		await active.waitFor("m0-edit");
-		await active.waitFor(killed ? "execCommand · 待核实" : "execCommand · 通过 (退出码 0)");
+		await active.waitFor(killed ? /运行 [^\n]+ · 待核实/u : /运行 [^\n]+ · 退出 0/u);
 		const statusStart: number = active.offset();
 		await active.press("/status\r");
 		await active.waitFor("Session status", statusStart);

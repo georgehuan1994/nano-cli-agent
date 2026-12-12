@@ -4,9 +4,10 @@ import {
 } from "@opentui/core";
 
 import type { ITerminalState } from "./controller.js";
+import { terminalClick } from "./terminalClick.js";
 import { displayDirectory, terminalVersion } from "./terminalPanels.js";
+import { safeTerminalText } from "./terminalText.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
-import { safeTerminalText } from "./terminalTranscript.js";
 
 export type TWelcomeAction = "resume" | "permissions" | "help";
 
@@ -233,7 +234,7 @@ export class TerminalWelcome {
 		for (const shortcut of shortcuts) {
 			const root: BoxRenderable = new BoxRenderable(context, {
 				id: `welcome-${shortcut.action}`, height: 1, flexShrink: 0,
-				onMouseDown: this.activate.bind(this, onAction, shortcut.action),
+				onMouse: terminalClick(this.activate.bind(this, onAction, shortcut.action)),
 			});
 			const label: TextRenderable = new TextRenderable(context, {
 				fg: theme.muted, width: "100%", height: 1, flexShrink: 0, truncate: true,

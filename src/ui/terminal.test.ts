@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 
-import { type CapturedSpan, CliRenderEvents, type Renderable, RGBA, TextareaRenderable } from "@opentui/core";
+import {
+	type CapturedSpan, CliRenderEvents, type Renderable, RGBA, TextareaRenderable, TextAttributes,
+} from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 
 import { createPatchEvidence, type IPatchEvidence } from "../agent/execution/patchEvidence.js";
@@ -274,6 +276,117 @@ function unexpectedExit(): void {
 	assert.fail("unexpected terminal exit");
 }
 
+/** 使用同一条已落盘的补丁和同一份答复测量四种窗口 */
+function visualSample(): Partial<ITerminalState> {
+	const root: string = process.cwd();
+	const file: string = join(root, "src/controller.ts");
+	const proof: IPatchEvidence = createPatchEvidence(file, file, Buffer.from("return title.includes(q)\n"),
+		Buffer.from("return title.toLowerCase().includes(q.toLowerCase())\n"));
+	const prompt: string = "实施下一阶段";
+	const content: string = "已完成 **M3.6 行内 diff**，详见 [PR #18](https://example.invalid/18)。\n\n" +
+		"- **提交** `8a3e6f3`\n- **分支** `feature/diff`\n\n### 本阶段交付\n\n" +
+		"| 模块 | 实施内容 |\n| --- | --- |\n| 行内差异 | 查看变更 |\n| 工具执行 | 查看结果 |";
+	return {
+		workspaceRoot: root, messages: [
+			{ id: 1, role: "user", content: prompt },
+			{ id: 2, role: "tool", name: "applyPatch", status: "已完成", input: "patch",
+				patch: { status: "applied", applied: [file], evidence: [proof], unapplied: [], conflicts: [] } },
+			{ id: 3, role: "assistant", content },
+		],
+		review: { current: { id: "sample", prompt, status: "completed", changes: [
+			{ path: "src/controller.ts", state: "applied" },
+		], uncertain: [], verifications: [] } },
+	};
+}
+
+/**
+ * 核对实际绘制到终端的颜色和修饰，窄屏只检查仍然可见的内容
+ * @param fixture 当前真实渲染树
+ * @param theme 渲染器使用的派生色板
+ */
+function checkSampleStyles(fixture: TestRendererSetup, theme: ITerminalTheme): void {
+	const seen: Set<string> = new Set();
+	for (const line of fixture.captureSpans().lines) {
+		for (const span of line.spans) {
+			if (span.text.includes("本阶段交付")) {
+				assert.ok(span.fg.equals(theme.heading));
+				assert.ok((span.attributes & TextAttributes.BOLD) !== 0);
+				seen.add("heading");
+			}
+
+			if (span.text.includes("Ask nca")) {
+				assert.ok(span.bg.equals(theme.composer));
+				seen.add("composer");
+			}
+
+			if (span.text.includes("toLowerCase")) {
+				assert.ok(span.bg.equals(theme.diff.add.background));
+				seen.add("diff");
+			}
+		}
+	}
+
+	assert.ok(seen.has("heading") && seen.has("composer"));
+	if (fixture.renderer.width >= 80) {
+		assert.ok(seen.has("diff"));
+	}
+}
+
+/** 用同一消息夹具检验可读行数、两项操作入口、中文短表和百列代码 */
+async function visualMatrix(): Promise<void> {
+	const dark: { defaultBackground: string; defaultForeground: string } = {
+		defaultBackground: "#0C0C0C", defaultForeground: "#CCCCCC",
+	};
+	const themes: ITerminalTheme[] = [
+		terminalTheme(dark), terminalTheme({ defaultBackground: "#FAFAFA", defaultForeground: "#202020" }),
+		terminalTheme(dark, "ansi256"), terminalTheme(dark, "ansi16"), terminalTheme(undefined, "unknown"), terminalTheme(),
+	];
+	for (const theme of themes) {
+		const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 23, kittyKeyboard: true });
+		const app: LocalController = new LocalController();
+		app.update(visualSample());
+		const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit, theme);
+		try {
+			for (const [width, height, expected] of [[80, 23, 17], [43, 14, 8], [120, 32, 26], [150, 35, 29]] as const) {
+				fixture.resize(width, height);
+				await fixture.flush();
+				const frame: string = fixture.captureCharFrame();
+				const view: Renderable | undefined = fixture.renderer.root.findDescendantById("conversation");
+				assert.ok(view !== undefined && view.height >= expected, frame);
+				assert.match(frame, /未验收 · 写入 1 .*\/diff.*\/review/u);
+				assert.match(frame, /Ask nca/u);
+				assert.doesNotMatch(frame, /回到底部|新活动/u);
+				const table: string | undefined = frame.match(/模块 +实施内容[\s\S]*?工具执行 +查看结果/u)?.[0];
+				assert.ok(table !== undefined && table.includes("行内差异") && table.split("\n").length <= 5, frame);
+				if (width >= 80) {
+					assert.match(frame, /实施下一阶段/u);
+					assert.match(frame, /-return title.includes\(q\)/u);
+					assert.match(frame, /\+return title.toLowerCase\(\).includes\(q.toLowerCase\(\)\)/u);
+				}
+
+				checkSampleStyles(fixture, theme);
+				if (width >= 120) {
+					assert.ok(view.width > 96);
+					const code: string = "x".repeat(93);
+					const file: string = join(process.cwd(), "wide.ts");
+					const proof: IPatchEvidence = createPatchEvidence(file, file, Buffer.from(""), Buffer.from(code + "\n"));
+					app.update({ messages: [{ id: 4, role: "tool", name: "applyPatch", status: "已完成", input: "",
+						patch: { status: "applied", applied: [file], evidence: [proof], unapplied: [], conflicts: [] } }] });
+					await fixture.flush();
+					assert.ok(fixture.captureCharFrame().includes("  1 │ +" + code));
+					app.update(visualSample());
+				}
+			}
+
+			assert.deepEqual(app.submissions, []);
+			assert.deepEqual(app.reruns, []);
+		} finally {
+			dispose();
+			await fixture.dispose();
+		}
+	}
+}
+
 /** 检查正式界面的首页、命令菜单、帮助及审批返回后的草稿 */
 async function startAndHelp(): Promise<void> {
 	const fixture: TestRendererSetup = await createTestRenderer({ width: 120, height: 32, kittyKeyboard: true });
@@ -313,7 +426,7 @@ async function startAndHelp(): Promise<void> {
 		}
 
 		assert.ok(composerFound);
-		const directory: string = "E:\\专案\\版本交付\\基础工具\\终端交互\\权限处理\\本次任务验证";
+		const directory: string = "E:\\专案\\版本交付\\基础工具\\终端交互\\权限处理\\验证记录\\本次任务验证";
 		app.update({ gitWorkspace: { head: "b00123456789" }, executionAvailable: false, workspaceRoot: directory });
 		await fixture.flush();
 		const detached: string = fixture.captureCharFrame();
@@ -456,11 +569,13 @@ async function composeAndInspect(): Promise<void> {
 	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
 	try {
 		await fixture.renderOnce();
-		assert.match(fixture.captureCharFrame(), /execCommand/u);
+		assert.match(fixture.captureCharFrame(), /运行 · 待核实/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /通过|退出 0/u);
 		assert.doesNotMatch(fixture.captureCharFrame(), /fixture-result/u);
 		fixture.mockInput.pressEnter({ meta: true });
 		await fixture.renderOnce();
 		assert.match(fixture.captureCharFrame(), /fixture-result/u);
+		assert.match(fixture.captureCharFrame(), /execCommand/u);
 
 		app.update({ streamingText: "" });
 		fixture.mockInput.pressKey("/");
@@ -552,6 +667,24 @@ async function switchTerminalJobs(): Promise<void> {
 		fixture.mockInput.pressKey("y");
 		first.output("\x1b[6n");
 		assert.equal(first.writes.length, writesBeforeApproval);
+		await fixture.flush();
+		app.update({ approval: approval("replacement") });
+		fixture.mockInput.pressEnter();
+		fixture.mockInput.pressEscape();
+		assert.deepEqual(app.decisions, []);
+		assert.equal(app.cancellations, 0);
+		await fixture.flush();
+		fixture.mockInput.pressKey("\u001b[13;1:2u");
+		assert.deepEqual(app.decisions, []);
+		fixture.mockInput.pressEnter();
+		assert.deepEqual(app.decisions, [{ id: "replacement", decision: "deny" }]);
+		fixture.mockInput.pressKey("\u001b[13;1:2u");
+		fixture.mockInput.pressKey("\u001b[121;1:2u");
+		assert.equal(first.writes.length, writesBeforeApproval);
+		fixture.mockInput.pressKey("r");
+		assert.equal(first.writes.at(-1), "r");
+		assert.equal(first.connections, 1);
+		app.update({ approval: approval("closed") });
 		app.update({ approval: undefined, jobs: [] });
 		fixture.mockInput.pressKey("z");
 		fixture.mockInput.pressEnter();
@@ -561,6 +694,144 @@ async function switchTerminalJobs(): Promise<void> {
 	} finally {
 		dispose();
 		await fixture.dispose();
+	}
+}
+
+/** 末项增高时应直接看到差异，不能把详情锁在视口下方 */
+async function expandLatestPatch(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 23, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const sample: Partial<ITerminalState> = visualSample();
+	const patch: TTerminalMessage | undefined = sample.messages?.[1];
+	assert.ok(patch?.role === "tool");
+	const history: TTerminalMessage[] = [];
+	for (let id: number = 0; id < 30; id++) {
+		history.push({ id, role: id % 3 === 0 ? "user" : "assistant", content: `早期记录 ${String(id)}` });
+	}
+
+	app.update({ ...sample, messages: [...history, { ...patch, id: 30 }] });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		await fixture.flush();
+		assert.equal(fixture.renderer.root.findDescendantById("conversation-prompt")?.visible, false);
+		fixture.mockInput.pressEnter({ meta: true });
+		await fixture.flush();
+		const frame: string = fixture.captureCharFrame();
+		assert.match(frame, /↳ 修改/u);
+		assert.match(frame, /@@ -1,1 \+1,1 @@/u);
+		assert.match(frame, /\+return title.toLowerCase/u);
+		assert.doesNotMatch(frame, /回到底部/u);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 在实际底栏区分命令退出、验收用例、重跑归属和过期后的复验提示 */
+async function verifyReviewSummary(): Promise<void> {
+	const app: LocalController = new LocalController();
+	const current: IReviewTurn = {
+		id: "T1", status: "completed", prompt: "核对筛选", changes: [], uncertain: [], verifications: [{
+			turnId: "T2", operationId: "R2", status: "passed", label: "node --test", endedAt: "2026-12-12T08:00:00Z",
+			inputMode: "none", cwd: "repo", exitCode: 0, previousRun: false, attempt: true, output: "", truncated: false,
+			canRerun: true,
+		}],
+	};
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 23 });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		app.update({ review: { current, checks: ["test · 通过"], checkSummaries: [
+			{ turnId: "T0", operationId: "R2", state: "passed", tests: { passed: 4, total: 4 } },
+		] } });
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /本轮结束 · 退出 0/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /通过|4\/4/u);
+		for (const [state, passed, expected] of [
+			["failed", 3, /验收失败 · 用例 3\/4/u], ["passed", 4, /验收通过 · 用例 4\/4/u],
+			["unverified", 0, /本轮结束 · 未验证/u], ["stale", 4, /已过期 · \/review 核对后复验/u],
+		] as const) {
+			app.update({ review: { current, checkSummaries: [{
+				turnId: "T2", operationId: "R2", state, tests: { passed, total: passed === 0 ? 0 : 4 },
+			}] } });
+			await fixture.flush();
+			assert.match(fixture.captureCharFrame(), expected);
+			if (state === "stale" || state === "unverified") {
+				assert.doesNotMatch(fixture.captureCharFrame(), /通过|用例|退出 0/u);
+			}
+		}
+
+		assert.deepEqual(app.reruns, []);
+		assert.deepEqual(app.submissions, []);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 结合审批、审阅和后台作业的真实键鼠路径检查失焦、引用与中间光标 */
+async function resumeDraftAfterReview(): Promise<void> {
+	for (const [width, height, theme] of [
+		[80, 23, terminalTheme({ defaultBackground: "#0C0C0C", defaultForeground: "#CCCCCC" })],
+		[43, 14, terminalTheme(undefined, "unknown")],
+	] as const) {
+		const fixture: TestRendererSetup = await createTestRenderer({ width, height, kittyKeyboard: true });
+		const app: LocalController = new LocalController();
+		const current: IReviewTurn = {
+			id: "turn", status: "completed", prompt: "检查筛选", changes: [], uncertain: [], verifications: [],
+		};
+		const job: IToolMessage = {
+			id: 2, role: "tool", name: "execCommand", target: "J1", input: "node --test", status: "已启动",
+		};
+		const question: TTerminalMessage = { id: 1, role: "user", content: current.prompt };
+		const answer: TTerminalMessage = { id: 3, role: "assistant", content: "等待输出\n".repeat(48) };
+		const draft: string = "复核🙂e\u0301\n@\"中文 路径.ts\":L1-L2";
+		app.update({ messages: [question, job, answer], review: { current } });
+		const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit, theme);
+		try {
+			const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+			const review: Renderable | undefined = fixture.renderer.root.findDescendantById("review-link-evidence");
+			assert.ok(editor instanceof TextareaRenderable && review !== undefined);
+			await fixture.mockInput.pasteBracketedText(draft);
+			editor.gotoBufferHome();
+			editor.moveCursorRight();
+			const cursor: number = editor.cursorOffset;
+			fixture.mockInput.pressArrow("up", { meta: true });
+			await fixture.flush();
+			assert.match(fixture.captureCharFrame(), /运行 J1/u);
+			assert.match(fixture.captureCharFrame(), /回到底部/u);
+			await fixture.mockMouse.click(review.x + 1, review.y);
+			await fixture.flush();
+			assert.equal(editor.focused, false);
+			app.update({ messages: [question, { ...job, status: "失败", exitCode: 1 }, answer] });
+			app.update({ approval: approval("wait") });
+			await fixture.flush();
+			assert.match(fixture.captureCharFrame(), /外部\.txt/u);
+			assert.match(fixture.captureCharFrame(), /› 3\. No/u);
+			fixture.mockInput.pressEnter();
+			await fixture.flush();
+			assert.deepEqual(app.decisions, [{ id: "wait", decision: "deny" }]);
+			assert.match(fixture.captureCharFrame(), /审阅/u);
+			fixture.mockInput.pressEscape();
+			await fixture.flush();
+			for (const [cols, rows] of [[120, 32], [80, 23], [43, 14], [120, 32]] as const) {
+				fixture.resize(cols, rows);
+				await fixture.flush();
+				assert.equal(editor.cursorOffset, cursor);
+				assert.equal(editor.plainText, draft);
+				assert.equal(editor.focused, true);
+			}
+
+			assert.match(fixture.captureCharFrame(), /运行 J1 · 失败/u);
+			fixture.mockInput.pressEscape();
+			await fixture.mockInput.pasteBracketedText("原位");
+			assert.equal(editor.plainText, "复原位" + draft.slice(1));
+			assert.equal(app.cancellations, 0);
+			assert.deepEqual(app.reruns, []);
+			assert.deepEqual(app.submissions, []);
+		} finally {
+			dispose();
+			await fixture.dispose();
+		}
 	}
 }
 
@@ -633,8 +904,10 @@ async function inspectInlinePatch(): Promise<void> {
 	try {
 		await fixture.flush();
 		const collapsed: string = fixture.captureCharFrame();
-		assert.match(collapsed, /applyPatch · 部分完成 · 修改 中文 文件\.ts \+1 -1 · 冲突 other\.ts/u);
-		assert.doesNotMatch(collapsed, /before|after|请求中未生效的内容/u);
+		assert.match(collapsed, /补丁 · 部分完成 · 冲突 other\.ts · 内容发生变化/u);
+		assert.match(collapsed, /修改 中文 文件\.ts \+1 -1/u);
+		assert.match(collapsed, /2 +│ -before[\s\S]*2 │ \+after/u);
+		assert.doesNotMatch(collapsed, /@@|上下文|请求中未生效的内容/u);
 		fixture.mockInput.pressEnter({ meta: true });
 		await fixture.flush();
 		const expanded: string = fixture.captureCharFrame();
@@ -650,8 +923,8 @@ async function inspectInlinePatch(): Promise<void> {
 		let removed: boolean = false;
 		for (const line of fixture.captureSpans().lines) {
 			for (const span of line.spans) {
-				added ||= span.text.includes("+after") && span.fg.equals(theme.addition);
-				removed ||= span.text.includes("-before") && span.fg.equals(theme.error);
+				added ||= span.text.includes("after") && span.bg.equals(theme.diff.add.background);
+				removed ||= span.text.includes("before") && span.bg.equals(theme.diff.delete.background);
 			}
 		}
 
@@ -685,8 +958,8 @@ async function inspectToolGroups(): Promise<void> {
 			streamingText: "",
 		});
 		await fixture.renderOnce();
-		assert.match(fixture.captureCharFrame(), /readFile · 已完成/u);
-		assert.match(fixture.captureCharFrame(), /searchFiles · 执行中/u);
+		assert.match(fixture.captureCharFrame(), /读取 file-1 · 已完成/u);
+		assert.match(fixture.captureCharFrame(), /搜索 · 执行中/u);
 		assert.doesNotMatch(fixture.captureCharFrame(), /项只读操作/u);
 
 		app.update({ messages: [
@@ -699,9 +972,9 @@ async function inspectToolGroups(): Promise<void> {
 		const collapsed: string = fixture.captureCharFrame();
 		assert.match(collapsed, /2 项只读操作 · file-1、file-2/u);
 		assert.doesNotMatch(collapsed, /readFile|searchFiles/u);
-		assert.match(collapsed, /applyPatch · 部分完成/u);
-		assert.match(collapsed, /execCommand · 失败 \(退出码 7\)/u);
-		assert.match(collapsed, /runCode · 待核实/u);
+		assert.match(collapsed, /补丁 · 部分完成/u);
+		assert.match(collapsed, /运行 · 失败 \(退出码 7\)/u);
+		assert.match(collapsed, /执行代码 · 待核实/u);
 
 		for (let index: number = 0; index < 3; index++) {
 			fixture.mockInput.pressArrow("up", { meta: true });
@@ -709,29 +982,30 @@ async function inspectToolGroups(): Promise<void> {
 
 		fixture.mockInput.pressEnter({ meta: true });
 		await fixture.renderOnce();
-		assert.match(fixture.captureCharFrame(), /readFile · 已完成/u);
-		assert.match(fixture.captureCharFrame(), /searchFiles · 已完成/u);
+		assert.match(fixture.captureCharFrame(), /读取 file-1 · 已完成/u);
+		assert.match(fixture.captureCharFrame(), /搜索 file-2 · 已完成/u);
 		assert.doesNotMatch(fixture.captureCharFrame(), /只读工具输出/u);
 		fixture.mockInput.pressArrow("down", { meta: true });
 		fixture.mockInput.pressEnter({ meta: true });
 		await fixture.renderOnce();
 		const details: string = fixture.captureCharFrame();
-		assert.match(details, /↳ readFile · 已完成/u);
+		assert.match(details, /↳ 读取 file-1 · 已完成/u);
+		assert.match(details, /readFile/u);
 		assert.match(details, /只读工具输出/u);
 		fixture.mockInput.pressEscape();
 		fixture.mockInput.pressEscape();
 		await fixture.renderOnce();
-		assert.doesNotMatch(fixture.captureCharFrame(), /readFile|只读工具输出/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /读取 file-1|readFile|只读工具输出/u);
 
 		fixture.mockInput.pressArrow("down", { meta: true });
 		fixture.mockInput.pressEnter({ meta: true });
 		await fixture.renderOnce();
-		assert.match(fixture.captureCharFrame(), /↳ applyPatch/u);
+		assert.match(fixture.captureCharFrame(), /↳ 补丁/u);
 		fixture.mockInput.pressArrow("down", { meta: true });
 		app.update({ streamingText: "" });
 		fixture.mockInput.pressEscape();
 		await fixture.renderOnce();
-		assert.doesNotMatch(fixture.captureCharFrame(), /↳ applyPatch/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /↳ 补丁/u);
 		assert.equal(app.cancellations, 0);
 		fixture.mockInput.pressKey("o", { ctrl: true });
 		await fixture.flush();
@@ -790,7 +1064,7 @@ async function followNewMessages(): Promise<void> {
 		await fixture.renderOnce();
 		const latest: string = fixture.captureCharFrame();
 		assert.match(latest, /最新的模型输出/u);
-		assert.match(latest, /失败 \(退出码 7\) · verify/u);
+		assert.match(latest, /运行 verify · 失败 \(退出码 7\)/u);
 		assert.doesNotMatch(latest, /回到底部/u);
 	} finally {
 		dispose();
@@ -820,7 +1094,7 @@ async function pickSession(): Promise<void> {
 		assert.match(opened, /· main/u);
 		assert.match(opened, /· preview/u);
 		assert.match(opened, /40000000-0000-4000-8000-000000000002/u);
-		assert.match(opened, /Ask nca/u);
+		assert.doesNotMatch(opened, /Ask nca/u);
 		assert.match(opened, /Enter 恢复/u);
 		await fixture.mockInput.pasteBracketedText("不应粘贴到输入区");
 		fixture.mockInput.pressArrow("down");
@@ -1011,7 +1285,7 @@ async function checkRailSizes(): Promise<void> {
 				const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
 				const welcome: Renderable | undefined = fixture.renderer.root.findDescendantById("welcome");
 				assert.ok(rail !== undefined && editor instanceof TextareaRenderable && welcome !== undefined);
-				assert.equal(rail.width, Math.min(width - 4, 96));
+				assert.equal(rail.width, Math.min(width - 4, 144));
 				assert.equal(welcome.x, rail.x);
 				assert.equal(editor.x, rail.x + 2);
 				assert.ok(welcome.y <= 1 && editor.y < height && editor.focused);
@@ -1084,7 +1358,8 @@ async function refreshReviewEvidence(): Promise<void> {
 		fixture.mockInput.pressArrow("right");
 		await fixture.flush();
 		const rerun: string = fixture.captureCharFrame();
-		assert.match(rerun, /命令 · 上次运行 · 重跑 · 通过 · 退出码 0/u);
+		assert.match(rerun, /命令 · 上次运行 · 重跑 · 退出 0/u);
+		assert.doesNotMatch(rerun, /重跑 · 通过/u);
 		assert.match(rerun, /操作 #rerun-id/u);
 		assert.match(rerun, /独立重跑日志/u);
 		assert.doesNotMatch(rerun, /R 重跑验证/u);
@@ -1168,6 +1443,10 @@ async function reviewAndRerun(): Promise<void> {
 		editor.gotoBufferHome();
 		editor.moveCursorRight();
 		const cursor: number = editor.cursorOffset;
+		await fixture.mockMouse.drag(link.x + 1, link.y, link.x - 4, link.y);
+		await fixture.flush();
+		assert.doesNotMatch(fixture.captureCharFrame(), /审阅 +改动 +\[验证\]/u);
+		assert.equal(editor.cursorOffset, cursor);
 		await fixture.mockMouse.click(link.x + 1, link.y);
 		await fixture.flush();
 		assert.match(fixture.captureCharFrame(), /审阅 +改动 +\[验证\]/u);
@@ -1599,9 +1878,13 @@ void test("OpenTUI Plan 卡只确认已显示的选项，自由回答不覆盖�
 void test("OpenTUI @ 文件选择在 Unicode 光标插入引用并保留过期草稿", selectFileReference);
 void test("OpenTUI 首页提供命令与快捷键帮助，窄屏审批返回后保留草稿", startAndHelp);
 void test("OpenTUI 在亮色窄屏显示欢迎页，操作入口可点击并随新会话恢复", welcomeActions);
+void test("OpenTUI 四种窗口和六组色板显示同一份 Markdown、行内差异和审阅入口", visualMatrix);
 void test("OpenTUI 审批独占输入并绑定已渲染的请求编号", approvalKeys);
 void test("OpenTUI 保留 Unicode 草稿，Esc 依次收起菜单和工具详情再取消轮次", composeAndInspect);
 void test("OpenTUI PTY 切换、resize、审批和回收彼此隔离", switchTerminalJobs);
+void test("OpenTUI 跟随长对话末尾的 applyPatch 展开后直接可见真实 hunk", expandLatestPatch);
+void test("OpenTUI 摘要严格按 turnId 与 operationId 展示验收结果，过期后撤下通过数", verifyReviewSummary);
+void test("OpenTUI 审阅时后端结算与审批抢占，返回原工具及带引用的 Unicode 草稿", resumeDraftAfterReview);
 void test("OpenTUI 渲染流式 Markdown 段落与列表，并保留定稿代码块", renderMarkdown);
 void test("OpenTUI 折叠连续只读工具并保留 applyPatch、失败和待核实行", inspectToolGroups);
 void test("OpenTUI 行内 patch 按真实 hunk 显示增删与冲突，/review 独立展示净变化和验收项", inspectInlinePatch);

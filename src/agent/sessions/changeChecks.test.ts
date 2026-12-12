@@ -168,6 +168,15 @@ async function exerciseFlow(context: TestContext, mode: "fixed" | "persistent" |
 		const expected: RegExp = mode === "fixed" ? /test · 通过/u : mode === "empty" ? /未验证/u : /test · 失败/u;
 		assert.match(last, expected);
 		assert.match(runtime.review.checks?.join("\n") ?? "", expected);
+		const receipt: NonNullable<typeof runtime.review.checkSummaries>[number] | undefined =
+			runtime.review.checkSummaries?.[0];
+		assert.equal(receipt?.turnId, runtime.review.current.id);
+		assert.equal(receipt.state, mode === "fixed" ? "passed" : mode === "empty" ? "unverified" : "failed");
+		assert.deepEqual(receipt.tests, mode === "empty" ? undefined : { passed: mode === "fixed" ? 1 : 0, total: 1 });
+		if (mode === "empty") {
+			assert.doesNotMatch(runtime.review.checks?.join("\n") ?? "", /用例 0\/0 通过/u);
+		}
+
 		if (mode !== "empty") {
 			assert.match(bodies[2] ?? "", /新增.*标题不匹配/u);
 		}
@@ -184,10 +193,13 @@ async function exerciseFlow(context: TestContext, mode: "fixed" | "persistent" |
 		runtime = new SessionRuntime({ workspaceRoot: root, backend, journal: reopened, config });
 		await runtime.refreshChecks();
 		assert.match(runtime.review.checks?.join("\n") ?? "", /test · 通过/u);
+		assert.deepEqual(runtime.review.checkSummaries?.[0], receipt);
 		assert.equal(launches.length, 3);
 		await writeFile(target, "external\n");
 		await runtime.refreshChecks();
 		assert.match(runtime.review.checks?.join("\n") ?? "", /已过期/u);
+		assert.equal(runtime.review.checkSummaries[0].state, "stale");
+		assert.equal(runtime.review.checkSummaries[0].tests, undefined);
 		await runtime.close();
 		await writeFile(target, "fixed\n");
 		const reverted: ISessionJournal = await store.open(workspace, journal.id);

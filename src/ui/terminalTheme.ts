@@ -1,10 +1,35 @@
 // 主题规则移植自 OpenAI Codex CLI 的 style.rs、style/contrast.rs 与 color.rs，使用 OpenTUI 颜色类型
 // 上游许可、版权及源码版本见 licenses/codex
-import { type CliRenderer, RGBA, type TerminalColors, TextAttributes } from "@opentui/core";
+import { ansi256IndexToRgb, type CliRenderer, RGBA, type TerminalColors, TextAttributes } from "@opentui/core";
 
 type TRgb = readonly [number, number, number];
 type TColorLevel = "rgb" | "ansi256" | "ansi16" | "unknown";
 type TPalette = Pick<TerminalColors, "defaultBackground" | "defaultForeground">;
+
+export interface ICodeTheme {
+	/** 代码行实际铺设的底色 */
+	readonly background: RGBA;
+	/** 普通代码和标识符 */
+	readonly text: RGBA;
+	/** 定位源文件的行号 */
+	readonly lineNumber: RGBA;
+	/** 行首新增或删除标记 */
+	readonly sign: RGBA;
+	/** 语言关键字 */
+	readonly keyword: RGBA;
+	/** 字符串字面量 */
+	readonly string: RGBA;
+	/** 数值字面量 */
+	readonly number: RGBA;
+	/** 与代码区分的注释 */
+	readonly comment: RGBA;
+	/** 函数与方法 */
+	readonly method: RGBA;
+	/** 类型与类名 */
+	readonly type: RGBA;
+	/** 运算符和语法分隔符 */
+	readonly operator: RGBA;
+}
 
 export interface ITerminalTheme {
 	/** 由宿主终端拥有的画布颜色 */
@@ -19,6 +44,26 @@ export interface ITerminalTheme {
 	readonly welcomeFill: RGBA;
 	/** 编辑输入的底色 */
 	readonly composer: RGBA;
+	/** 在编辑区实际底色上可阅读的输入 */
+	readonly composerText: RGBA;
+	/** 输入获焦时行首的提示符 */
+	readonly composerMarker: RGBA;
+	/** 空稿中的输入操作提示 */
+	readonly composerHint: RGBA;
+	/** 保留失焦区域的位置 */
+	readonly quiet: RGBA;
+	/** 失焦区域内仍可辨认的文字 */
+	readonly quietText: RGBA;
+	/** Markdown 标题和表头 */
+	readonly heading: RGBA;
+	/** Markdown 粗体强调 */
+	readonly strong: RGBA;
+	/** 内联代码和路径 */
+	readonly code: RGBA;
+	/** 可定位的链接 */
+	readonly link: RGBA;
+	/** 列表标记 */
+	readonly bullet: RGBA;
 	/** 无可探测底色时的输入框分隔线 */
 	readonly composerRule: RGBA | undefined;
 	/** 已提交输入的底色 */
@@ -37,6 +82,10 @@ export interface ITerminalTheme {
 	readonly error: RGBA;
 	/** 实际差异中新增行的语义色，无颜色时仍保留文本加号 */
 	readonly addition: RGBA;
+	/** 路径和计数中的删除色，独立于失败状态 */
+	readonly deletion: RGBA;
+	/** 各行按实际色带校正后的代码和定位文字 */
+	readonly diff: Readonly<Record<"add" | "delete" | "context", ICodeTheme>>;
 }
 
 const black: TRgb = [0, 0, 0];
@@ -117,6 +166,36 @@ function readable(preferred: TRgb, bg: TRgb): RGBA {
 }
 
 /**
+ * 从固定的 256 色立方体和灰阶中找近似色，避开用户可改的前 16 项
+ * @param preferred 要保留的目标颜色
+ * @param bg 前景色实际覆盖的底色，背景自身量化时省略
+ */
+function indexed(preferred: TRgb, bg?: TRgb): RGBA {
+	let best: number = 16;
+	let nearest: number = Infinity;
+	for (let index: number = 16; index < 256; index++) {
+		const candidate: TRgb = ansi256IndexToRgb(index);
+		const distance: number = (preferred[0] - candidate[0]) ** 2 + (preferred[1] - candidate[1]) ** 2 +
+			(preferred[2] - candidate[2]) ** 2;
+		if (distance < nearest && (bg === undefined || ratio(candidate, bg) >= 4.5)) {
+			nearest = distance;
+			best = index;
+		}
+	}
+
+	return RGBA.fromIndex(best);
+}
+
+/**
+ * 读取将要提交给终端的颜色，包括量化后的色板快照
+ * @param color 终端颜色
+ */
+function rgb(color: RGBA): TRgb {
+	const [r, g, b]: ReturnType<RGBA["toInts"]> = color.toInts();
+	return [r, g, b];
+}
+
+/**
  * 将终端返回的颜色转换为 RGB 分量
  * @param color OSC 查询返回的颜色，可为空
  */
@@ -125,8 +204,32 @@ function sample(color: string | undefined): TRgb | undefined {
 		return undefined;
 	}
 
-	const [r, g, b]: ReturnType<RGBA["toInts"]> = RGBA.fromHex(color).toInts();
-	return [r, g, b];
+	return rgb(RGBA.fromHex(color));
+}
+
+type TInk = (dark: TRgb, light: TRgb, surface?: RGBA) => RGBA;
+
+/**
+ * 对同一语法角色在不同底色上重新校色，保证定位符号不会被增删色带吃掉
+ * @param background 代码行最终底色
+ * @param kind 行首符号含义
+ * @param ink 受终端颜色能力约束的前景选择器
+ */
+function codeTheme(background: RGBA, kind: "add" | "delete" | "context", ink: TInk): ICodeTheme {
+	const lineNumber: RGBA = ink([150, 159, 179], [91, 94, 112], background);
+	return {
+		background, lineNumber,
+		text: ink([205, 214, 244], [76, 79, 105], background),
+		sign: kind === "add" ? ink([80, 196, 124], [18, 113, 60], background)
+			: kind === "delete" ? ink([255, 127, 135], [181, 31, 59], background) : lineNumber,
+		keyword: ink([203, 166, 247], [136, 57, 239], background),
+		string: ink([166, 227, 161], [64, 160, 43], background),
+		number: ink([250, 179, 135], [254, 100, 11], background),
+		comment: ink([147, 153, 178], [108, 111, 133], background),
+		method: ink([137, 180, 250], [30, 102, 245], background),
+		type: ink([249, 226, 175], [223, 142, 29], background),
+		operator: ink([137, 220, 235], [4, 165, 229], background),
+	};
 }
 
 /**
@@ -136,36 +239,94 @@ function sample(color: string | undefined): TRgb | undefined {
  */
 export function terminalTheme(palette?: TPalette, level: TColorLevel = "rgb"): ITerminalTheme {
 	const background: RGBA = RGBA.defaultBackground(palette?.defaultBackground ?? undefined);
-	const text: RGBA = RGBA.defaultForeground(palette?.defaultForeground ?? undefined);
+	const hostText: RGBA = RGBA.defaultForeground(palette?.defaultForeground ?? undefined);
 	const bg: TRgb | undefined = sample(palette?.defaultBackground ?? undefined);
 	const fg: TRgb | undefined = sample(palette?.defaultForeground ?? undefined);
 	const light: boolean = bg !== undefined && isLight(bg);
 	const shade: TRgb = light ? black : white;
 	const rich: boolean = level === "rgb" || level === "ansi256";
-	const preferred: TRgb = light ? blue100 : blue200;
-	const alternate: TRgb = light ? blue200 : blue100;
-	const fill: TRgb = bg !== undefined && ratio(preferred, bg) < 1.25 && ratio(alternate, bg) > ratio(preferred, bg)
-		? alternate : preferred;
-	const hasSelection: boolean = rich && bg !== undefined;
+	const colored: boolean = rich && bg !== undefined;
+	/**
+	 * 保留已达标的宿主前景，其余前景按实际底色修正
+	 * @param preferred 首选文字颜色
+	 * @param surface 即将绘制的区域
+	 */
+	function contrast(preferred: TRgb, surface: RGBA): RGBA {
+		const base: TRgb = rgb(surface);
+		const inkColor: RGBA = readable(preferred, base);
+		// 先在原色相附近找到可读值，再量化并复查，避免低对比灰色正文偏向饱和色
+		return level === "ansi256" ? indexed(rgb(inkColor), base) : inkColor;
+	}
+
+	/**
+	 * 按终端能力生成背景色，低色模式按原终端底色绘制
+	 * @param value 目标底色
+	 */
+	function fill(value: TRgb): RGBA {
+		return !colored ? background : level === "ansi256" ? indexed(value) : RGBA.fromInts(...value);
+	}
+
+	/**
+	 * 只在可校准的背景上设置语义色
+	 * @param dark 深色画布首选色
+	 * @param pale 浅色画布首选色
+	 * @param surface 本次文字在终端覆盖的颜色
+	 */
+	function ink(dark: TRgb, pale: TRgb, surface: RGBA = background): RGBA {
+		return colored ? contrast(light ? pale : dark, surface) : hostText;
+	}
+
+	/**
+	 * 对编辑区与提问色块单独检查宿主文字，保留默认前景意图
+	 * @param surface 最终背景
+	 */
+	function body(surface: RGBA): RGBA {
+		if (!colored || (fg !== undefined && ratio(fg, rgb(surface)) >= 4.5)) {
+			return hostText;
+		}
+
+		return contrast(fg ?? shade, surface);
+	}
+
+	const canvas: TRgb = bg ?? black;
+	const preferred: RGBA = fill(light ? blue100 : blue200);
+	const alternate: RGBA = fill(light ? blue200 : blue100);
+	const selection: RGBA = ratio(rgb(preferred), canvas) < 1.25 &&
+		ratio(rgb(alternate), canvas) > ratio(rgb(preferred), canvas) ? alternate : preferred;
+	const composer: RGBA = fill(blend(shade, canvas, light ? 0.04 : 0.12));
+	const prompt: RGBA = !rich || bg !== undefined ? fill(blend(shade, canvas, light ? 0.02 : 0.16))
+		: level === "ansi256" ? RGBA.fromIndex(238) : RGBA.fromInts(68, 68, 68);
+	const quiet: RGBA = fill(blend(rgb(composer), canvas, 0.4));
+	const text: RGBA = body(background);
 	return {
-		background, text,
-		muted: bg !== undefined && fg !== undefined && rich ? readable(blend(fg, bg, 0.6), bg) : text,
-		accent: !rich ? text : bg === undefined ? RGBA.fromInts(...blue200)
-			: readable(light ? [28, 100, 200] : blue200, bg),
-		welcomeFill: rich ? RGBA.fromInts(...welcomeBlue) : text,
-		composer: bg === undefined || !rich ? background : RGBA.fromInts(...blend(shade, bg, light ? 0.04 : 0.12)),
-		composerRule: bg === undefined && rich ? RGBA.fromInts(128, 128, 128) : undefined,
-		prompt: !rich ? background : bg !== undefined ? RGBA.fromInts(...blend(shade, bg, light ? 0.02 : 0.16))
-			: level === "ansi256" ? RGBA.fromIndex(238) : RGBA.fromInts(68, 68, 68),
-		promptText: !rich || bg !== undefined ? text
+		background, text, composer, prompt, quiet, selection,
+		muted: colored && fg !== undefined ? contrast(blend(fg, canvas, 0.6), background) : text,
+		accent: ink(blue200, [28, 100, 200]),
+		welcomeFill: ink(welcomeBlue, welcomeBlue),
+		composerText: body(composer),
+		composerMarker: ink([203, 166, 247], [136, 57, 239], composer),
+		composerHint: ink([152, 152, 152], [96, 96, 96], composer),
+		quietText: ink([138, 138, 138], [102, 102, 102], quiet),
+		composerRule: bg === undefined && rich ? level === "ansi256" ? RGBA.fromIndex(244)
+			: RGBA.fromInts(128, 128, 128) : undefined,
+		promptText: !rich || bg !== undefined ? body(prompt)
 			: level === "ansi256" ? RGBA.fromIndex(255) : RGBA.fromInts(238, 238, 238),
-		shortcuts: bg === undefined || !rich ? background : RGBA.fromInts(...blend(shade, bg, 0.052)),
-		selection: hasSelection ? RGBA.fromInts(...fill) : background,
-		selectionText: hasSelection ? readable([0, 0, 46], fill) : text,
-		selectionAttributes: TextAttributes.BOLD | (hasSelection ? 0 : TextAttributes.INVERSE),
-		error: level === "unknown" ? text : RGBA.fromIndex(1),
-		addition: level === "unknown" ? text : !rich || bg === undefined ? RGBA.fromIndex(2)
-			: readable(light ? [18, 113, 60] : [80, 196, 124], bg),
+		shortcuts: fill(blend(shade, canvas, 0.052)),
+		selectionText: colored ? contrast([0, 0, 46], selection) : text,
+		selectionAttributes: TextAttributes.BOLD | (colored ? 0 : TextAttributes.INVERSE),
+		error: ink([255, 122, 90], [168, 38, 3]),
+		addition: ink([80, 196, 124], [18, 113, 60]),
+		deletion: ink([255, 127, 135], [181, 31, 59]),
+		heading: ink([249, 226, 175], [166, 97, 0]),
+		strong: ink([243, 139, 168], [210, 15, 57]),
+		code: ink([166, 227, 161], [42, 122, 36]),
+		link: ink([137, 180, 250], [30, 102, 245]),
+		bullet: ink([148, 226, 213], [23, 122, 118]),
+		diff: {
+			add: codeTheme(fill(light ? [218, 251, 225] : [33, 58, 43]), "add", ink),
+			delete: codeTheme(fill(light ? [255, 235, 233] : [74, 34, 29]), "delete", ink),
+			context: codeTheme(background, "context", ink),
+		},
 	};
 }
 

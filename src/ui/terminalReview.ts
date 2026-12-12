@@ -1,10 +1,11 @@
 import { relative, sep } from "node:path";
 
 import {
-	BoxRenderable, measureEditText, type MouseEvent, type RenderContext, ScrollBoxRenderable,
-	TextareaRenderable, TextRenderable,
+	BoxRenderable, fg, type MouseEvent, type RenderContext, ScrollBoxRenderable,
+	TextareaRenderable, type TextChunk, TextRenderable,
 } from "@opentui/core";
 
+import type { ICheckSummary } from "../agent/sessions/checkLedger.js";
 import type {
 	IReviewTurn, ISessionReview, IVerificationEvidence, TVerificationStatus,
 } from "../agent/sessions/review.js";
@@ -12,8 +13,10 @@ import {
 	type IWorktreeChange, type IWorktreeDiffLine, type IWorktreeDiffSection, type IWorktreeReview,
 	readWorktreeDiff, readWorktreeReview,
 } from "../agent/sessions/worktreeReview.js";
+import { terminalClick } from "./terminalClick.js";
+import { diffDigits, diffRows, worktreeLine } from "./terminalDiff.js";
+import { safeTerminalText } from "./terminalText.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
-import { safeTerminalText } from "./terminalTranscript.js";
 
 export type TReviewView = "changes" | "verification";
 type TReviewScope = "changes" | "current" | "previous";
@@ -65,8 +68,8 @@ interface IVerificationRow {
 }
 
 interface IDiffRow {
-	/** 包含行号和符号的终端文字 */
-	readonly text: string;
+	/** 按终端显示宽度拆分的代码和行号，独立于定位标记 */
+	readonly chunks: TextChunk[];
 	/** Diff 颜色及批注引用所用的原始行 */
 	readonly line?: IWorktreeDiffLine;
 	/** 该行所属的 Git 比较分段 */
@@ -107,7 +110,7 @@ interface IKeyBinding {
 }
 
 const statusTitle: Readonly<Record<TVerificationStatus, string>> = {
-	running: "运行中", passed: "通过", failed: "失败", spawn_failed: "启动失败", timed_out: "超时",
+	running: "运行中", passed: "已结束", failed: "失败", spawn_failed: "启动失败", timed_out: "超时",
 	cancelled: "已取消", stopped: "已停止", denied: "未授权", unavailable: "不可用", unverified: "待核实",
 };
 const sectionTitle: Readonly<Record<IWorktreeDiffSection["kind"], string>> = {
@@ -137,7 +140,9 @@ function verificationTitle(evidence: IVerificationEvidence): string {
 	const previous: string = evidence.previousRun ? "上次运行 · " : "";
 	const attempt: string = evidence.attempt === true ? "重跑 · " : "";
 	const exit: string = evidence.exitCode === undefined ? "" : ` · 退出码 ${String(evidence.exitCode)}`;
-	return `命令 · ${previous}${attempt}${statusTitle[evidence.status]}${exit} · ${singleLine(evidence.label)}`;
+	const result: string = evidence.status === "passed" && evidence.exitCode === 0 ? "退出 0" :
+		statusTitle[evidence.status] + exit;
+	return `命令 · ${previous}${attempt}${result} · ${singleLine(evidence.label)}`;
 }
 
 /**
@@ -210,14 +215,31 @@ function turnOverview(turn: IReviewTurn | undefined, checks: readonly string[]):
 	].join("\n");
 }
 
+interface IReviewSummary {
+	/** 常驻的一行轮次状态 */
+	readonly title: string;
+	/** 仅需额外关注时展示，不挤掉入口 */
+	readonly alert: string;
+}
+
+const checkLabels: Record<ICheckSummary["state"], string> = {
+	stale: "已过期", blocked: "验收受阻", failed: "验收失败", passed: "验收通过", unverified: "未验证", running: "验收中",
+};
+
 /**
  * 生成对话中的恢复、结束及预算摘要
  * @param turn 当前或已恢复的轮次
  * @param restored 是否来自本次启动时恢复的记录
+ * @param checks 从实际验收收据取得的最新结果
+ * @param compact 狭窄窗口优先露出结论
  */
-export function reviewSummaryText(turn: IReviewTurn, restored: boolean): string {
+export function reviewSummary(
+	turn: IReviewTurn, restored: boolean, checks: readonly ICheckSummary[], compact: boolean,
+): IReviewSummary {
 	let latest: IVerificationEvidence | undefined;
+	const operations: Set<string> = new Set();
 	for (const item of turn.verifications) {
+		operations.add(JSON.stringify([item.turnId, item.operationId]));
 		if (item.endedAt !== undefined && (latest?.endedAt === undefined || item.endedAt >= latest.endedAt)) {
 			latest = item;
 		}
@@ -227,15 +249,68 @@ export function reviewSummaryText(turn: IReviewTurn, restored: boolean): string 
 		: turn.status === "completed" ? "本轮结束" : turn.status === "cancelled" ? "本轮已取消" : "本轮停止";
 	const reason: string = turn.budgetReason === "request_limit" ? "已达到 30 次模型请求上限"
 		: turn.budgetReason === "activity_limit" ? "已达到 15 分钟活动时间上限" : "";
-	const evidence: string = latest === undefined ? "暂无已结算命令" : verificationTitle(latest);
-	const pending: string = `待核实 ${String(turn.uncertain.length)}`;
-	const heading: string = reason === "" ? status : `${status} · ${reason}`;
-	const changes: string[] = [];
-	for (const change of turn.changes.slice(0, 2)) {
-		changes.push(`${changeLabels[change.state]} ${singleLine(change.path)}`);
+	const alerts: string[] = [];
+	const paths: Set<string> = new Set();
+	let conflict: IReviewTurn["changes"][number] | undefined;
+	for (const change of turn.changes) {
+		if (change.state === "applied") {
+			paths.add(change.path);
+		} else if (conflict === undefined || (conflict.state !== "conflict" && change.state === "conflict")) {
+			conflict = change;
+		}
 	}
 
-	return [heading, `${pending} · ${evidence}`, ...(changes.length === 0 ? [] : [changes.join(" · ")])].join("\n");
+	const states: Map<ICheckSummary["state"], ICheckSummary> = new Map();
+	let tested: ICheckSummary["tests"];
+	for (const check of checks) {
+		if (check.turnId !== turn.id && !operations.has(JSON.stringify([check.turnId, check.operationId]))) {
+			continue;
+		}
+
+		// 只取最需关注的状态，同一状态下以最近检查为准，避免拼接不同命令的计数
+		if (!states.has(check.state)) {
+			states.set(check.state, check);
+		}
+	}
+
+	let result: string = latest?.exitCode === 0 && latest.status === "passed" ? "退出 0" : "未验收";
+	if (states.size > 0) {
+		for (const key of ["stale", "failed", "blocked", "unverified", "running", "passed"] as const) {
+			if (states.has(key)) {
+				result = checkLabels[key];
+				tested = states.get(key)?.tests;
+				if (key === "stale") {
+					alerts.push("已过期 · /review 核对后复验");
+					tested = undefined;
+				} else if (key !== "passed") {
+					alerts.push(`${result} · /review 查看原因`);
+				}
+
+				break;
+			}
+		}
+	} else if (latest !== undefined && latest.status !== "passed") {
+		result = statusTitle[latest.status];
+		alerts.push(verificationTitle(latest));
+	}
+
+	if (turn.uncertain.length > 0) {
+		alerts.push(`待核实 ${String(turn.uncertain.length)} · /review`);
+	}
+
+	if (conflict !== undefined) {
+		alerts.push(`${changeLabels[conflict.state]} ${singleLine(conflict.path)}`);
+	}
+
+	if (reason !== "") {
+		alerts.unshift(`${status} · ${reason}`);
+	}
+
+	const tests: string = tested === undefined || tested.total === 0 ? "" :
+		` · 用例 ${String(tested.passed)}/${String(tested.total)}`;
+	const write: string = paths.size === 0 ? "" : ` · 写入 ${String(paths.size)}`;
+	const heading: string = compact && status === "本轮结束" ? "结束" : status;
+	return { title: `${heading} · ${result}${tests}${write}`, alert: alerts.join(" · ") };
 }
 
 /**
@@ -362,7 +437,7 @@ export class TerminalReview {
 		});
 		this.commentTitle = new TextRenderable(context, { height: 1, flexShrink: 0, truncate: true, fg: theme.accent });
 		this.commentEditor = new TextareaRenderable(context, {
-			id: "review-comment", height: 2, width: "100%", wrapMode: "word", textColor: theme.text,
+			id: "review-comment", height: 2, width: "100%", wrapMode: "word", textColor: theme.composerText,
 			backgroundColor: theme.composer, focusedBackgroundColor: theme.composer,
 		});
 		this.commentBox.add(this.commentTitle);
@@ -586,8 +661,23 @@ export class TerminalReview {
 		view: BoxRenderable, rows: TextRenderable[], count: number, select: (slot: number, event: MouseEvent) => void,
 	): void {
 		for (let index: number = rows.length; index < count; index++) {
+			/** 在鼠标按下与松开之间复核滚动窗口中的原对象 */
+			const identity: () => unknown = (): unknown => {
+				if (!this.view.visible || this.editing || this.pending !== undefined) {
+					return undefined;
+				}
+
+				if (view === this.patchView) {
+					return this.diffRows[this.previewOffset + index];
+				}
+
+				const position: number = this.listOffset + index;
+				return this.scope === "changes" ? this.worktree?.changes[position] : this.rows[position];
+			};
+
 			const text: TextRenderable = new TextRenderable(view.ctx, {
-				height: 1, width: "100%", flexShrink: 0, truncate: true, onMouseDown: select.bind(undefined, index),
+				height: 1, width: "100%", flexShrink: 0, truncate: true,
+				onMouse: terminalClick(select.bind(undefined, index), identity),
 			});
 			rows.push(text);
 			view.add(text);
@@ -866,20 +956,20 @@ export class TerminalReview {
 		const rows: IDiffRow[] = [];
 		for (const section of this.sections) {
 			const status: string = sectionStatus[section.status];
-			rows.push({ text: `── ${sectionTitle[section.kind]}${status === "" ? "" : ` · ${status}`}` });
-			let digits: number = 1;
-			for (const line of section.lines) {
-				digits = Math.max(digits, String(Math.max(line.oldLine ?? 0, line.newLine ?? 0)).length);
-			}
+			const label: string = `── ${sectionTitle[section.kind]}${status === "" ? "" : ` · ${status}`}`;
+			rows.push({ chunks: [fg(this.theme.muted)(label)] });
+			const digits: number = diffDigits(section.lines);
 
 			for (const line of section.lines) {
 				if (line.kind === "header" && /^(?:diff --git |index |--- |\+\+\+ )/u.test(line.text)) {
 					continue;
 				}
 
-				const prefix: string = line.oldLine === undefined && line.newLine === undefined ? "" :
-					`${String(line.oldLine ?? "").padStart(digits)} ${String(line.newLine ?? "").padStart(digits)} │ `;
-				this.wrapDiffRow(rows, prefix, line, section.kind);
+				const path: string = this.change?.path ?? "";
+				const width: number = this.previewWidth - 2;
+				for (const chunks of diffRows(line, digits, path, width, this.view.ctx.widthMethod, this.theme)) {
+					rows.push({ chunks, line, section: section.kind });
+				}
 			}
 		}
 
@@ -894,42 +984,6 @@ export class TerminalReview {
 		}
 
 		position.line = Math.min(position.line, Math.max(0, rows.length - 1));
-	}
-
-	/**
-	 * 通过终端列宽测量换行，同时避免拆开 Unicode 码点
-	 * @param rows 接收渲染行的列表
-	 * @param prefix 行号列或空前缀
-	 * @param line 后端解析出的逻辑行
-	 * @param section 逻辑行所属的比较分段
-	 */
-	private wrapDiffRow(rows: IDiffRow[], prefix: string, line: IWorktreeDiffLine, section: IDiffRow["section"]): void {
-		const widthMethod: RenderContext["widthMethod"] = this.view.ctx.widthMethod;
-		const text: string = safeTerminalText(line.text).replace(/\t/gu, "    ");
-		const capacity: number = Math.max(1, this.previewWidth - prefix.length - 2);
-		const details: Omit<IDiffRow, "text"> = { line, ...(section === undefined ? {} : { section }) };
-		if (measureEditText(text, { widthMethod }) <= capacity) {
-			rows.push({ text: prefix + text, ...details });
-			return;
-		}
-
-		let part: string = "";
-		let columns: number = 0;
-		let continuation: boolean = false;
-		for (const character of text) {
-			const width: number = measureEditText(character, { widthMethod });
-			if (part !== "" && columns + width > capacity) {
-				rows.push({ text: (continuation ? " ".repeat(prefix.length) : prefix) + part, ...details });
-				part = "";
-				columns = 0;
-				continuation = true;
-			}
-
-			part += character;
-			columns += width;
-		}
-
-		rows.push({ text: (continuation ? " ".repeat(prefix.length) : prefix) + part, ...details });
 	}
 
 	/** 根据当前选项绘制标题、列表、预览和按键栏 */
@@ -991,7 +1045,8 @@ export class TerminalReview {
 	private drawDiff(): void {
 		const change: IWorktreeChange | undefined = this.change;
 		const workspace: IWorktreeReview | undefined = this.worktree;
-		const contents: readonly IDiffRow[] = this.diffRows.length === 0 ? [{ text: this.diffNotice() }] : this.diffRows;
+		const contents: readonly IDiffRow[] = this.diffRows.length === 0
+			? [{ chunks: [fg(this.theme.text)(singleLine(this.diffNotice()))] }] : this.diffRows;
 		const count: string = `文件 ${String(this.position.index + 1)}/${String(workspace?.changes.length ?? 0)}`;
 		const position: string = this.diffRows.length === 0 ? "" :
 			` · 行 ${String(this.position.line + 1)}/${String(this.diffRows.length)}`;
@@ -1006,12 +1061,9 @@ export class TerminalReview {
 			item.visible = slot < capacity && row !== undefined;
 			if (item.visible && row !== undefined) {
 				const selected: boolean = this.diffRows.length > 0 && index === this.position.line;
-				item.fg = selected ? this.theme.selectionText : row.line?.kind === "deletion" ? this.theme.error :
-					row.line?.kind === "addition" ? this.theme.addition : this.theme.text;
-				item.bg = selected ? this.theme.selection : this.theme.background;
 				const anchor: ICommentAnchor | undefined = this.comments.size === 0 ? undefined : this.anchorFor(row);
 				const marked: boolean = anchor !== undefined && this.comments.has(JSON.stringify(anchor));
-				item.content = `${selected ? "›" : " "}${marked ? "•" : " "}${singleLine(row.text)}`;
+				item.content = worktreeLine(row.chunks, selected, marked, this.theme);
 			}
 		}
 	}

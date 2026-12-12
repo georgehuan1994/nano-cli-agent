@@ -560,6 +560,7 @@ export class TerminalController {
 	 */
 	public async unarchiveSession(id: string): Promise<void> {
 		const store: SessionStore | undefined = this.#store;
+		const picker: readonly ISessionSummary[] | undefined = this.#sessionPicker;
 		/**
 		 * 验证当前选择器确实包含用户选中的归档记录
 		 * @param entry 列表中可操作的会话摘要
@@ -569,7 +570,7 @@ export class TerminalController {
 		}
 
 		if (store === undefined || this.#transition !== undefined || this.#isExiting() ||
-			this.#sessionPicker?.some(isSelectedArchive) !== true) {
+			picker?.some(isSelectedArchive) !== true) {
 			return;
 		}
 
@@ -585,7 +586,9 @@ export class TerminalController {
 				}
 			}
 
-			await this.#openPicker();
+			if (picker === this.#sessionPicker) {
+				await this.#openPicker();
+			}
 		} catch (error) {
 			this.#reportSessionError(error);
 		}
@@ -645,6 +648,7 @@ export class TerminalController {
 	#choiceView(): ITerminalChoice | undefined {
 		const choice: ILocalChoice | undefined = this.#choice;
 		return choice === undefined ? undefined : { id: choice.id, title: choice.title, options: choice.options,
+			...(choice.projectRoot === undefined ? {} : { projectRoot: choice.projectRoot }),
 			...(choice.text === undefined ? {} : { text: choice.text }),
 			...(choice.menu === undefined ? {} : { menu: choice.menu }),
 			...(choice.freeTextIndex === undefined ? {} : { freeTextIndex: choice.freeTextIndex }),
@@ -1699,6 +1703,7 @@ export class TerminalController {
 
 		this.#choice = {
 			id: `local-${String(this.#nextChoice++)}`, title: "最近项目",
+			projectRoot: this.#workspaceRoot,
 			options: projects.map(projectPath), pick: pick.bind(this),
 		};
 		this.#notify();
@@ -1743,6 +1748,10 @@ export class TerminalController {
 
 		const profiles: ModelProfiles | undefined = await this.#loadProfiles?.(workspace.executionRoot);
 		const sessions: readonly ISessionSummary[] | undefined = await this.#store?.list(workspace);
+		if (sessions === undefined || sessions.length === 0) {
+			throw new Error("项目已无可用会话，请刷新最近项目。");
+		}
+
 		await this.#runtime.close();
 		if (this.#isExiting()) {
 			return;
@@ -1882,9 +1891,12 @@ export class TerminalController {
 			return;
 		}
 
+		const runtime: SessionRuntime = this.#runtime;
+		const picker: readonly ISessionSummary[] | undefined = this.#sessionPicker;
 		const workspace: ISessionWorkspace = await this.#readWorkspace();
 		const sessions: readonly ISessionSummary[] = await this.#store.list(workspace);
-		if (!this.#exitRequested) {
+		// 用户可能在刷新归档视图时已关闭面板或切换工作区
+		if (!this.#exitRequested && this.#runtime === runtime && picker === this.#sessionPicker) {
 			this.#sessionNotice = undefined;
 			this.#sessionPicker = sessions;
 			this.#notify();

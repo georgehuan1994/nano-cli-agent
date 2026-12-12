@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="694" viewBox="0 0 1200 694" role="img" aria-labelledby="title description">
+  <title id="title">Codex CLI 的焦点与代码差异用色</title>
+  <desc id="description">同一会话保持选中。焦点从对话移到项目列表后，选中行变蓝，输入区静默。下图展示差异行底色、增删标记和语法前景如何独立表达信息。示意文字为合成内容。</desc>
+  <style>
+    text {font-family:"Segoe UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-size:19px;fill:#ccc}
+    .label {font-size:17px;fill:#a6adbb}
+    .heading {font-size:24px;font-weight:650;fill:#f5f5f5}
+    .term text,.code {font-family:Consolas,"Cascadia Mono","Microsoft YaHei",monospace;font-size:18px}
+    .term .muted {fill:#8a8a8a}
+    .term .selected {fill:#00002e;font-weight:700}
+    .term .quiet {fill:#666}
+    .term .blue {fill:#63a8f8}
+    .term .source {fill:#cdd6f4;font-size:21px}
+    .rule {stroke:#494949;stroke-width:1}
+  </style>
+  <rect width="1200" height="694" rx="12" fill="#16171a"/>
+  <text x="32" y="43" class="heading">01　焦点在对话</text>
+  <text x="610" y="43" class="heading">02　焦点移到项目列表</text>
+  <g class="term">
+    <rect x="32" y="67" width="556" height="218" rx="5" fill="#0c0c0c"/>
+    <rect x="610" y="67" width="558" height="218" rx="5" fill="#0c0c0c"/>
+    <path d="M244 83V269 M822 83V269" class="rule"/>
+    <text x="48" y="103">Command Center</text>
+    <text x="626" y="103">Command Center</text>
+    <rect x="46" y="121" width="184" height="55" fill="#171717"/>
+    <rect x="624" y="121" width="184" height="55" fill="#63a8f8"/>
+    <text class="muted" x="54" y="143">› ○ 标题筛选</text>
+    <text class="muted" x="94" y="166">Ready · main</text>
+    <text class="selected" x="632" y="143">› ○ 标题筛选</text>
+    <text class="selected" x="672" y="166">Ready · main</text>
+    <text x="54" y="204" style="fill:#89dceb">　○ 文件预览</text>
+    <text x="632" y="204" style="fill:#89dceb">　○ 文件预览</text>
+    <text x="48" y="265">ctrl+x a <tspan class="muted">切换</tspan></text>
+    <text x="626" y="265">↑↓ <tspan class="muted">移动</tspan>　esc <tspan class="muted">返回</tspan></text>
+    <g id="body">
+      <rect x="260" y="84" width="312" height="39" fill="#323232"/>
+      <text x="268" y="110">› 检查标题筛选</text>
+      <text x="268" y="155">• <tspan fill="#f38ba8" font-weight="bold">通过</tspan>　<tspan fill="#a6e3a1">picker.test.ts</tspan></text>
+    </g>
+    <use href="#body" x="578"/>
+    <rect x="260" y="184" width="312" height="52" fill="#292929"/>
+    <text x="267" y="215" style="fill:#cba6f7">» <tspan class="quiet">Ask Codex…</tspan></text>
+    <text x="268" y="263" style="fill:#f6e2b7">Model <tspan class="muted">·</tspan> <tspan fill="#abdfa7">~/demo</tspan> <tspan class="muted">·</tspan> <tspan fill="#89dceb">筛选</tspan></text>
+    <rect x="838" y="184" width="312" height="52" fill="#171717"/>
+    <text x="845" y="215" class="muted">»</text>
+    <text x="846" y="263" class="quiet">Model · ~/demo · 筛选</text>
+  </g>
+  <text x="32" y="318" class="label">保留当前会话的位置。输入区和页脚告诉你可以继续输入。</text>
+  <text x="610" y="318" class="label">只有键盘归属发生变化。右侧内容、已选会话都不变。</text>
+  <path d="M32 346H1168" class="rule"/>
+  <text x="32" y="389" class="heading">03　同一行有三层信息</text>
+  <text x="1168" y="387" text-anchor="end" class="label">原图采色 · 合成代码示例</text>
+  <g class="term">
+    <rect x="32" y="412" width="1136" height="165" rx="5" fill="#0c0c0c"/>
+    <text x="52" y="444">• Edited  src/picker.ts  (<tspan fill="#13a10e">+1</tspan> <tspan fill="#c50f1f">−1</tspan>)</text>
+    <rect x="32" y="459" width="1136" height="37" fill="#4a221d"/>
+    <rect x="32" y="496" width="1136" height="37" fill="#213a2b"/>
+    <text x="76" y="484" class="quiet">17</text>
+    <text x="76" y="522" class="quiet">17</text>
+    <text x="118" y="484" style="fill:#c50f1f">−</text>
+    <text x="118" y="522" style="fill:#13a10e">+</text>
+    <text x="166" y="484" class="source"><tspan fill="#cba6f7">return</tspan> title.<tspan fill="#89b4fa">includes</tspan>(query)</text>
+    <text x="166" y="522" class="source"><tspan fill="#cba6f7">return</tspan> title.<tspan fill="#89b4fa">toLowerCase</tspan>().<tspan fill="#89b4fa">includes</tspan>(query.<tspan fill="#89b4fa">toLowerCase</tspan>())</text>
+    <text x="76" y="561" class="muted">+ Show details</text>
+  </g>
+  <text x="32" y="620" font-weight="bold">行底色　判断变化方向</text>
+  <text x="32" y="652" class="label">深红 #4A221D　深绿 #213A2B</text>
+  <text x="413" y="620" font-weight="bold">左栏　定位与无色辨认</text>
+  <text x="413" y="652" class="label">行号跟随原文，符号保留增删含义</text>
+  <text x="811" y="620" font-weight="bold">代码前景　阅读实现</text>
+  <text x="811" y="652" class="label">紫色关键字，蓝色函数，浅色标识符</text>
+</svg>
