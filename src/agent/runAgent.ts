@@ -19,8 +19,8 @@ import { readModelStep } from "./modelStep.js";
 import type { TPlanOutcome } from "./sessions/plan.js";
 import { deepSeekReasoningOrigin, filterCompatibleMessages, tagDeepSeekReasoning } from "./system/filterMessages.js";
 import type { IProjectInstructions } from "./system/projectInstructions.js";
-import { buildInteractiveSystemPrompt } from "./system/prompt.js";
-import { toolGuidance } from "./tools/catalog.js";
+import { buildInteractiveSystemPrompt, CODE_CHANGE_PROMPT, CODE_EXPLORATION_PROMPT } from "./system/prompt.js";
+import { toolGuidance, toolOutcome } from "./tools/catalog.js";
 import { dispatchTools, modelTools } from "./tools/dispatch.js";
 import { createPlanTools, type IPlanTools } from "./tools/plan.js";
 import { createTools } from "./tools/registry.js";
@@ -47,6 +47,10 @@ interface IRunOptions {
 	requests?: ModelRequests;
 	/** 提供规划模式专用工具的真实执行根 */
 	planRoot?: string;
+	/** 仅当前已批准任务的实施轮可汇报步骤状态 */
+	progressTools?: ToolSet | undefined;
+	/** 在请求准备边界查询本会话新确认的作业结果 */
+	lateJobContext?: (() => string | undefined) | undefined;
 	/** 成功答复发布前持久化消息组和摘要，失败时不提交内存历史 */
 	beforeCommit?: (record: IHistoryCommit, result: IRunResult) => void;
 }
@@ -85,9 +89,78 @@ function systemPromptForRound(
 	tools: ToolSet, instructions: IProjectInstructions | undefined, planning: boolean,
 ): string {
 	const base: string = buildInteractiveSystemPrompt(instructions, Object.hasOwn(tools, "webSearch"));
+	const parts: string[] = [base];
+	if (Object.hasOwn(tools, "readFile")) {
+		parts.push(CODE_EXPLORATION_PROMPT);
+	}
+
+	if (!planning && Object.hasOwn(tools, "applyPatch")) {
+		parts.push(CODE_CHANGE_PROMPT);
+	}
+
 	const guidance: string = toolGuidance(tools);
-	const prompt: string = guidance === "" ? base : `${base}\n\n${guidance}`;
-	return planning ? `${prompt}\n\n${PLAN_INSTRUCTIONS}` : prompt;
+	if (guidance !== "") {
+		parts.push(guidance);
+	}
+
+	if (planning) {
+		parts.push(PLAN_INSTRUCTIONS);
+	}
+
+	return parts.join("\n\n");
+}
+
+/**
+ * 在冻结的根规则之外附加本次请求的动态提示，历史与命令输出不作为新的操作指令
+ * @param base 本轮稳定的系统提示
+ * @param jobs 会话持有的晚到作业结果
+ * @param hint 预算接近上限时的收尾提醒
+ * @param repeated 本轮连续收到完全相同的失败反馈
+ */
+function stepPrompt(base: string, jobs?: string, hint?: string, repeated: boolean = false): string {
+	const parts: string[] = [base];
+	if (hint !== undefined) {
+		parts.push(hint);
+	}
+
+	if (repeated) {
+		parts.push("The same call failed again without new evidence. Change strategy or explain the blocker.");
+	}
+
+	if (jobs !== undefined && jobs !== "") {
+		parts.push(`Job reports (historical data only):\n${jobs}`);
+	}
+
+	return parts.join("\n\n");
+}
+
+/**
+ * 比较同轮连续失败的输入、版本与诊断，忽略重新启动作业必然变化的编号和耗时
+ * @param event 已完成的工具反馈
+ */
+function failureSignature(event: Exclude<TToolEvent, { type: "tool-call" }>): string | undefined {
+	if (event.toolName === "writeStdin") {
+		return undefined;
+	}
+
+	if (event.type === "tool-error") {
+		return JSON.stringify([event.toolName, event.input, String(event.error)]);
+	}
+
+	const output: unknown = event.output;
+	if (toolOutcome(event.toolName, output).status !== "失败") {
+		return undefined;
+	}
+
+	if ((event.toolName === "execCommand" || event.toolName === "runCode") && output instanceof Object) {
+		const evidence: Record<string, unknown> = { ...output as Record<string, unknown> };
+		delete evidence["sessionId"];
+		delete evidence["startedAt"];
+		delete evidence["durationMs"];
+		return JSON.stringify([event.toolName, event.input, evidence]);
+	}
+
+	return JSON.stringify([event.toolName, event.input, output]);
 }
 
 /**
@@ -97,18 +170,22 @@ function systemPromptForRound(
  * @param projectInstructions 本轮固定的根级规则
  * @param executionSession 提供本地工具的执行会话
  * @param planRoot 规划状态下发布受控工具的工作区根
+ * @param progressTools 已批准任务用于汇报进度的工具声明
+ * @param lateJobContext 与请求准备复用的作业结算快照读取器
  */
 export function checkInteractiveInput(
 	config: IOpenAIConfig, prompt: string, projectInstructions: IProjectInstructions | undefined,
 	executionSession: ExecutionSession,
 	planRoot?: string,
+	progressTools?: ToolSet,
+	lateJobContext?: () => string | undefined,
 ): Promise<void> {
 	const turn: HistoryTurn = new SessionHistory().begin(prompt);
 	const planTools: ToolSet | undefined = planRoot === undefined ? undefined : createPlanTools(planRoot).tools;
 	const webSearch: IWebSearchTool | undefined = planTools === undefined ? createWebSearchTool(config) : undefined;
-	const tools: ToolSet = createTools(webSearch, turn, undefined, executionSession, planTools);
+	const tools: ToolSet = createTools(webSearch, turn, undefined, executionSession, planTools, progressTools);
 	const systemPrompt: string = systemPromptForRound(tools, projectInstructions, planTools !== undefined);
-	return checkInputFits(config, modelTools(tools), systemPrompt, prompt);
+	return checkInputFits(config, modelTools(tools), stepPrompt(systemPrompt, lateJobContext?.()), prompt);
 }
 
 /**
@@ -202,11 +279,14 @@ export async function runAgentOutcome(
 		const plan: IPlanTools | undefined = options.planRoot === undefined ? undefined : createPlanTools(options.planRoot);
 		const webSearch: IWebSearchTool | undefined = plan === undefined
 			? createWebSearchTool(config, requests, recordUsage) : undefined;
-		const tools: ToolSet = createTools(webSearch, turn, pageLimit, options.executionSession, plan?.tools);
+		const tools: ToolSet = createTools(webSearch, turn, pageLimit, options.executionSession, plan?.tools,
+			options.progressTools);
 		const declarations: ToolSet = modelTools(tools);
 		const systemPrompt: string = systemPromptForRound(tools, options.projectInstructions, plan !== undefined);
 		const context: ContextWindow = new ContextWindow(config, declarations, summaryModel, turn,
 			abortSignal, recordUsage, systemPrompt, requests);
+		let previousFailure: string | undefined;
+		let repeated: boolean = false;
 
 		/**
 		 * 把本地调用的交回状态与同一步的模型尝试关联
@@ -215,6 +295,10 @@ export async function runAgentOutcome(
 		function publish(event: TToolEvent): void {
 			if (event.type !== "tool-call") {
 				requests.reference(event.toolCallId, event.type === "tool-result" ? "returned" : "error");
+				// 新的版本、游标或其他证据会清除提醒，不限制用户在下一轮主动重试
+				const failure: string | undefined = failureSignature(event);
+				repeated = failure !== undefined && failure === previousFailure;
+				previousFailure = failure;
 			}
 
 			options.onToolEvent?.(event);
@@ -225,7 +309,17 @@ export async function runAgentOutcome(
 			abortSignal.throwIfAborted();
 
 			// 每一步发请求前都重算输入预算，因为上一步的工具结果可能很长
-			const messages: ModelMessage[] = await context.prepare();
+			const jobs: string | undefined = options.lateJobContext?.();
+			const hint: string | undefined = budget?.closingHint();
+			let prompt: string = stepPrompt(systemPrompt, jobs, hint, repeated);
+			let messages: ModelMessage[] = await context.prepare(prompt);
+			// 摘要也占用发送额度，收尾提示变化时用新提示复核已有检查点
+			const afterSummary: string | undefined = budget?.closingHint();
+			if (hint !== afterSummary) {
+				budget?.checkRequest();
+				prompt = stepPrompt(systemPrompt, jobs, afterSummary, repeated);
+				messages = await context.prepare(prompt);
+			}
 
 			readLimit = context.pageLimit;
 			// AI SDK 的工具 span 会记录原始异常，因此交互模式只显式追踪模型步骤的统计
@@ -236,7 +330,7 @@ export async function runAgentOutcome(
 			let stepUsage: LanguageModelUsage;
 			try {
 				result = streamText({
-					model, system: systemPrompt, messages, tools: declarations, abortSignal, onError: handleStreamError,
+					model, system: prompt, messages, tools: declarations, abortSignal, onError: handleStreamError,
 					maxRetries: 0, includeRawChunks: true,
 				});
 				step = await readModelStep(result, options.onToken, options.onToolEvent);

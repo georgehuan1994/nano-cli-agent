@@ -112,6 +112,31 @@ async function gitValue(
 	}
 }
 
+export interface IGitWorktree {
+	/** 已确认的 Git 绝对路径 */
+	readonly git: string;
+	/** 包含当前目录的实际工作树根 */
+	readonly root: string;
+}
+
+/**
+ * 只定位工作树，文件查询无需读取分支和提交
+ * @param directory 已核验的查询目录
+ * @param signal 本次工作树查询的取消信号
+ */
+export async function findGitWorktree(directory: string, signal?: AbortSignal): Promise<IGitWorktree | undefined> {
+	signal?.throwIfAborted();
+	const git: string | undefined = await findWorkspaceGit(directory);
+	signal?.throwIfAborted();
+	if (git === undefined) {
+		return undefined;
+	}
+
+	const root: string | undefined = await gitValue(git, directory, ["rev-parse", "--show-toplevel"], signal);
+	signal?.throwIfAborted();
+	return root === undefined ? undefined : { git, root: await realpath(root) };
+}
+
 /**
  * 获取执行根、Git 工作树和当前分支，用于持久化与恢复比对
  * @param executionRoot CLI 启动时选择的目录
@@ -120,17 +145,14 @@ async function gitValue(
 export async function readSessionWorkspace(executionRoot: string, signal?: AbortSignal): Promise<ISessionWorkspace> {
 	signal?.throwIfAborted();
 	const root: string = await realpath(executionRoot);
-	const git: string | undefined = await findWorkspaceGit(root);
-	signal?.throwIfAborted();
-	const gitRootValue: string | undefined = git === undefined ? undefined
-		: await gitValue(git, root, ["rev-parse", "--show-toplevel"], signal);
-	signal?.throwIfAborted();
-	if (git === undefined || gitRootValue === undefined) {
+	const worktree: IGitWorktree | undefined = await findGitWorktree(root, signal);
+	if (worktree === undefined) {
 		return { executionRoot: root };
 	}
 
-	const [gitRoot, branch, head]: [string, string | undefined, string | undefined] = await Promise.all([
-		realpath(gitRootValue), gitValue(git, root, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal),
+	const { git, root: gitRoot }: IGitWorktree = worktree;
+	const [branch, head]: [string | undefined, string | undefined] = await Promise.all([
+		gitValue(git, root, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal),
 		gitValue(git, root, ["rev-parse", "--verify", "HEAD"], signal),
 	]);
 	signal?.throwIfAborted();

@@ -8,11 +8,13 @@ import { test, type TestContext } from "node:test";
 
 import type { IHistoryCommit } from "../context/sessionHistory.js";
 import type { IExecutionReport, ILaunchRequest } from "../execution/types.js";
+import type { ICallReference } from "../modelRequests.js";
 import { recoverSession } from "./recovery.js";
 import { type ISessionReview, sessionReview } from "./review.js";
 import {
 	type ISessionJournal, type ISessionWorkspace, readSessionWorkspace, SessionStore, type TSessionEventData,
 } from "./store.js";
+import { ConversationTimeline, toolPreview, toolReceipt } from "./timeline.js";
 import { findWorkspaceGit } from "./workspace.js";
 
 interface IStoreFixture {
@@ -98,6 +100,12 @@ async function restoreSession(context: TestContext): Promise<void> {
 			endedAt: second.events[4]?.at,
 		}]);
 		assert.equal(second.events[0]?.version, 1);
+		const legacy: ConversationTimeline = new ConversationTimeline(second.events);
+		assert.equal(legacy.items.length, 3);
+		assert.partialDeepStrictEqual(legacy.items[1], {
+			role: "tool", target: "pnpm test", receipt: { state: "passed", exitCode: 0 },
+		});
+		assert.partialDeepStrictEqual(legacy.items[2], { role: "assistant", content: "已运行" });
 		const continued: ReturnType<ISessionJournal["append"]> = second.append({
 			type: "turn.started", turnId: "turn-2", prompt: "继续",
 			references: [{ path: "检查 文件.txt", startLine: 1, endLine: 2, resolvedThroughLine: 2, truncated: false }],
@@ -234,15 +242,15 @@ async function keepDamagedLog(context: TestContext): Promise<void> {
 
 	const [created, started, finished]: string[] = (await readFile(log, "utf8")).trimEnd().split("\n");
 	assert.ok(created !== undefined && started !== undefined && finished !== undefined);
-	const future: string = started.replace("\"version\":1", "\"version\":5");
+	const future: string = started.replace("\"version\":1", "\"version\":6");
 	const badReference: string = JSON.stringify({
 		...writer.events[1], data: { type: "operation.finished", turnId: "one", operationId: "missing", result: {} },
 	});
 	const inputs: readonly [string, RegExp][] = [
 		[`${created}\nmissing-json\n${finished}\n`, /第 2 行损坏/u],
 		[`${created}\n${badReference}\n${finished}\n`, /第 2 行损坏/u],
-		[`${created}\n${future}\n${finished}\n`, /较新的版本 5/u],
-		[`${created}\n${future}`, /较新的版本 5/u],
+		[`${created}\n${future}\n${finished}\n`, /较新的版本 6/u],
+		[`${created}\n${future}`, /较新的版本 6/u],
 	];
 	for (const [simulatedLog, reason] of inputs) {
 		await writeFile(log, simulatedLog, "utf8");
@@ -268,12 +276,12 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	await writer.close();
 	const log: string = join(state, writer.id, "events.jsonl");
 	const original: string = await readFile(log, "utf8");
-	const future: string = original.replace("\"version\":1", "\"version\":5");
+	const future: string = original.replace("\"version\":1", "\"version\":6");
 	await writeFile(log, future, "utf8");
 	const reader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
 		assert.deepEqual(reader.events, []);
-		assert.match(reader.readOnlyReason ?? "", /较新的版本 5/u);
+		assert.match(reader.readOnlyReason ?? "", /较新的版本 6/u);
 		assert.equal(await readFile(log, "utf8"), future);
 		assert.equal((await store.list(workspace))[0]?.id, writer.id);
 		await assert.rejects(store.open({ executionRoot: join(workspace.executionRoot, "other") }, writer.id), /不属于/u);
@@ -285,13 +293,13 @@ async function openFutureSession(context: TestContext): Promise<void> {
 	await assert.rejects(store.open(workspace, writer.id), /无法读取/u);
 	assert.deepEqual(await store.list(workspace), []);
 
-	const mixed: string = `${original}${JSON.stringify({ version: 5, seq: 2, sessionId: writer.id })}\n`;
+	const mixed: string = `${original}${JSON.stringify({ version: 6, seq: 2, sessionId: writer.id })}\n`;
 	await writeFile(log, mixed, "utf8");
 	assert.equal((await store.list(workspace))[0]?.id, writer.id);
 	const mixedReader: ISessionJournal = await store.open(workspace, writer.id);
 	try {
 		assert.deepEqual(mixedReader.events, writer.events);
-		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 5/u);
+		assert.match(mixedReader.readOnlyReason ?? "", /较新的版本 6/u);
 		assert.equal(await readFile(log, "utf8"), mixed);
 	} finally {
 		await mixedReader.close();
@@ -557,3 +565,74 @@ void test("SessionStore 在独立进程强退后释放 IPC 并接续下一条事
 void test("SessionStore 用 v3 日志恢复标题和归档并按执行根去重最近项目", restoreSessionPreferences);
 void test("readSessionWorkspace 区分普通目录、Git 分支和链接 worktree", { skip: !gitAvailable }, identifyGitWorkspace);
 void test("findWorkspaceGit 忽略当前执行根及 PATH 的相对目录", locateGitOutsideWorkspace);
+
+/**
+ * 分别在派发前和文件已写但收据缺失时重开同一工作区
+ * @param context 临时会话与文件生命周期
+ */
+async function recoverToolBoundary(context: TestContext): Promise<void> {
+	const { workspace, store }: IStoreFixture = await createFixture(context);
+	const path: string = join(workspace.executionRoot, "fixture.txt");
+	for (const applied of [false, true]) {
+		await writeFile(path, "原文");
+		const writer: ISessionJournal = await store.create(workspace);
+		const turnId: string = "one";
+		const call: ICallReference = { index: 0, attemptId: 1, stepId: 1, toolCallId: "patch-id" };
+		try {
+			writer.append({ type: "turn.started", turnId, prompt: "替换文件" });
+			assert.equal(writer.append({
+				type: "tool.started", turnId, tool: "applyPatch", call,
+				lead: "先更新正文", input: "请求更新", target: "fixture.txt",
+			}).version, 5);
+			if (applied) {
+				writer.append({
+					type: "operation.started", turnId, call, tool: "applyPatch", operationId: "edit",
+					target: { tool: "applyPatch", scope: "workspace", paths: [path] },
+				});
+				await writeFile(path, "用户现场");
+			}
+		} finally {
+			await writer.close();
+		}
+
+		const reader: ISessionJournal = await store.open(workspace, writer.id);
+		try {
+			const view: ConversationTimeline = new ConversationTimeline(reader.events);
+			assert.equal(view.items.length, 4);
+			assert.partialDeepStrictEqual(view.items[0], { role: "user", content: "替换文件" });
+			assert.partialDeepStrictEqual(view.items[1], { role: "assistant", content: "先更新正文" });
+			const item: typeof view.items[number] | undefined = view.items[2];
+			assert.ok(item?.role === "tool");
+			assert.equal(item.uncertain, true);
+			assert.equal(item.receipt, undefined);
+			assert.equal(item.operationId, applied ? "edit" : undefined);
+			assert.equal(view.items[3]?.role, "cancelled");
+			assert.equal(await readFile(path, "utf8"), applied ? "用户现场" : "原文");
+			assert.equal(recoverSession(reader.events).turns.length, 1);
+			assert.equal(reader.events.length, applied ? 4 : 3);
+		} finally {
+			await reader.close();
+		}
+	}
+}
+
+/** 区分未确定与已确认的失败，并检查输入和输出的留存上限 */
+function boundToolReceipt(): void {
+	for (const status of ["denied", "cancelled", "spawn_failed", "timed_out", "unavailable", "not_found"] as const) {
+		assert.equal(toolReceipt("execCommand", { status }).state, status);
+	}
+
+	assert.equal(toolReceipt("execCommand", { status: "stopped" }).state, "cancelled");
+	assert.equal(toolReceipt("execCommand", { status: "exited" }).state, "uncertain");
+	assert.equal(toolReceipt("execCommand", { status: "exited", exitCode: 9 }).state, "failed");
+	assert.doesNotMatch(toolPreview("writeStdin", { sessionId: "x", chars: "不可保存" }).input, /不可保存/u);
+	const preview: string = toolPreview("readFile", { path: "文".repeat(10_000) }).input;
+	assert.ok(preview.length <= 4_096);
+	const output: string = toolReceipt("readFile", "首段" + "🙂".repeat(20_000) + "结束").output;
+	assert.ok(output.length <= 12_288);
+	assert.match(output, /^首段.*预览已截断.*结束$/su);
+	assert.equal(Buffer.from(output).toString(), output);
+}
+
+void test("SessionStore v5 在派发前及写入后丢失收据时只恢复待核实的原工具行", recoverToolBoundary);
+void test("ConversationTimeline 区分失败状态、隐藏 stdin 并保留有界 Unicode 首尾", boundToolReceipt);

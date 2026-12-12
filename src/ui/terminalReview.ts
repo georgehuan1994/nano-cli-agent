@@ -212,8 +212,7 @@ export function reviewSummaryText(turn: IReviewTurn, restored: boolean): string 
 		: turn.budgetReason === "activity_limit" ? "已达到 15 分钟活动时间上限" : "";
 	const evidence: string = latest === undefined ? "暂无已结算验证" : verificationTitle(latest);
 	const pending: string = `待核实 ${String(turn.uncertain.length)}`;
-	const heading: string = reason === "" ? `${status} · ${singleLine(turn.prompt)}`
-		: `${status} · ${reason}\n${singleLine(turn.prompt)}`;
+	const heading: string = reason === "" ? status : `${status} · ${reason}`;
 	const changes: string[] = [];
 	for (const change of turn.changes.slice(0, 2)) {
 		changes.push(`${change.state === "applied" ? "已修改" : "冲突"} ${singleLine(change.path)}`);

@@ -13,6 +13,14 @@ const LOG_CHUNK_BYTES: number = 4 * 1024;
 /** 限制逐字节交替输出时需要保留的通道元数据 */
 const MAX_LOG_CHUNKS: number = 8192;
 
+/**
+ * 定位日志中常见的失败线索，作为预览的优先位置，不据此判定作业成败
+ * @param text 经过终端控制字符过滤的日志或历史工具文本
+ */
+export function diagnosticIndex(text: string): number {
+	return text.search(/error|failed|failure|fatal|panic|exception|assertion|traceback|expected:|错误|失败|异常/iu);
+}
+
 interface IBufferedChunk {
 	/** 原始输出通道 */
 	readonly channel: TOutputChannel;
@@ -207,6 +215,41 @@ export class ExecutionOutput {
 		this.appendText("stdout", this.decoders.stdout.end());
 		this.appendText("stderr", this.decoders.stderr.end());
 		this.appendText("terminal", this.decoders.terminal.end());
+	}
+
+	/** 在结算时定位保留日志中的关键错误，回传可用于 writeStdin 的 UTF-8 字节游标 */
+	public failureExcerpt(): string | undefined {
+		const texts: string[] = [];
+		let stderr: number = -1;
+		let length: number = 0;
+		for (const chunk of this.entries) {
+			if (chunk !== undefined) {
+				if (chunk.channel === "stderr") {
+					stderr = length;
+				}
+
+				const text: string = chunk.bytes.toString("utf8");
+				texts.push(text);
+				length += text.length;
+			}
+		}
+
+		// 在完整的保留窗口中查找，诊断关键词可能跨越缓冲块或落在第一页之外
+		const log: string = texts.join("");
+		if (log === "") {
+			return undefined;
+		}
+
+		const match: number = diagnosticIndex(log);
+		const index: number = match >= 0 ? match : stderr >= 0 ? stderr : Math.max(0, length - 320);
+		let offset: number = Math.max(log.lastIndexOf("\n", index - 1) + 1, index - 64, 0);
+		if (offset > 0 && log.charCodeAt(offset) >= 0xdc00 && log.charCodeAt(offset) <= 0xdfff) {
+			offset--;
+		}
+
+		const cursor: number = this.startCursor + Buffer.byteLength(log.slice(0, offset));
+		const excerpt: string = Array.from(log.slice(offset, offset + 768)).slice(0, 384).join("");
+		return `日志摘录（cursor=${String(cursor)}）：${excerpt}`;
 	}
 
 	/**

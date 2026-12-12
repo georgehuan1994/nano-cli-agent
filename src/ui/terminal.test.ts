@@ -94,7 +94,7 @@ class LocalController implements TTerminalController {
 		messages: [{
 			id: 1, role: "tool", name: "execCommand", status: "已完成", input: "fixture-input",
 			detail: { label: "输出", content: "fixture-result" },
-		}], liveTools: [], streamingText: undefined, model: "test-model", workspaceRoot: "E:\\专案", scope: "workspace",
+		}], streamingText: undefined, model: "test-model", workspaceRoot: "E:\\专案", scope: "workspace",
 		projectInstructions: "E:\\专案\\AGENTS.md",
 		executionAvailable: true, jobs: [], usage: undefined, contextWindow: undefined,
 		approval: undefined, permissionStatus: undefined, exitRequested: false,
@@ -601,7 +601,7 @@ async function renderMarkdown(): Promise<void> {
  */
 function readTool(id: number, name: string): IToolMessage {
 	return {
-		id, role: "tool", name, status: "已完成", readOnly: true, input: `example-${name}`,
+		id, role: "tool", name, status: "已完成", readOnly: true, input: `example-${name}`, target: `file-${String(id)}`,
 		detail: { label: "输出", content: "只读工具输出\n" + "详细内容\n".repeat(50) },
 	};
 }
@@ -613,8 +613,8 @@ async function inspectToolGroups(): Promise<void> {
 	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
 	try {
 		app.update({
-			messages: [readTool(1, "readFile")],
-			liveTools: [{ id: 2, role: "tool", name: "searchFiles", status: "执行中", input: "example-searchFiles" }],
+			messages: [readTool(1, "readFile"),
+				{ id: 2, role: "tool", name: "searchFiles", status: "执行中", input: "example-searchFiles" }],
 			streamingText: "",
 		});
 		await fixture.renderOnce();
@@ -627,10 +627,10 @@ async function inspectToolGroups(): Promise<void> {
 			{ id: 3, role: "tool", name: "applyPatch", status: "部分完成", input: "patch" },
 			{ id: 4, role: "tool", name: "execCommand", status: "失败", exitCode: 7, input: "test" },
 			{ id: 5, role: "tool", name: "runCode", status: "待核实", input: "code" },
-		], liveTools: [], streamingText: undefined });
+		], streamingText: undefined });
 		await fixture.renderOnce();
 		const collapsed: string = fixture.captureCharFrame();
-		assert.match(collapsed, /2 项只读操作/u);
+		assert.match(collapsed, /2 项只读操作 · file-1、file-2/u);
 		assert.doesNotMatch(collapsed, /readFile|searchFiles/u);
 		assert.match(collapsed, /applyPatch · 部分完成/u);
 		assert.match(collapsed, /execCommand · 失败 \(退出码 7\)/u);
@@ -683,12 +683,16 @@ async function followNewMessages(): Promise<void> {
 	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 20, kittyKeyboard: true });
 	const app: LocalController = new LocalController();
 	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
-	const messages: TTerminalMessage[] = [];
-	for (let id: number = 0; id < 30; id++) {
+	const target: string = "pnpm test " + "a".repeat(38);
+	const messages: TTerminalMessage[] = [
+		{ id: 0, role: "tool", name: "execCommand", status: "已启动", input: target, target },
+	];
+	for (let id: number = 1; id < 30; id++) {
 		messages.push({ id, role: "assistant", content: `较早记录 ${String(id)}` });
 	}
 
-	messages.push({ id: 30, role: "user", content: "本轮请求" }, readTool(31, "readFile"));
+	messages.push({ id: 30, role: "user", content: "本轮请求" },
+		{ id: 31, role: "tool", name: "execCommand", status: "已启动", input: "verify", target: "verify" });
 
 	try {
 		app.update({ messages });
@@ -701,7 +705,11 @@ async function followNewMessages(): Promise<void> {
 		assert.match(earlier, /回到底部 · Ctrl\+End/u);
 		assert.doesNotMatch(earlier, /较早记录 29/u);
 
-		app.update({ streamingText: "最新的模型输出" });
+		app.update({ streamingText: "最新的模型输出", messages: [
+			{ id: 0, role: "tool", name: "execCommand", status: "失败", exitCode: 1073741819, input: target, target },
+			...messages.slice(1, -1), {
+				id: 31, role: "tool", name: "execCommand", status: "失败", input: "verify", exitCode: 7, target: "verify",
+			}] });
 		await fixture.renderOnce();
 		const withNewOutput: string = fixture.captureCharFrame();
 		assert.equal(withNewOutput.split("\n").slice(0, 6).join("\n"), earlier.split("\n").slice(0, 6).join("\n"));
@@ -715,6 +723,7 @@ async function followNewMessages(): Promise<void> {
 		await fixture.renderOnce();
 		const latest: string = fixture.captureCharFrame();
 		assert.match(latest, /最新的模型输出/u);
+		assert.match(latest, /失败 \(退出码 7\) · verify/u);
 		assert.doesNotMatch(latest, /回到底部/u);
 	} finally {
 		dispose();
@@ -979,7 +988,7 @@ async function reviewAndRerun(): Promise<void> {
 			status: "passed", previousRun: true, exitCode: 0, output: "", truncated: false, canRerun: true,
 		}],
 	};
-	app.update({ review: {
+	app.update({ messages: [{ id: 0, role: "user", content: current.prompt }], review: {
 		current, restored: current, previous: { ...current, id: "previous", prompt: "复核上一轮", verifications: [] },
 	} });
 	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);

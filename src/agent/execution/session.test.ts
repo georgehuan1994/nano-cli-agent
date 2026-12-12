@@ -121,6 +121,14 @@ class FakeProcess implements IRunningProcess {
 		this.#exit.resolve({ status: "exited", exitCode: 0 });
 		return Promise.resolve();
 	}
+
+	/**
+	 * 由测试控制命令正常报告的退出码
+	 * @param code 已确认的退出码
+	 */
+	public exit(code: number): void {
+		this.#exit.resolve({ status: "exited", exitCode: code });
+	}
 }
 
 /** 当前场景只需要模拟执行进程 */
@@ -575,6 +583,86 @@ async function runAgentWithExecution(context: TestContext): Promise<void> {
 		await session.close();
 	}
 }
+
+/**
+ * 从真实模型请求验证等待期间没有多发请求，依赖查询在进程实际结算后才派发
+ * @param context 隔离 Chat Completions 请求
+ */
+async function waitBeforeReading(context: TestContext): Promise<void> {
+	const backend: FakeBackend = new FakeBackend();
+	const session: ExecutionSession = new ExecutionSession({ backend, workspaceRoot });
+	const waiting: IDeferred<undefined> = deferred<undefined>();
+	const history: SessionHistory = new SessionHistory();
+	const events: string[] = [];
+	const requests: string[] = [];
+	/**
+	 * 记录模型工具的真实派发顺序
+	 * @param event 调用或结算通知
+	 */
+	function onToolEvent(event: TToolEvent): void {
+		events.push(`${event.toolName}=${event.type}`);
+		if (event.toolName === "writeStdin" && event.type === "tool-call") {
+			waiting.resolve(undefined);
+		}
+	}
+
+	/**
+	 * 发起命令，在下一步将等待和依赖读取放进同一批次
+	 * @param input 网关请求地址
+	 * @param init 实际发出的序列化内容
+	 */
+	async function fetchModel(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+		requests.push(await new Request(input, init).text());
+		if (requests.length === 1) {
+			return toolCompletion("execCommand", { command: "build", description: "构建", yieldTimeMs: 0 });
+		}
+
+		if (requests.length === 2) {
+			const sessionId: string | undefined = session.listExecutions()[0]?.sessionId;
+			assert.ok(sessionId !== undefined);
+			return completion({ role: "assistant", tool_calls: [
+				{ index: 0, id: "wait", type: "function", function: {
+					name: "writeStdin", arguments: JSON.stringify({ sessionId, waitForExit: true, waitMs: 65_000 }),
+				} },
+				{ index: 1, id: "read", type: "function", function: {
+					name: "readFile", arguments: JSON.stringify({ path: "dist/index.js" }),
+				} },
+			] }, "tool_calls");
+		}
+
+		return completion({ role: "assistant", content: "已退出" }, "stop");
+	}
+
+	context.mock.method(globalThis, "fetch", fetchModel);
+	try {
+		const run: Promise<IRunResult> = runAgent(config, history, "编译并检查产物", {
+			onToken: discardToken, executionSession: session, onToolEvent,
+		});
+		await Promise.race([waiting.promise, run]);
+		await setImmediate();
+		assert.equal(events.at(-1), "writeStdin=tool-call");
+		assert.equal(requests.length, 2);
+		assert.match(requests[0] ?? "", /callers.*neighboring tests/u);
+		assert.match(requests[0] ?? "", /reuse existing code/u);
+		assert.match(requests[1] ?? "", /nextAction.*waitForExit=true/u);
+		backend.processes[0]?.exit(0);
+		await run;
+		assert.equal(requests.length, 3);
+		assert.match(requests[2] ?? "", /exitCode.*0.*tool_call_id.*read/u);
+		assert.deepEqual(events.slice(-3), [
+			"writeStdin=tool-result", "readFile=tool-call", "readFile=tool-result",
+		]);
+		await runAgent(config, history, "只规划下一步", {
+			onToken: discardToken, executionSession: session, planRoot: workspaceRoot,
+		});
+		assert.match(requests[3] ?? "", /neighboring tests.*Plan mode is read-only/u);
+		assert.doesNotMatch(requests[3] ?? "", /reuse existing code|waitForExit=true|nextAction/u);
+	} finally {
+		await session.close();
+	}
+}
+
+void test("runAgent 等待 writeStdin 结算后再读取依赖产物且期间不请求模型", waitBeforeReading);
 
 /**
  * 验证消费模型流失败时取消尚未交回的命令

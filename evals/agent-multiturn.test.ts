@@ -297,16 +297,15 @@ async function answerWithoutCommands(): Promise<void> {
 	const output: IMultiturnResult = await runMultiturnCase(model, restricted.data);
 	const offered: NonNullable<MockLanguageModelV2["doGenerateCalls"][number]["tools"]> =
 		model.doGenerateCalls[0]?.tools ?? [];
-	assert.equal(offered.length, 9);
-	/**
-	 * 查找实际提供给模型的目录工具
-	 * @param tool 模型请求中的工具项
-	 */
-	function isListTool(tool: { name: string }): boolean {
-		return tool.name === "listFiles";
+	// 用户只允许依据对话回答，负例必须覆盖当前实际可见的全部工具
+	const names: Set<string> = new Set();
+	for (const tool of offered) {
+		names.add(tool.name);
 	}
 
-	assert.ok(offered.some(isListTool));
+	assert.ok(names.has("listFiles"));
+	assert.ok(names.has("findFiles"));
+	assert.deepEqual(names, new Set(restricted.target.forbiddenTools));
 	assert.deepEqual(output.toolCallOrder, []);
 	assert.equal(toolsAvoided(output, restricted.target), 1);
 	assert.equal(output.text, reply);

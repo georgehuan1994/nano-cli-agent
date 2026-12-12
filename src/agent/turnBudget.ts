@@ -99,6 +99,19 @@ export class TurnBudget {
 		return this.#controller.signal;
 	}
 
+	/** 在临近请求次数或活动时间上限时提示模型收尾，包含即将发出的这次请求 */
+	public closingHint(): string | undefined {
+		const remaining: number = this.#maxRequests - this.#requests;
+		const lowTime: boolean = this.#maxActiveMs - this.snapshot().activeMs <= 60_000;
+		if (remaining > 3 && !lowTime) {
+			return undefined;
+		}
+
+		const time: string = lowTime ? " At most one active minute remains." : "";
+		return `Model requests remaining including this one: ${String(remaining)}.${time} ` +
+			"Prioritize finishing and report any unverified items. If this is the last request, give your final answer.";
+	}
+
 	/** 读取当前统计，审批等待时间不计入活动时间 */
 	public snapshot(): ITurnBudgetSnapshot {
 		if (this.#final !== undefined) {

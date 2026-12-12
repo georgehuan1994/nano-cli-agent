@@ -1,12 +1,14 @@
-import { isAbsolute, join, relative } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
+import { createFileBackend, type IDirectoryContents, type ITextFileReader } from "../../agent/execution/files.js";
 import type {
 	ICommandBackend, IExecutionBackend, IExecutionFailure, IFileBackend, ILaunchRequest, IResolvePathRequest,
-	TApplyPatchResult, TBackendExit, TBackendStart, TListFilesResult, TPreparedPatch, TReadFileResult,
+	TApplyPatchResult, TBackendExit, TBackendStart, TFindFilesResult, TListFilesResult, TPreparedPatch, TReadFileResult,
 	TResolvedPath, TSearchFilesResult, TWriteScope,
 } from "../../agent/execution/types.js";
-import { type IMockDirectory, type IResolvedEntry, type IWorkspaceOperation, lookup, patchWorkspace,
-	searchWorkspace } from "./workspace.js";
+import {
+	type IMockDirectory, type IResolvedEntry, type IWorkspaceOperation, lookup, patchWorkspace,
+} from "./workspace.js";
 
 export interface IMockTestCommand {
 	/** 由用例显式允许的完整测试命令 */
@@ -64,7 +66,7 @@ export class MockExecutionBackend implements IExecutionBackend {
 	public readonly terminalAvailable: boolean = false;
 	public readonly commands: ICommandBackend = { start: this.#start.bind(this) };
 	public readonly files: IFileBackend = {
-		listFiles: this.#list.bind(this), readFile: this.#read.bind(this),
+		listFiles: this.#list.bind(this), findFiles: this.#find.bind(this), readFile: this.#read.bind(this),
 		searchFiles: this.#search.bind(this), preparePatch: this.#preparePatch.bind(this),
 	};
 
@@ -129,54 +131,117 @@ export class MockExecutionBackend implements IExecutionBackend {
 	}
 
 	/**
-	 * 返回文件的指定行区间和下一行号
-	 * @param request 已解析的文件位置和读取行数
+	 * 复用生产的路径过滤、游标和长行处理，只把底层读操作映射到模拟树
+	 * @param root 执行会话绑定的虚拟绝对目录
 	 */
-	#read(request: Parameters<IFileBackend["readFile"]>[0]): Promise<TReadFileResult> {
-		const { workspaceRoot, path, startLine = 1, maxLines = 100 }: typeof request = request;
-		const entry: IResolvedEntry = lookup(this.#tree, workspacePath(workspaceRoot, path));
-		if (typeof entry.node !== "string") {
-			return Promise.resolve(failure(`EISDIR：路径是目录：${path}`));
+	#queries(root: string): Required<IFileBackend> {
+		const tree: IMockDirectory = this.#tree;
+		/**
+		 * 模拟已核验目录的直接子项
+		 * @param path 目录的绝对路径
+		 */
+		function directory(path: string): Promise<IDirectoryContents> {
+			const { node }: IResolvedEntry = lookup(tree, workspacePath(root, path));
+			if (typeof node === "string") {
+				throw new Error(`ENOTDIR：路径是文件：${path}`);
+			}
+
+			const children: IDirectoryContents["children"] = [];
+			for (const [name, child] of Object.entries(node)) {
+				children.push({
+					name,
+					/** 模拟文件由正文表示 */
+					isFile(): boolean {
+						return typeof child === "string";
+					},
+					/** 嵌套目录由子树表示 */
+					isDirectory(): boolean {
+						return typeof child !== "string";
+					},
+					/** 模拟目录不包含链接 */
+					isSymbolicLink(): boolean {
+						return false;
+					},
+				});
+			}
+
+			return Promise.resolve({ path, children });
 		}
 
-		const text: string[] = entry.node.split(/\r?\n/u);
-		if (text.at(-1) === "") {
-			text.pop();
+		/**
+		 * 提供只能向前读取的虚拟 UTF-8 文件句柄
+		 * @param path 文件的绝对路径
+		 * @param consume 生产后端使用的读取逻辑
+		 */
+		async function file<T>(path: string, consume: (actual: string, handle: ITextFileReader) => Promise<T>): Promise<T> {
+			const { node }: IResolvedEntry = lookup(tree, workspacePath(root, path));
+			if (typeof node !== "string") {
+				throw new Error(`EISDIR：路径是目录：${path}`);
+			}
+
+			const bytes: Buffer = Buffer.from(node);
+			let offset: number = 0;
+			/**
+			 * 从上次结束位置继续读取
+			 * @param buffer 当前页使用的缓冲区
+			 */
+			function read(buffer: Buffer): number {
+				const count: number = bytes.copy(buffer, 0, offset);
+				offset += count;
+				return count;
+			}
+
+			return consume(path, { read });
 		}
 
-		const lines: Extract<TReadFileResult, { status: "ok" }>["lines"] = [];
-		for (const [index, line] of text.slice(startLine - 1, startLine + maxLines - 1).entries()) {
-			lines.push({ line: startLine + index, text: line });
+		return createFileBackend({ separator: sep, join, relative, directory, file, failure,
+			preparePatch: this.#preparePatch.bind(this) });
+	}
+
+	/**
+	 * 从内存目录按相对路径过滤文件
+	 * @param request 查询目录、过滤和续页条件
+	 * @param signal 当前评估轮次的取消信号
+	 */
+	#find(
+		request: Parameters<Required<IFileBackend>["findFiles"]>[0], signal: AbortSignal,
+	): Promise<TFindFilesResult> {
+		return this.#queries(request.workspaceRoot).findFiles(request, signal);
+	}
+
+	/**
+	 * 返回文件的指定行列区间并记录成功读取
+	 * @param request 已解析的文件位置和读取行数
+	 * @param signal 当前评估轮次的取消信号
+	 * @param pageLimit 模型可接收的码点数
+	 */
+	async #read(
+		request: Parameters<IFileBackend["readFile"]>[0], signal: AbortSignal, pageLimit?: number,
+	): Promise<TReadFileResult> {
+		const { workspaceRoot, path }: typeof request = request;
+		const page: TReadFileResult = await this.#queries(workspaceRoot).readFile(request, signal, pageLimit);
+		if (page.status === "ok") {
+			this.#operations.push({ kind: "read", path: workspacePath(workspaceRoot, path) });
 		}
 
-		this.#operations.push({ kind: "read", path: entry.path });
-		const nextLine: number | undefined = startLine + maxLines <= text.length ? startLine + maxLines : undefined;
-		return Promise.resolve({ status: "ok", path, lines, ...(nextLine === undefined ? {} : { nextLine }) });
+		return page;
 	}
 
 	/**
 	 * 返回用例内的字面文本命中和对应行号
 	 * @param request 已核验的搜索目录和查询条件
+	 * @param signal 当前评估轮次的取消信号
 	 */
-	#search(request: Parameters<IFileBackend["searchFiles"]>[0]): Promise<TSearchFilesResult> {
-		const { workspaceRoot, path, query, cursor, limit = 20 }: typeof request = request;
-		const entry: IResolvedEntry = lookup(this.#tree, workspacePath(workspaceRoot, path));
-		if (typeof entry.node === "string") {
-			return Promise.resolve(failure(`ENOTDIR：路径是文件：${path}`));
+	async #search(
+		request: Parameters<IFileBackend["searchFiles"]>[0], signal: AbortSignal,
+	): Promise<TSearchFilesResult> {
+		const { workspaceRoot, path, query }: typeof request = request;
+		const page: TSearchFilesResult = await this.#queries(workspaceRoot).searchFiles(request, signal);
+		if (page.status === "ok") {
+			this.#operations.push({ kind: "search", path: workspacePath(workspaceRoot, path), value: query });
 		}
 
-		const output: ReturnType<typeof searchWorkspace> = searchWorkspace(entry.node, entry.path, query);
-		const offset: number = pageOffset(cursor);
-		const matches: Extract<TSearchFilesResult, { status: "ok" }>["matches"] = [];
-		for (const item of output.slice(offset, offset + limit)) {
-			matches.push({ ...item, path: join(workspaceRoot, item.path) });
-		}
-
-		this.#operations.push({ kind: "search", path: entry.path, value: query });
-		const nextCursor: string | undefined = offset + limit < output.length ? String(offset + limit) : undefined;
-		return Promise.resolve({
-			status: "ok", directory: path, matches, ...(nextCursor === undefined ? {} : { nextCursor }),
-		});
+		return page;
 	}
 
 	/**

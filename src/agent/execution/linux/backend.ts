@@ -225,7 +225,7 @@ export function createLinuxExecutionBackend(): IExecutionBackend {
 		commands: { start }, terminalAvailable: unavailable === undefined, resolvePath: resolveLinuxPath,
 		files: createFileBackend({
 			separator: sep, join, relative, directory: listLinuxDirectory, file: readLinuxFile,
-			failure: linuxFileFailure, preparePatch,
+			failure: linuxFileFailure, preparePatch, resolvePath: resolveLinuxPath,
 		}),
 	};
 }

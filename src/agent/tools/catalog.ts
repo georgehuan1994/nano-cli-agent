@@ -1,6 +1,6 @@
 import type { ToolSet } from "ai";
 
-type TSource = "time" | "search" | "history" | "plan" | "execution";
+export type TSource = "progress" | "git" | "time" | "search" | "history" | "plan" | "execution";
 type TEffect = "query" | "network" | "jobs" | "launch" | "input" | "stop" | "edit" | "decision";
 
 interface IToolPolicy {
@@ -57,10 +57,17 @@ const policies = {
 		mode: "plan",
 		effect: "decision",
 	},
+	/** 汇报已批准计划的实施步骤 */
+	updateProgress: {
+		source: "progress",
+		mode: "implement",
+		effect: "decision",
+		guidance: "Use updateProgress after new evidence for an approved step. Follow the user's latest scope first.",
+	},
 	/** 读取 Git 状态或变更 */
 	readGit: {
-		source: "plan",
-		mode: "plan",
+		source: "git",
+		mode: "both",
 		effect: "query",
 		guidance: "Use readGit to inspect status or a changed path.",
 	},
@@ -76,8 +83,8 @@ const policies = {
 		source: "execution",
 		mode: "implement",
 		effect: "input",
-		guidance:
-			"Use writeStdin with the job ID to check progress before relying on the result.",
+		guidance: "Before using dependent artifacts, call writeStdin with sessionId, cursor=output.nextCursor " +
+			"and waitForExit=true. Check status and exitCode before the dependent call. Avoid repeated empty polls.",
 	},
 	/** 列出执行作业 */
 	listExecutions: {
@@ -105,6 +112,13 @@ const policies = {
 		effect: "query",
 		guidance: "Use listFiles for directory listings.",
 	},
+	/** 按路径发现候选文件 */
+	findFiles: {
+		source: "execution",
+		mode: "both",
+		effect: "query",
+		guidance: "Use findFiles with a path glob to locate implementations and nearby tests.",
+	},
 	/** 读取文件 */
 	readFile: {
 		source: "execution",
@@ -117,7 +131,7 @@ const policies = {
 		source: "execution",
 		mode: "both",
 		effect: "query",
-		guidance: "Use searchFiles for literal searches in files.",
+		guidance: "Use searchFiles with glob and contextLines to trace literal matches and callers.",
 	},
 	/** 应用补丁 */
 	applyPatch: {

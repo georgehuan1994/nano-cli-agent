@@ -9,7 +9,9 @@ import type {
 } from "./types.js";
 
 /** 工具单次等待的最大毫秒数 */
-const MAX_WAIT_MS: number = 10_000;
+export const MAX_WAIT_MS: number = 10_000;
+/** 显式等待结算时允许较长的软等待，实际等待仍受轮次取消和活动时间限制 */
+export const MAX_EXIT_WAIT_MS: number = 15 * 60_000;
 /** 按结算顺序保留的历史作业数量 */
 const MAX_SETTLED_JOBS: number = 32;
 /** Node 单个计时器支持的最大延迟 */
@@ -136,6 +138,7 @@ class ExecutionJob {
 	private readonly recordExecution: TExecutionRecorder | undefined;
 	private readonly launched: IRecordedExecution | undefined;
 	private readonly waiters: Set<() => void> = new Set();
+	private readonly exitWaiters: Set<() => void> = new Set();
 	private readonly inputLifetime: AbortController = new AbortController();
 	private handoff: THandoffState = "foreground";
 	private status: TJobStatus = "running";
@@ -247,19 +250,27 @@ class ExecutionJob {
 		for (const waiter of this.waiters) {
 			waiter();
 		}
+
+		// stopping 期间仍可能有尾部输出或回收失败，必须等到真实终态
+		if (!this.active) {
+			for (const waiter of this.exitWaiters) {
+				waiter();
+			}
+		}
 	}
 
 	/**
 	 * 等到进程有新事件、软等待届满或调用被取消
 	 * @param waitMs 最长等待时间，单位为毫秒
 	 * @param signal 当前工具调用的取消信号
+	 * @param untilExit 仅在确认结算时唤醒，避免频繁日志打断等待
 	 */
-	public async waitForChange(waitMs: number, signal?: AbortSignal): Promise<void> {
+	public async waitForChange(waitMs: number, signal?: AbortSignal, untilExit: boolean = false): Promise<void> {
 		if (!this.active || waitMs <= 0 || signal?.aborted === true) {
 			return;
 		}
 
-		const waiters: Set<() => void> = this.waiters;
+		const waiters: Set<() => void> = untilExit ? this.exitWaiters : this.waiters;
 		/**
 		 * 注册同时受事件、超时和取消驱动的一次性等待
 		 * @param resolve 完成当前等待
@@ -557,6 +568,15 @@ class ExecutionJob {
 		this.status = status;
 		this.endTime = performance.now();
 		this.message = message;
+		// 不把 PTY 回显复制进持久化消息，退出失败的普通日志即使跨页也要带回诊断线索
+		if (this.request.inputMode !== "pty" && (status === "timed_out" || status === "spawn_failed" ||
+			(this.outcome?.status === "exited" && status === "exited" && this.outcome.exitCode !== 0))) {
+			const excerpt: string | undefined = this.output.failureExcerpt();
+			if (excerpt !== undefined) {
+				this.message = message === undefined ? excerpt : `${message}\n${excerpt}`;
+			}
+		}
+
 		this.inputLifetime.abort();
 		this.terminal?.close();
 		this.notify();
@@ -637,10 +657,7 @@ export class ExecutionJobs {
 
 			foreground.job = started;
 
-			const deadline: number = performance.now() + yieldTimeMs;
-			while (started.active && !controller.signal.aborted && performance.now() < deadline) {
-				await started.waitForChange(deadline - performance.now(), controller.signal);
-			}
+			await started.waitForChange(yieldTimeMs, controller.signal, true);
 
 			if (controller.signal.aborted) {
 				started.abandon();
@@ -707,8 +724,11 @@ export class ExecutionJobs {
 		}
 
 		const cursor: number = input.cursor ?? 0;
-		const waitMs: number = input.waitMs ?? 0;
-		if (!isValidWait(waitMs) || !Number.isSafeInteger(cursor) || cursor < 0) {
+		const untilExit: boolean = input.waitForExit === true;
+		const waitMs: number = input.waitMs ?? (untilExit ? 60_000 : 0);
+		const maxWait: number = untilExit ? MAX_EXIT_WAIT_MS : MAX_WAIT_MS;
+		if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > maxWait ||
+			!Number.isSafeInteger(cursor) || cursor < 0) {
 			return job.failure("invalid_input", "等待时间或输出游标无效");
 		}
 
@@ -719,8 +739,8 @@ export class ExecutionJobs {
 			}
 		}
 
-		if (cursor >= job.summary().endCursor) {
-			await job.waitForChange(waitMs, signal);
+		if (untilExit || cursor >= job.summary().endCursor) {
+			await job.waitForChange(waitMs, signal, untilExit);
 		}
 
 		return signal?.aborted === true ? job.failure("cancelled", "读取操作已取消") : job.report(cursor);

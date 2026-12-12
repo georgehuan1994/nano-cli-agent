@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 
+import type { ToolSet } from "ai";
+
 import { traceTurn } from "../../laminar.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../../types.js";
 import { modelApiType, usesDeepSeekChat } from "../config.js";
@@ -13,21 +15,24 @@ import type {
 	IExecutionCallContext, IExecutionFailure, IExecutionReport, ILaunchRequest, IRecordedExecution,
 	TExecutionIntent, TExecutionResult, TRecordedExecutionResult,
 } from "../execution/types.js";
-import { ModelRequests } from "../modelRequests.js";
+import { type ICallReference, ModelRequests } from "../modelRequests.js";
 import {
 	checkInteractiveInput, type IGatewayFailure, type IRunResult, runAgentOutcome, type TRunOutcome, type TToolEvent,
 } from "../runAgent.js";
 import {
 	findProjectInstructionsPath, type IProjectInstructions, readProjectInstructions,
 } from "../system/projectInstructions.js";
+import { createProgressTools } from "../tools/progress.js";
 import { canSearchWeb } from "../tools/webSearch.js";
 import { type ITurnBudgetSnapshot, TurnBudget } from "../turnBudget.js";
 import type { ISessionPreferences, IVerificationSource } from "./events.js";
 import type { IFileReferenceInput } from "./fileReferences.js";
 import type { IPlanAnswer, IPlanProposal, IPlanQuestion, IPlanState, TPlanOutcome } from "./plan.js";
+import { type IProgressUpdate, type ITaskProgress, progressContext, progressDigest } from "./progress.js";
 import { type ISessionRecovery, recoveryContext, SessionRecords } from "./recovery.js";
 import { type ISessionReview, rerunRequest, sessionReview } from "./review.js";
 import type { ISessionJournal, ISessionWorkspace, TSessionEventData } from "./store.js";
+import { ConversationTimeline, excerpt, type TConversationItem, toolPreview, toolReceipt } from "./timeline.js";
 import { readSessionWorkspace } from "./workspace.js";
 
 interface IActiveTurn {
@@ -39,6 +44,8 @@ interface IActiveTurn {
 	readonly budget?: TurnBudget;
 	/** 当前模型循环的实际请求和调用关系，手工重跑不建立 */
 	requests?: ModelRequests;
+	/** 仅本次采样的实时正文，在第一个工具边界清空 */
+	preview?: string;
 	/** 本轮开始时处于只读规划模式 */
 	readonly planning?: boolean;
 	/** 已经越过执行边界的重跑由操作记录提供结果 */
@@ -190,6 +197,7 @@ export class SessionRuntime {
 	readonly #listeners: Set<TRuntimeListener> = new Set();
 	readonly #approve: THostApprover | undefined;
 	readonly #records: SessionRecords;
+	readonly #timeline: ConversationTimeline;
 	readonly #inputs: Map<string, TInputDecision> = new Map();
 	readonly #restoredIds: ReadonlySet<string>;
 	#cachedReview: ISessionReview | undefined;
@@ -214,6 +222,7 @@ export class SessionRuntime {
 		this.sessionId = this.#journal?.id;
 		this.#traceId = this.sessionId ?? randomUUID();
 		this.#records = new SessionRecords(this.#journal?.events ?? []);
+		this.#timeline = new ConversationTimeline(this.#journal?.events ?? []);
 		this.recovery = this.#records.snapshot();
 		const restoredIds: Set<string> = new Set();
 		for (const turn of this.recovery.turns) {
@@ -235,6 +244,16 @@ export class SessionRuntime {
 			approveHost: this.#approveHost.bind(this), recordExecution: this.#recordExecution.bind(this),
 			allowsMutation: this.#allowsMutation.bind(this),
 		});
+	}
+
+	/** 当前会话的可回放条目，包含仍在等待结果的调用 */
+	public get timeline(): readonly TConversationItem[] {
+		return this.#timeline.items;
+	}
+
+	/** 当前还没有跨过工具边界的增量正文 */
+	public get streamingText(): string | undefined {
+		return this.#active?.budget === undefined ? undefined : this.#active.preview ?? "";
 	}
 
 	/** 是否正在运行一个模型轮次 */
@@ -276,6 +295,71 @@ export class SessionRuntime {
 	/** 供界面同步显示提案、待答卡和保存后的答复 */
 	public get plan(): IPlanState {
 		return this.#records.plan;
+	}
+
+	/** 当前批准版本的实施状态，既不触发采样也不重放工具 */
+	public get progress(): ITaskProgress | undefined {
+		return this.#records.progress;
+	}
+
+	/**
+	 * 续接时重新核对工作区和已报告完成的文件，发现变化时撤回后续步骤
+	 * @param turn 用户主动开启的当前轮次
+	 * @param signal 当前轮次取消或预算到期的信号
+	 */
+	async #recheckProgress(turn: IActiveTurn, signal: AbortSignal): Promise<void> {
+		const task: ITaskProgress | undefined = this.progress;
+		if (task === undefined || task.invalidated !== undefined || turn.planning === true) {
+			return;
+		}
+
+		const workspace: ISessionWorkspace = await readSessionWorkspace(this.execution.workspaceRoot, signal);
+		if (!sameWorkspace(task.workspace, workspace)) {
+			this.#append({ type: "progress.updated", turnId: turn.id, change: { kind: "recheck", taskId: task.taskId } });
+			return;
+		}
+
+		for (const step of task.steps) {
+			if (step.status !== "completed" || step.files === undefined || step.files.length === 0) {
+				continue;
+			}
+
+			if (step.digest === undefined || step.digest !== await progressDigest(this.execution, step.files, signal)) {
+				this.#append({ type: "progress.updated", turnId: turn.id,
+					change: { kind: "recheck", taskId: task.taskId, taskStepId: step.taskStepId } });
+				break;
+			}
+		}
+	}
+
+	/**
+	 * 使用相同的声明预检和运行，只有正式轮次可改变实施状态
+	 * @param turn 允许报告进度的实施轮，预检时省略
+	 */
+	#progressTools(turn?: IActiveTurn): ToolSet | undefined {
+		/** 同一批次的多个报告按实际提交顺序读取状态 */
+		const current: () => ITaskProgress | undefined = (): ITaskProgress | undefined => this.progress;
+		/**
+		 * 仅在轮次有效且有匹配的模型调用时保存
+		 * @param update 已确认的步骤报告
+		 * @param toolCallId 本次真实调用编号
+		 * @param digest 通过执行后端核实的文本摘要
+		 */
+		const commit: (update: IProgressUpdate, toolCallId: string, digest?: string) => void = (
+			update: IProgressUpdate, toolCallId: string, digest?: string,
+		): void => {
+			const call: ICallReference | undefined = turn?.requests?.reference(toolCallId);
+			if (turn === undefined || this.#active !== turn || this.plan.active || call === undefined) {
+				throw new Error("进度报告不属于当前实施轮。");
+			}
+
+			turn.lifetime.signal.throwIfAborted();
+			turn.budget?.checkActivity();
+			this.#append({ type: "progress.updated", turnId: turn.id, change: { kind: "report", call, update, digest } });
+			this.#emit({ type: "update" });
+		};
+
+		return createProgressTools(current, this.execution, turn === undefined ? undefined : commit);
 	}
 
 	/** 上次成功保存的会话偏好 */
@@ -451,7 +535,8 @@ export class SessionRuntime {
 		const instructions: IProjectInstructions | undefined =
 			await readProjectInstructions(this.execution.workspaceRoot, signal);
 		await checkInteractiveInput(config, this.#modelInput(input.input), instructions, this.execution,
-			planning ? this.execution.workspaceRoot : undefined);
+			planning ? this.execution.workspaceRoot : undefined, this.#progressTools(),
+			this.#timeline.lateJobContext.bind(this.#timeline, true));
 		signal?.throwIfAborted();
 		return { input, instructions, config, planning };
 	}
@@ -755,6 +840,7 @@ export class SessionRuntime {
 		try {
 			const at: string = this.#journal?.append(data).at ?? new Date().toISOString();
 			this.#records.record(data, at);
+			this.#timeline.record(data, at);
 			this.#cachedReview = undefined;
 		} catch (error) {
 			this.#storageFailure = `会话写入失败，已停止调度。请核对已经执行的操作。 ${errorMessage(error, "")}`;
@@ -808,6 +894,7 @@ export class SessionRuntime {
 			} catch {
 				// 写入失败已冻结调度，界面仍需要收到后端确认过的结果
 				this.#records.record(data, new Date().toISOString());
+				this.#timeline.record(data);
 				this.#cachedReview = undefined;
 			}
 
@@ -855,6 +942,7 @@ export class SessionRuntime {
 		try {
 			const workspace: ISessionWorkspace | undefined = turn.planning === true
 				? await readSessionWorkspace(this.execution.workspaceRoot, signal) : undefined;
+			await this.#recheckProgress(turn, signal);
 			const instructions: IProjectInstructions | undefined = prepared === undefined
 				? await readProjectInstructions(this.execution.workspaceRoot, signal) : prepared.instructions;
 			signal.throwIfAborted();
@@ -910,10 +998,14 @@ export class SessionRuntime {
 		const text: string = status === "cancelled" ? "可以继续输入，先前的会话记录已保留。"
 			: this.#storageFailure ?? (exhausted === undefined ? message
 				: `${exhausted}已保存执行记录，发送新消息后可继续。`);
+		const failure: TSessionEventData = {
+			type: "turn.finished", turnId: turn.id, status, text, budget: limits, attempts: turn.requests?.attempts,
+			...(turn.preview === undefined || turn.preview.trim() === "" ? {} : { partial: excerpt(turn.preview) }),
+		};
 		try {
-			this.#append({ type: "turn.finished", turnId: turn.id, status, text, budget: limits,
-				attempts: turn.requests?.attempts });
+			this.#append(failure);
 		} catch {
+			this.#timeline.record({ ...failure, status: "failed", text: this.#storageFailure ?? text });
 			return { status: "failed", text: this.#storageFailure ?? text };
 		}
 
@@ -927,7 +1019,12 @@ export class SessionRuntime {
 	 */
 	#modelInput(prompt: string, current?: string): string {
 		// 直接续接和冷启动读取同一份最新事实，包括失败以后的后台结算
-		const previous: string | undefined = recoveryContext(this.#records.snapshot(), current);
+		let previous: string | undefined = recoveryContext(this.#records.snapshot(), current);
+		if (this.progress !== undefined) {
+			const progress: string = progressContext(this.progress);
+			previous = previous === undefined ? progress : previous + "\n\n" + progress;
+		}
+
 		return previous === undefined ? prompt : `${previous}\n\n当前用户输入：\n${prompt}`;
 	}
 
@@ -974,18 +1071,49 @@ export class SessionRuntime {
 		 */
 		const onToken: (token: string) => void = (token: string): void => {
 			if (!turn.lifetime.signal.aborted) {
+				turn.preview = (turn.preview ?? "") + token;
 				this.#emit({ type: "token", text: token });
 			}
 		};
 
+		const started: Map<string, number> = new Map();
 		/**
-		 * SDK 事件供当前显示，落盘由可信执行边界负责
+		 * 在派发前固定正文与工具的相对位置，实际操作另由可信边界结算
 		 * @param event 模型工具流的增量
 		 */
 		const onToolEvent: (event: TToolEvent) => void = (event: TToolEvent): void => {
-			if (!turn.lifetime.signal.aborted) {
-				this.#emit({ type: "tool", event });
+			if (turn.lifetime.signal.aborted) {
+				return;
 			}
+
+			const call: ICallReference | undefined = turn.requests?.reference(event.toolCallId);
+			if (call !== undefined && event.providerExecuted !== true) {
+				if (event.type === "tool-call") {
+					this.#append({
+						type: "tool.started", turnId: turn.id, tool: event.toolName, call,
+						...toolPreview(event.toolName, event.input),
+						...(turn.preview === undefined || turn.preview.trim() === "" ? {} : { lead: excerpt(turn.preview) }),
+					});
+					turn.preview = "";
+					started.set(call.toolCallId, performance.now());
+				} else if (event.type !== "tool-result" || event.preliminary !== true) {
+					const since: number | undefined = started.get(call.toolCallId);
+					started.delete(call.toolCallId);
+					if (event.type === "tool-result") {
+						this.#timeline.delivered(event.output);
+					}
+
+					// 实际写入与命令不能被 SDK 的通用结果覆盖，也无需再保存一份输出
+					if (!this.#timeline.hasOperation(turn.id, call)) {
+						this.#append({ type: "tool.finished", turnId: turn.id, call,
+							receipt: toolReceipt(event.toolName, event.type === "tool-error" ? event.error : event.output,
+								event.type === "tool-error", since === undefined ? undefined : Math.round(performance.now() - since)),
+						});
+					}
+				}
+			}
+
+			this.#emit({ type: "tool", event });
 		};
 
 		/**
@@ -999,6 +1127,7 @@ export class SessionRuntime {
 			const plan: IPlanState | undefined = this.#completedPlan(workspace, result.planOutcome);
 			this.#append({
 				type: "turn.finished", turnId: turn.id, status: "completed", text: result.text, history, usage: result.usage,
+				reportedJobs: this.#timeline.reportedJobs,
 				budget: budget.finish(), attempts: turn.requests?.attempts, ...(plan === undefined ? {} : { plan }),
 			});
 			turn.completed = result;
@@ -1006,8 +1135,9 @@ export class SessionRuntime {
 
 		turn.requests = new ModelRequests(budget);
 		return runAgentOutcome(config, this.#history, this.#modelInput(prompt, turn.id), {
+			progressTools: this.#progressTools(turn),
 			onToken, onToolEvent, beforeCommit, abortSignal: turn.lifetime.signal, executionSession: this.execution,
-			budget, requests: turn.requests,
+			budget, requests: turn.requests, lateJobContext: this.#timeline.lateJobContext.bind(this.#timeline),
 			...(instructions === undefined ? {} : { projectInstructions: instructions }),
 			...(workspace === undefined ? {} : { planRoot: workspace.executionRoot }),
 		});

@@ -7,7 +7,7 @@ import {
 	ScrollBoxRenderable, type StyledText, SyntaxStyle, TextAttributes, TextRenderable,
 } from "@opentui/core";
 
-import type { ITerminalState, IToolMessage, TTerminalMessage } from "./controller.js";
+import type { ITerminalState, TTerminalMessage } from "./controller.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
 
 interface IMessageRow {
@@ -30,6 +30,8 @@ interface IToolGroup {
 	expanded: boolean;
 	/** 连续成功的只读工具记录数 */
 	count: number;
+	/** 组中最先出现的两个不同目标 */
+	targets: string;
 }
 
 type TToolEntry = IMessageRow | IToolGroup;
@@ -54,8 +56,8 @@ function hasOpenDetails(entry: TToolEntry): boolean {
  * 检查本轮是否有正在等待工具结果的调用
  * @param message 当前活动轮次中的工具记录
  */
-function isCalling(message: IToolMessage): boolean {
-	return message.status === "执行中";
+function isCalling(message: TTerminalMessage): boolean {
+	return message.role === "tool" && message.status === "执行中";
 }
 
 /**
@@ -94,6 +96,8 @@ export class TerminalTranscript {
 	private selected: TToolEntry | undefined;
 	private toolEntries: readonly TToolEntry[] = [];
 	private lastStream: string | undefined;
+	private lastMessages: readonly TTerminalMessage[] | undefined;
+	private calling: boolean = false;
 
 	/**
 	 * 建立一个随内容变化保持位置的对话区
@@ -154,7 +158,48 @@ export class TerminalTranscript {
 	 * @param state 控制器当前提供的对话状态
 	 */
 	public update(state: ITerminalState): void {
-		const messages: readonly TTerminalMessage[] = [...state.messages, ...state.liveTools];
+		if (this.lastMessages !== state.messages) {
+			const release: (() => void) | undefined = this.anchorReadingPosition(state.messages);
+			this.lastMessages = state.messages;
+			this.calling = state.messages.some(isCalling);
+			this.updateRows(state.messages);
+			if (release !== undefined) {
+				this.view.afterLayout(release);
+			}
+		}
+
+		if (state.streamingText !== this.lastStream) {
+			this.lastStream = state.streamingText;
+			this.streaming.content = safeTerminalText(state.streamingText ?? "");
+			this.streamingRow.visible = state.streamingText !== undefined && state.streamingText !== "";
+		}
+
+		this.working.visible = state.streamingText === "" && !this.calling;
+	}
+
+	/**
+	 * 历史命令补上退出码后可能多占一行，用户上滚时锚定仍可见的原记录
+	 * @param messages 即将渲染的条目，清空会话或跟随底部时不加约束
+	 */
+	private anchorReadingPosition(messages: readonly TTerminalMessage[]): (() => void) | undefined {
+		if (messages.length === 0 || !this.bottomLink.visible) {
+			return undefined;
+		}
+
+		for (const [index, row] of this.orderedRows.entries()) {
+			if (row.message === messages[index] && this.intersectsViewport(row.root)) {
+				return this.view.anchor(row.root);
+			}
+		}
+
+		return undefined;
+	}
+
+	/**
+	 * 只在稳定条目发生变化时重新投影，逐 token 渲染不扫描历史行
+	 * @param messages 已按首次出现顺序排列的对话
+	 */
+	private updateRows(messages: readonly TTerminalMessage[]): void {
 		const current: Set<number> = new Set<number>();
 		const ordered: IMessageRow[] = [];
 		let rowsChanged: boolean = messages.length !== this.orderedRows.length;
@@ -187,14 +232,6 @@ export class TerminalTranscript {
 			this.orderedRows = ordered;
 			this.updateGroups();
 		}
-
-		if (state.streamingText !== this.lastStream) {
-			this.lastStream = state.streamingText;
-			this.streaming.content = safeTerminalText(state.streamingText ?? "");
-			this.streamingRow.visible = state.streamingText !== undefined && state.streamingText !== "";
-		}
-
-		this.working.visible = state.streamingText === "" && !state.liveTools.some(isCalling);
 	}
 
 	/** 回到最新一行并重新跟随新增内容，已在底部时交回快捷键 */
@@ -431,8 +468,20 @@ export class TerminalTranscript {
 	 */
 	private getGroup(id: number, members: readonly IMessageRow[]): IToolGroup {
 		const current: IToolGroup | undefined = this.groups.get(id);
+		const names: Set<string> = new Set();
+		for (const { message } of members) {
+			if (message.role === "tool" && message.target !== undefined && message.target !== "") {
+				names.add(safeTerminalText(message.target));
+				if (names.size === 2) {
+					break;
+				}
+			}
+		}
+
+		const targets: string = names.size === 0 ? "" : ` · ${[...names].join("、")}`;
 		if (current !== undefined) {
-			if (current.count !== members.length) {
+			if (current.count !== members.length || current.targets !== targets) {
+				current.targets = targets;
 				current.count = members.length;
 				this.updateTool(current);
 			}
@@ -446,7 +495,7 @@ export class TerminalTranscript {
 				onMouseDown: this.clickGroup.bind(this, id),
 			}),
 			expanded: members.some(hasOpenDetails),
-			count: members.length,
+			count: members.length, targets,
 		};
 		this.groups.set(id, group);
 		this.updateTool(group);
@@ -562,7 +611,7 @@ export class TerminalTranscript {
 		const selected: boolean = this.selected === entry;
 		entry.title.attributes = TextAttributes.BOLD | (selected ? TextAttributes.UNDERLINE : 0);
 		entry.title.fg = selected ? this.theme.accent : this.theme.muted;
-		entry.title.content = `${entry.expanded ? "▾" : "▸"} ${String(entry.count)} 项只读操作`;
+		entry.title.content = `${entry.expanded ? "▾" : "▸"} ${String(entry.count)} 项只读操作${entry.targets}`;
 	}
 
 	/**
@@ -575,14 +624,20 @@ export class TerminalTranscript {
 			const expanded: boolean = row.expanded;
 			const selected: boolean = this.selected === row;
 			row.title.attributes = TextAttributes.BOLD | (selected ? TextAttributes.UNDERLINE : 0);
-			row.title.fg = message.status === "失败" ? this.theme.error : selected ? this.theme.accent : this.theme.muted;
+			const failed: boolean = ["失败", "超时", "无法启动", "已拒绝", "不可用", "未找到"].includes(message.status);
+			row.title.fg = failed ? this.theme.error : selected ? this.theme.accent : this.theme.muted;
 			const exit: string = message.exitCode === undefined ? "" : ` (退出码 ${String(message.exitCode)})`;
-			row.title.content = `${expanded ? "↳" : "•"} ${safeTerminalText(message.name)} · ${message.status}${exit}`;
+			const target: string = message.target === undefined || message.target === "" ? ""
+				: ` · ${safeTerminalText(message.target)}`;
+			const title: string = `${expanded ? "↳" : "•"} ${safeTerminalText(message.name)}`;
+			row.title.content = `${title} · ${message.status}${exit}${target}`;
 			row.body.visible = expanded;
 			if (expanded) {
 				const detail: string = message.detail === undefined
 					? "" : `\n${message.detail.label}\n${safeTerminalText(message.detail.content)}`;
-				row.body.content = `输入\n${safeTerminalText(message.input)}${detail}`;
+				const metadata: string = message.metadata === undefined || message.metadata === "" ? ""
+					: `${safeTerminalText(message.metadata)}\n`;
+				row.body.content = `${metadata}输入\n${safeTerminalText(message.input)}${detail}`;
 			}
 
 			return;

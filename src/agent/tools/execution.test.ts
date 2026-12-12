@@ -6,6 +6,7 @@ import { asSchema, type Schema, type ToolCallOptions, type ToolSet } from "ai";
 import { evaluationTools } from "../../eval/single/tools.js";
 import { type HistoryTurn, SessionHistory } from "../context/sessionHistory.js";
 import type { IExecCommandInput, IExecutionCallContext, TExecutionResult } from "../execution/types.js";
+import { progressUpdateSchema } from "../sessions/progress.js";
 import { toolCatalog, toolGuidance, toolOutcome } from "./catalog.js";
 import { modelTools } from "./dispatch.js";
 import { createExecutionTools, type TExecutionToolSession } from "./execution.js";
@@ -26,6 +27,8 @@ function unexpectedCall(): never {
 function createFixture(available: boolean, methods: Partial<TExecutionToolSession> = {}): TExecutionToolSession {
 	return {
 		available,
+		gitWorkspace: process.cwd(),
+		findFiles: unexpectedCall,
 		execCommand: unexpectedCall,
 		writeStdin: unexpectedCall,
 		listExecutions: unexpectedCall,
@@ -47,8 +50,8 @@ function registerAvailableSession(): void {
 	assert.deepEqual(Object.keys(legacy), ["getCurrentDateTime"]);
 	assert.deepEqual(Object.keys(unavailable), Object.keys(legacy));
 	assert.deepEqual(Object.keys(available), [
-		...Object.keys(legacy), "execCommand", "writeStdin", "listExecutions", "stopExecution", "runCode",
-		"listFiles", "readFile", "searchFiles", "applyPatch",
+		...Object.keys(legacy), "readGit", "execCommand", "writeStdin", "listExecutions", "stopExecution", "runCode",
+		"listFiles", "findFiles", "readFile", "searchFiles", "applyPatch",
 	]);
 }
 
@@ -91,6 +94,10 @@ function validateReadingAndWriting(): void {
 	assert.deepEqual(tools.listFiles.inputSchema.parse({}), {});
 	assert.equal(tools.listFiles.inputSchema.safeParse({ directory: "a\u0000b" }).success, false);
 	assert.equal(tools.listFiles.inputSchema.safeParse({ limit: 101 }).success, false);
+	assert.equal(tools.findFiles.inputSchema.safeParse({ glob: "", limit: 1 }).success, false);
+	assert.equal(tools.searchFiles.inputSchema.safeParse({ query: "x", contextLines: 6 }).success, false);
+	assert.equal(tools.searchFiles.inputSchema.safeParse({ query: "x", mode: "regex" }).success, false);
+	assert.equal(tools.readFile.inputSchema.safeParse({ path: "文档.md", startColumn: 0 }).success, false);
 	assert.equal(tools.readFile.inputSchema.safeParse({ path: "文档.md", startLine: 0 }).success, false);
 	assert.equal(tools.readFile.inputSchema.safeParse({ path: "文档.md", maxLines: 201 }).success, false);
 	assert.deepEqual(tools.searchFiles.inputSchema.parse({ query: " [*] " }), { query: " [*] " });
@@ -135,17 +142,24 @@ function verifyModes(): void {
 	});
 	assert.ok(web);
 	const all: ToolSet = createTools(web, turn, undefined, session);
-	assert.equal(Object.keys(all).length, 13);
-	assert.equal(Object.keys(createTools(undefined, turn, undefined, session)).length, 12);
+	assert.equal(Object.keys(all).length, 15);
+	assert.equal(Object.keys(createTools(undefined, turn, undefined, session)).length, 14);
 	assert.equal(Object.keys(createTools(web, turn)).length, 4);
 	assert.equal(Object.keys(createTools(undefined, turn)).length, 3);
 	const planning: ToolSet = createTools(web, turn, undefined, session, plan);
 	assert.deepEqual(Object.keys(planning), [
-		"searchHistory", "readHistoryItem", "askUser", "proposePlan", "readGit", "listFiles", "readFile", "searchFiles",
+		"searchHistory", "readHistoryItem", "askUser", "proposePlan", "readGit",
+		"listFiles", "findFiles", "readFile", "searchFiles",
 	]);
 	assert.equal(Object.keys(createTools(web, turn, undefined, createFixture(false), plan)).length, 5);
-	assert.equal(toolCatalog.size, 16);
-	assert.deepEqual(new Set([...Object.keys(all), ...Object.keys(planning)]), new Set(toolCatalog.keys()));
+	assert.equal(toolCatalog.size, 18);
+	const progress: ToolSet = { updateProgress: { inputSchema: progressUpdateSchema } };
+	const approved: ToolSet = createTools(web, turn, undefined, session, undefined, progress);
+	assert.ok(approved["updateProgress"]);
+	assert.equal(all["updateProgress"], undefined);
+	assert.equal(createTools(web, turn, undefined, session, plan, progress)["updateProgress"], undefined);
+	assert.equal(all["readGit"]?.inputSchema, planning["readGit"]?.inputSchema);
+	assert.deepEqual(new Set([...Object.keys(approved), ...Object.keys(planning)]), new Set(toolCatalog.keys()));
 	assert.doesNotMatch(toolGuidance(planning), /applyPatch|execCommand|webSearch/u);
 	assert.match(toolGuidance(planning), /readGit/u);
 	const declarations: ToolSet = modelTools(all);
@@ -180,7 +194,7 @@ function interpretEvidence(): void {
 	assert.deepEqual(toolOutcome("execCommand", { status: "exited", exitCode: 1 }), { status: "失败", exitCode: 1 });
 }
 
-void test("createTools 仅在 executionSession 可用时注册九个本地工具", registerAvailableSession);
+void test("createTools 仅在 executionSession 可用时注册本地文件和 Git 工具", registerAvailableSession);
 void test("toolCatalog 保持实施、Plan、模型和 eval 的模式与 schema 一致", verifyModes);
 void test("toolOutcome 区分 readGit 不可用、空结果、未知与作业结算", interpretEvidence);
 void test("execCommand 与 runCode 保留原始命令并校验等待、超时和输入模式", validateCommandInput);

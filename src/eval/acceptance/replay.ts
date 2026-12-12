@@ -39,7 +39,7 @@ function verifyJournal(state: string, prompt: string, requests: number): void {
 	}
 
 	assert.deepEqual(types, [
-		"session.created", "turn.started", "operation.started", "operation.finished", "turn.finished",
+		"session.created", "turn.started", "tool.started", "operation.started", "operation.finished", "turn.finished",
 	]);
 }
 

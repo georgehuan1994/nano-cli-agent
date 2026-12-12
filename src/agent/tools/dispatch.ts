@@ -44,6 +44,7 @@ export async function dispatchTools(
 	onEvent: (event: TToolEvent) => void, budget?: TurnBudget,
 ): Promise<ToolModelMessage> {
 	const ids: Set<string> = new Set();
+	let waiting: boolean = false;
 	for (const call of calls) {
 		if (call.providerExecuted === true || ids.has(call.toolCallId) || call.toolCallId.trim() === "" ||
 			call.toolName.trim() === "") {
@@ -72,6 +73,10 @@ export async function dispatchTools(
 		abortSignal.throwIfAborted();
 		budget?.checkActivity();
 		onEvent(call);
+		if (waiting) {
+			return fail("上一个 waitForExit 尚未确认作业结算，本次未执行。请先核对作业状态，再请求依赖结果的操作。");
+		}
+
 		if (definition?.execute === undefined || !(definition.inputSchema instanceof z.ZodType)) {
 			return fail("本轮未开放该工具，请根据当前工具清单选择。");
 		}
@@ -132,7 +137,15 @@ export async function dispatchTools(
 		if (parallel) {
 			pending.push(execute(call));
 		} else {
-			content.push(await execute(call));
+			const result: TResult = await execute(call);
+			content.push(result);
+			// 显式要求结算后再继续时，软等待超时或作业不存在均不能让后续读取误用旧产物
+			if (call.toolName === "writeStdin" && call.input instanceof Object &&
+				"waitForExit" in call.input && call.input.waitForExit === true) {
+				const value: TResult["output"]["value"] = result.output.value;
+				const status: unknown = value instanceof Object && "status" in value ? value["status"] : undefined;
+				waiting = status !== "exited" && status !== "timed_out" && status !== "stopped" && status !== "spawn_failed";
+			}
 		}
 	}
 

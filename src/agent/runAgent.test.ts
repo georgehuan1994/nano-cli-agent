@@ -462,6 +462,55 @@ function toolCall(index: number, id: string, name: string, args: object): object
 }
 
 /**
+ * 通过出站请求核对剩余预算、无进展提醒与晚到作业只对下一步生效
+ * @param context 拦截模拟模型的 HTTP 请求
+ */
+async function closingAndJobHints(context: TestContext): Promise<void> {
+	const budget: TurnBudget = new TurnBudget({ maxRequests: 3 });
+	const prompts: string[] = [];
+	/** 返回第二步准备之前确认的历史作业 */
+	function lateJobContext(): string | undefined {
+		return prompts.length === 0 ? undefined : "J7 exited 5";
+	}
+
+	/** 只校验最终反馈，忽略流式增量 */
+	function onToken(): void {}
+
+	/**
+	 * 先重复同一个失败的历史查询，最后请求给出阻塞说明
+	 * @param input 传输目标地址
+	 * @param init 请求序列化后的消息体
+	 */
+	async function fetchModel(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+		const request: IChatRequest = await new Request(input, init).json() as IChatRequest;
+		prompts.push(String(request.messages[0]?.content));
+		if (prompts.length < 3) {
+			return streamCompletion({ role: "assistant", tool_calls: [
+				toolCall(0, "lookup-" + String(prompts.length), "readHistoryItem", { id: "absent" }),
+			] }, "tool_calls");
+		}
+
+		return streamCompletion({ role: "assistant", content: "无法回查" }, "stop");
+	}
+
+	context.mock.method(globalThis, "fetch", fetchModel);
+	try {
+		const result: IRunResult = await runAgent(config, messages, { onToken, budget, lateJobContext });
+		assert.equal(result.text, "无法回查");
+		assert.equal(prompts.length, 3);
+		assert.doesNotMatch(prompts[0] ?? "", /waitForExit|reuse existing code|J7|Change strategy/u);
+		assert.match(prompts[1] ?? "", /remaining including this one: 2.*J7 exited 5/su);
+		assert.doesNotMatch(prompts[1] ?? "", /Change strategy/u);
+		assert.match(prompts[2] ?? "", /remaining including this one: 1.*Change strategy/su);
+		assert.equal(budget.snapshot().requests, 3);
+	} finally {
+		budget.finish();
+	}
+}
+
+void test("runAgent 向 Chat Completions 反馈晚到作业、相同错误与剩余请求数", closingAndJobHints);
+
+/**
  * 验证兼容 DeepSeek 模型回传推理并在切到另一模型时只保留可移植历史
  * @param context 用于拦截兼容网关请求
  */
