@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { inspect, stripVTControlCharacters } from "node:util";
 
 import { captureToolText } from "../agent/context/sessionHistory.js";
@@ -14,11 +15,14 @@ import {
 import type { IPlanState } from "../agent/sessions/plan.js";
 import { type IRecordedEffect, unsettledEffect } from "../agent/sessions/recovery.js";
 import type { ISessionReview } from "../agent/sessions/review.js";
-import { type IPreparedReferencedTurn, SessionRuntime, type TRuntimeEvent } from "../agent/sessions/runtime.js";
+import {
+	type IPreparedReferencedTurn, SessionRuntime, type TInputDecision, type TRuntimeEvent,
+} from "../agent/sessions/runtime.js";
 import {
 	type IRecentProject, type ISessionJournal, type ISessionSummary, type ISessionWorkspace, readSessionWorkspace,
 	type SessionStore,
 } from "../agent/sessions/store.js";
+import { toolOutcome } from "../agent/tools/catalog.js";
 import { formatDoctorResult, runDoctor } from "../doctor.js";
 import type { TResumeRequest } from "../interactiveOptions.js";
 import {
@@ -135,10 +139,31 @@ export interface ITerminalState {
 	readonly planBlocked?: boolean;
 	/** 配置无效时保留编辑稿，允许先通过模型命令修复 */
 	readonly modelError?: string | undefined;
+	/** 当前会话与 profile 的修订号，防止预检期间先切走再切回 */
+	readonly modelRevision?: number;
 	/** 当前需要用户选择或阅读的本地面板 */
 	readonly choice?: ITerminalChoice | undefined;
 	/** 因输入超限而未完成，可恢复到编辑区的原始草稿 */
 	readonly failedDraft?: IFailedDraft | undefined;
+}
+
+export interface IModelInput {
+	/** 由编辑器为本次主动提交生成的身份 */
+	readonly inputId: string;
+	/** 编辑器中的原文，引用展开内容另传 */
+	readonly prompt: string;
+	/** 按下 Enter 时的会话，未保存时为空 */
+	readonly sessionId: string | undefined;
+	/** 用户确认发送时看到的执行根 */
+	readonly workspaceRoot: string;
+	/** 预检开始时的模型选择修订号 */
+	readonly modelRevision: number;
+	/** 起草时使用只读规划模式 */
+	readonly planning: boolean;
+	/** 原稿预检时读取的引用，发送前核对其归属 */
+	readonly references?: IFileReferenceInput | undefined;
+	/** 编辑器已修改或撤回当前版本时取消等待接纳 */
+	readonly signal?: AbortSignal;
 }
 
 interface IFailedDraft {
@@ -322,62 +347,6 @@ function formatToolValue(value: unknown): string {
 			: inspect(value, { customInspect: false, depth: 10, maxArrayLength: 100, maxStringLength: 32_768 });
 	const captured: ReturnType<typeof captureToolText> = captureToolText(safeText(formatted));
 	return captured.truncated ? `${captured.text}\n[显示已截断]` : captured.text;
-}
-
-const readOnlyTools: ReadonlySet<string> = new Set([
-	"getCurrentDateTime", "listExecutions", "listFiles", "readFile", "readHistoryItem", "searchFiles", "searchHistory",
-	"webSearch",
-]);
-const toolsWithOutcomes: ReadonlySet<string> = new Set([
-	"applyPatch", "execCommand", "listFiles", "readFile", "runCode", "searchFiles", "stopExecution", "writeStdin",
-]);
-type TToolOutcome = Pick<IToolMessage, "status" | "exitCode" | "readOnly">;
-
-/**
- * 把实际工具结果和 SDK 的成功交付分别解释为界面状态
- * @param name 生产工具名
- * @param output 工具交回 SDK 的结果
- */
-function toolOutcome(name: string, output: unknown): TToolOutcome {
-	if (!toolsWithOutcomes.has(name)) {
-		return readOnlyTools.has(name) ? { status: "已完成", readOnly: true } : { status: "已完成" };
-	}
-
-	if (!(output instanceof Object) || !("status" in output)) {
-		return { status: "待核实" };
-	}
-
-	switch (output.status) {
-		case "ok":
-			return readOnlyTools.has(name) ? { status: "已完成", readOnly: true } : { status: "已完成" };
-		case "binary":
-		case "applied":
-			return { status: "已完成" };
-		case "conflict":
-			return "applied" in output && Array.isArray(output.applied) && output.applied.length > 0
-				? { status: "部分完成" } : { status: "失败" };
-		case "exited": {
-			const code: unknown = "exitCode" in output ? output.exitCode : undefined;
-			return typeof code === "number" ? { status: code === 0 ? "通过" : "失败", exitCode: code } : { status: "待核实" };
-		}
-
-		case "running":
-			return { status: "已启动" };
-		case "stopping":
-			return { status: "回收中" };
-		case "stopped":
-			return { status: name === "stopExecution" ? "已完成" : "失败" };
-		case "denied":
-		case "unavailable":
-		case "spawn_failed":
-		case "cancelled":
-		case "not_found":
-		case "invalid_input":
-		case "timed_out":
-			return { status: "失败" };
-	}
-
-	return { status: "待核实" };
 }
 
 /**
@@ -684,6 +653,7 @@ export class TerminalController {
 			planning: plan.active,
 			planBlocked: plan.question !== undefined || plan.answer !== undefined || plan.proposal !== undefined,
 			modelError: modelError(nextModel),
+			modelRevision: this.#modelRevision,
 			choice: this.#choiceView() ?? this.#planChoice(plan),
 			failedDraft: this.#failedDraft,
 		};
@@ -751,7 +721,8 @@ export class TerminalController {
 		const prepared: IPreparedReferencedTurn = await runtime.prepareReferencedTurn(input, signal);
 		if (this.#runtime !== runtime || this.#modelRevision !== modelRevision || runtime.plan.active !== planning ||
 			this.#transition !== undefined || runtime.busy || runtime.readOnly ||
-			this.#exitRequested || this.#approvals.active !== undefined) {
+			this.#exitRequested || this.#approvals.active !== undefined || this.#sessionPicker !== undefined ||
+			runtime.plan.question !== undefined || runtime.plan.answer !== undefined || runtime.plan.proposal !== undefined) {
 			throw new Error("会话已变化，请重新发送带引用的草稿。");
 		}
 
@@ -842,48 +813,73 @@ export class TerminalController {
 			}
 		}
 
+		// 兼容需要等到轮次结束的调用方，编辑器直接消费接纳决定
+		const decision: TInputDecision = await this.submitInput({
+			inputId: randomUUID(), prompt, references, sessionId: this.#runtime.sessionId,
+			workspaceRoot: safeText(this.#workspaceRoot), modelRevision: this.#modelRevision,
+			planning: this.#runtime.plan.active,
+		});
+		if (decision.status === "started") {
+			await decision.completion;
+		}
+	}
+
+	/**
+	 * 在预检结束及首轮创建日志后重新核对输入所属的会话和模型
+	 * @param input 按下 Enter 时冻结的发送条件
+	 */
+	#inputChanged(input: IModelInput): boolean {
+		return input.signal?.aborted === true || this.#isExiting() || this.#transition !== undefined ||
+			this.#sessionPicker !== undefined || this.#approvals.active !== undefined ||
+			input.modelRevision !== this.#modelRevision || input.workspaceRoot !== safeText(this.#workspaceRoot) ||
+			input.planning !== this.#runtime.plan.active;
+	}
+
+	/**
+	 * 只将当前版本的普通输入交给运行时，接纳后即可继续编辑下一条
+	 * @param input 发送时的会话、原稿和预检快照
+	 */
+	public async submitInput(input: IModelInput): Promise<TInputDecision> {
+		const { inputId, prompt, references }: IModelInput = input;
 		const runtime: SessionRuntime = this.#runtime;
+		if (inputId.trim() === "" || prompt.trim() === "" || parseTerminalCommand(prompt) !== undefined) {
+			return { status: "rejected", inputId, reason: "请输入有效的模型消息。" };
+		}
+
+		if (input.sessionId !== runtime.sessionId || this.#inputChanged(input)) {
+			return { status: "rejected", inputId, reason: "草稿、会话或模型已变化，请核对后重新发送。" };
+		}
+
 		const selection: IModelSelection = this.#modelSelection();
-		if (runtime.busy || runtime.readOnly || this.#transition !== undefined || this.#sessionPicker !== undefined ||
-			runtime.plan.question !== undefined || runtime.plan.answer !== undefined || runtime.plan.proposal !== undefined ||
-			selection.config === undefined) {
-			return;
+		if (selection.config === undefined) {
+			return { status: "rejected", inputId, reason: modelError(selection) ?? "当前模型配置不可用。" };
 		}
 
 		const draft: IPreparedDraft | undefined = references === undefined
 			? undefined : this.#preparedDrafts.get(references);
 		if (references !== undefined) {
 			if (draft?.runtime !== runtime || draft.prompt !== prompt || draft.modelRevision !== this.#modelRevision) {
-				return;
+				return { status: "rejected", inputId, reason: "文件引用预检已过期，请重新发送。" };
 			}
 
 			this.#preparedDrafts.delete(references);
 		}
 
-		// Plan 的工作区不会产生输入历史文件，原稿由会话日志保存
-		if (!runtime.plan.active) {
-			appendInputHistory(prompt, this.#workspaceRoot);
-			this.#inputHistory = deduplicateInputHistory([...this.#inputHistory, prompt]);
-		}
-
-		if (this.#store !== undefined && this.#runtime.sessionId === undefined) {
+		if (this.#store !== undefined && runtime.sessionId === undefined) {
 			try {
-				await this.#switchSession("first-turn", this.#runtime.execution.scope);
+				await this.#switchSession("first-turn", runtime.execution.scope);
 			} catch (error) {
-				this.#reportSessionError(error);
-				return;
+				return { status: "rejected", inputId, reason: error instanceof Error ? error.message : "无法创建会话。" };
 			}
 
-			if (!this.#canSubmitManaged()) {
-				return;
+			if (this.#runtime.sessionId === undefined || this.#inputChanged(input)) {
+				return { status: "rejected", inputId, reason: "创建会话期间输入已失效，请重新发送。" };
 			}
 		}
 
 		try {
 			this.#submittedDraft = prompt;
-			await this.#runtime.startTurn(prompt, draft?.prepared);
-		} catch (error) {
-			this.#reportSessionError(error);
+			return this.#runtime.submitInput(inputId, prompt, draft?.prepared);
 		} finally {
 			this.#submittedDraft = undefined;
 		}
@@ -992,11 +988,6 @@ export class TerminalController {
 		return this.#exitRequested;
 	}
 
-	/** 只有已打开持久化日志且未退出时才发送延迟的模型输入 */
-	#canSubmitManaged(): boolean {
-		return this.#runtime.sessionId !== undefined && !this.#isExiting();
-	}
-
 	/** 等待模型取消与本次终端会话持有的进程和文件操作退出 */
 	public close(): Promise<void> {
 		this.requestExit();
@@ -1095,7 +1086,8 @@ export class TerminalController {
 			const { version, goal, steps, acceptance }: NonNullable<IPlanState["proposal"]> = plan.proposal;
 			const text: string = [goal, "", "步骤", ...steps, "", "验收", ...acceptance].join("\n");
 			choice = {
-				id: `proposal-${String(version)}`, title: `Plan · 版本 ${String(version)}`, text,
+				id: `proposal-${this.#runtime.sessionId ?? "local"}-${String(version)}`,
+				title: `Plan · 版本 ${String(version)}`, text,
 				options: ["修订", "批准并实施", "退出 Plan"],
 			};
 		}
@@ -1734,6 +1726,7 @@ export class TerminalController {
 			return;
 		}
 
+		this.#modelRevision++;
 		const change: Promise<void> = this.#openProject(project);
 		this.#transition = change;
 		this.#terminalWrites.abort();
@@ -1953,6 +1946,11 @@ export class TerminalController {
 			return;
 		}
 
+		// 首轮仅为当前空白会话取得持久身份，其他切换使待发输入失效
+		if (destination !== "first-turn") {
+			this.#modelRevision++;
+		}
+
 		const change: Promise<void> = destination === "new"
 			? this.#replaceRuntime(scope) : this.#openSession(this.#store, id, scope);
 		this.#transition = change;
@@ -2072,6 +2070,12 @@ export class TerminalController {
 		const active: IActiveView | undefined = this.#active;
 		switch (event.type) {
 			case "turn.started":
+				// 仅在接纳后保存普通对话历史，Plan 及被拒收的输入不写入工作区
+				if (this.#submittedDraft !== undefined && !this.#runtime.plan.active) {
+					appendInputHistory(event.prompt, this.#workspaceRoot);
+					this.#inputHistory = deduplicateInputHistory([...this.#inputHistory, event.prompt]);
+				}
+
 				this.#activeModel = this.#modelSelection();
 				this.#failedDraft = undefined;
 				this.#appendText("user", event.prompt);
@@ -2111,6 +2115,9 @@ export class TerminalController {
 					}
 
 					this.#messages = [...this.#messages, ...tools];
+					if (event.status !== "completed" && active.text.trim() !== "") {
+						this.#appendText("assistant", `[部分内容，本轮未完成]\n${active.text}`);
+					}
 				}
 
 				this.#appendText(

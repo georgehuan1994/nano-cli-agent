@@ -1,4 +1,5 @@
 import type { IExecutionReport } from "../execution/types.js";
+import type { ICallReference } from "../modelRequests.js";
 import type { ISessionPreferences, IVerificationSource } from "./events.js";
 import { initialPlanState, type IPlanState } from "./plan.js";
 import type { TSessionEvent, TSessionEventData } from "./store.js";
@@ -6,6 +7,8 @@ import type { TSessionEvent, TSessionEventData } from "./store.js";
 type TFinishedTurn = Extract<TSessionEventData, { type: "turn.finished" }>;
 
 export interface IRecordedEffect {
+	/** 模型请求与该操作的关联，兼容没有调用编号的历史 */
+	readonly call?: ICallReference;
 	/** 操作意图横跨启动、结果和作业退出使用的 ID */
 	readonly id: string;
 	/** 有副作用的执行工具名 */
@@ -23,6 +26,8 @@ export interface IRecordedEffect {
 }
 
 export interface IRecordedTurn {
+	/** 已接收草稿的身份，用于重建接纳结果 */
+	readonly inputId?: string;
 	/** 保存原始用户输入的稳定轮次 ID */
 	readonly id: string;
 	/** 当时用户实际发送的文字 */
@@ -108,6 +113,7 @@ export class SessionRecords {
 
 			this.#turns.set(data.turnId, {
 				id: data.turnId, prompt: data.prompt, effects: new Map(),
+				...(data.inputId === undefined ? {} : { inputId: data.inputId }),
 				...(data.rerunOf === undefined ? {} : { rerunOf: data.rerunOf }),
 			});
 			return;
@@ -128,7 +134,8 @@ export class SessionRecords {
 
 				break;
 			case "operation.started":
-				turn.effects.set(data.operationId, { id: data.operationId, tool: data.tool, target: data.target });
+				turn.effects.set(data.operationId, { id: data.operationId, tool: data.tool, target: data.target,
+					...(data.call === undefined ? {} : { call: data.call }) });
 				break;
 			case "operation.finished": {
 				const effect: IRecordedEffect | undefined = turn.effects.get(data.operationId);
@@ -192,8 +199,9 @@ export function unsettledEffect(effect: IRecordedEffect): boolean {
 /**
  * 生成仅在用户主动发送下一轮时合入输入的续接材料
  * @param recovery 已恢复的会话事实
+ * @param current 正在准备输入的轮次，不能把它当作未完成历史
  */
-export function recoveryContext(recovery: ISessionRecovery): string | undefined {
+export function recoveryContext(recovery: ISessionRecovery, current?: string): string | undefined {
 	// 待处理的 Plan 答案已有可信副本，直接续接可避免重复拼接未完成轮的输入
 	if (recovery.plan.answer !== undefined) {
 		return undefined;
@@ -203,7 +211,7 @@ export function recoveryContext(recovery: ISessionRecovery): string | undefined 
 	const turns: readonly IRecordedTurn[] = recovery.turns;
 	for (let index: number = turns.length - 1; index >= 0 && pending.length < 24; index--) {
 		const turn: IRecordedTurn | undefined = turns[index];
-		if (turn?.rerunOf !== undefined) {
+		if (turn?.rerunOf !== undefined || turn?.id === current) {
 			continue;
 		}
 
@@ -211,7 +219,13 @@ export function recoveryContext(recovery: ISessionRecovery): string | undefined 
 			break;
 		}
 
-		const lines: string[] = [`上次未完成的用户请求：${excerpt(turn.prompt)}`];
+		// 用户在任何操作发生前取消的输入不需要续接，也不应变成下一轮的隐含目标
+		if (turn.finish?.status === "cancelled" && turn.effects.size === 0) {
+			continue;
+		}
+
+		const label: string = turn.finish?.status === "cancelled" ? "已取消的请求，仅作历史背景，请勿自动继续" : "上次未完成的用户请求";
+		const lines: string[] = [`${label}：${excerpt(turn.prompt)}`];
 		for (const effect of turn.effects.values()) {
 			if (pending.length + lines.length >= 24) {
 				lines.push("还有其他操作，可从会话记录核对。");

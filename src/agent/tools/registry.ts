@@ -2,6 +2,7 @@ import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 
 import type { HistoryTurn } from "../context/sessionHistory.js";
+import { toolCatalog } from "./catalog.js";
 import { createExecutionTools, type TExecutionToolSession } from "./execution.js";
 import { createHistoryTools } from "./history.js";
 import type { IWebSearchTool } from "./webSearch.js";
@@ -45,22 +46,29 @@ export function createTools(
 	executionSession?: TExecutionToolSession,
 	planTools?: ToolSet,
 ): ToolSet {
-	const historyTools: ToolSet = turn === undefined ? {} : createHistoryTools(turn, pageLimit);
-	const execution: ReturnType<typeof createExecutionTools> | undefined =
-		executionSession?.available === true ? createExecutionTools(executionSession) : undefined;
-	if (planTools !== undefined) {
-		return {
-			...historyTools, ...planTools,
-			...(execution === undefined ? {} : {
-				listFiles: execution.listFiles, readFile: execution.readFile, searchFiles: execution.searchFiles,
-			}),
-		};
+	const sources: Partial<Record<"time" | "search" | "history" | "execution" | "plan", ToolSet>> = {
+		time: timeTools,
+		...(webSearch === undefined ? {} : { search: { webSearch } }),
+		...(turn === undefined ? {} : { history: createHistoryTools(turn, pageLimit) }),
+		...(executionSession?.available === true ? { execution: createExecutionTools(executionSession) } : {}),
+		...(planTools === undefined ? {} : { plan: planTools }),
+	};
+	const mode: "plan" | "implement" = planTools === undefined ? "implement" : "plan";
+	const tools: ToolSet = {};
+	for (const [source, definitions] of Object.entries(sources)) {
+		for (const name of Object.keys(definitions)) {
+			if (toolCatalog.get(name)?.source !== source) {
+				throw new Error(`工具 ${name} 未登记或与已有能力冲突。`);
+			}
+		}
 	}
 
-	return {
-		...timeTools,
-		...(webSearch === undefined ? {} : { webSearch }),
-		...historyTools,
-		...execution,
-	};
+	for (const [name, policy] of toolCatalog) {
+		const definition: ToolSet[string] | undefined = sources[policy.source]?.[name];
+		if (definition !== undefined && (policy.mode === "both" || policy.mode === mode)) {
+			tools[name] = definition;
+		}
+	}
+
+	return tools;
 }

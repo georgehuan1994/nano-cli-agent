@@ -12,7 +12,7 @@ import {
 import { ExecutionSession } from "../../agent/execution/session.js";
 import { SYSTEM_PROMPT } from "../../agent/system/prompt.js";
 import { createExecutionTools } from "../../agent/tools/execution.js";
-import { EVALUATION_TOOL_GUIDANCE } from "../single/tools.js";
+import { evaluationGuidance } from "../single/tools.js";
 import { MockExecutionBackend } from "./backend.js";
 import type { TMultiturnCase } from "./cases.js";
 import type { IWorkspaceOperation } from "./workspace.js";
@@ -73,12 +73,13 @@ export async function runMultiturnCase(
 	});
 	let result: GenerateTextResult<ReturnType<typeof createExecutionTools>, never>;
 	try {
+		const tools: ReturnType<typeof createExecutionTools> = createExecutionTools(session);
 		result = await generateText({
 			model,
-			system: `${SYSTEM_PROMPT} ${EVALUATION_TOOL_GUIDANCE}`,
+			system: `${SYSTEM_PROMPT} ${evaluationGuidance(tools)}`,
 			// 预填历史的工具名与调用标识保留原样，本轮工具使用当前定义
 			...(data.messages === undefined ? { prompt: data.prompt } : { messages: data.messages }),
-			tools: createExecutionTools(session),
+			tools,
 			stopWhen: stepCountIs(data.config.maxSteps),
 			...(telemetry === undefined ? {} : { experimental_telemetry: telemetry }),
 		});

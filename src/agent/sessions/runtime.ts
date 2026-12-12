@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 
 import { traceTurn } from "../../laminar.js";
 import type { IOpenAIConfig, ITokenUsageInfo } from "../../types.js";
+import { modelApiType, usesDeepSeekChat } from "../config.js";
 import { ContextWindowError } from "../context/contextWindow.js";
 import { type IHistoryCommit, SessionHistory } from "../context/sessionHistory.js";
 import {
@@ -12,12 +13,14 @@ import type {
 	IExecutionCallContext, IExecutionFailure, IExecutionReport, ILaunchRequest, IRecordedExecution,
 	TExecutionIntent, TExecutionResult, TRecordedExecutionResult,
 } from "../execution/types.js";
+import { ModelRequests } from "../modelRequests.js";
 import {
 	checkInteractiveInput, type IGatewayFailure, type IRunResult, runAgentOutcome, type TRunOutcome, type TToolEvent,
 } from "../runAgent.js";
 import {
 	findProjectInstructionsPath, type IProjectInstructions, readProjectInstructions,
 } from "../system/projectInstructions.js";
+import { canSearchWeb } from "../tools/webSearch.js";
 import { type ITurnBudgetSnapshot, TurnBudget } from "../turnBudget.js";
 import type { ISessionPreferences, IVerificationSource } from "./events.js";
 import type { IFileReferenceInput } from "./fileReferences.js";
@@ -34,6 +37,8 @@ interface IActiveTurn {
 	readonly lifetime: AbortController;
 	/** 只有模型轮次计入模型请求和活动时间 */
 	readonly budget?: TurnBudget;
+	/** 当前模型循环的实际请求和调用关系，手工重跑不建立 */
+	requests?: ModelRequests;
 	/** 本轮开始时处于只读规划模式 */
 	readonly planning?: boolean;
 	/** 已经越过执行边界的重跑由操作记录提供结果 */
@@ -52,6 +57,26 @@ export interface IPreparedReferencedTurn {
 	/** 预检时生效的操作模式 */
 	readonly planning: boolean;
 }
+
+interface IStartedInput {
+	/** 已按当前会话的写入策略接纳输入 */
+	readonly status: "started";
+	/** 用户此次主动发送的稳定身份 */
+	readonly inputId: string;
+	/** 日志中与该输入唯一对应的轮次 */
+	readonly turnId: string;
+	/** 单独等待执行结束，具体结局通过 turn.finished 发布 */
+	readonly completion: Promise<void>;
+}
+
+export type TInputDecision = IStartedInput | {
+	/** 本次发送未创建轮次 */
+	readonly status: "rejected";
+	/** 重投时复用原决定的输入身份 */
+	readonly inputId: string;
+	/** 供编辑器展示的拒收原因 */
+	readonly reason: string;
+};
 
 export type TRuntimeEvent = {
 	/** 只给界面提供即时变化，磁盘只保存结构化的轮次终态 */
@@ -165,6 +190,7 @@ export class SessionRuntime {
 	readonly #listeners: Set<TRuntimeListener> = new Set();
 	readonly #approve: THostApprover | undefined;
 	readonly #records: SessionRecords;
+	readonly #inputs: Map<string, TInputDecision> = new Map();
 	readonly #restoredIds: ReadonlySet<string>;
 	#cachedReview: ISessionReview | undefined;
 	#active: IActiveTurn | undefined;
@@ -172,7 +198,6 @@ export class SessionRuntime {
 	#closing: Promise<void> | undefined;
 	#checkingRules: Promise<string | undefined> | undefined;
 	#rules: string = "尚未检查";
-	#recoveredInput: string | undefined;
 	#notice: string | undefined;
 	#storageFailure: string | undefined;
 	#usage: ITokenUsageInfo | undefined;
@@ -193,10 +218,15 @@ export class SessionRuntime {
 		const restoredIds: Set<string> = new Set();
 		for (const turn of this.recovery.turns) {
 			restoredIds.add(turn.id);
+			if (turn.inputId !== undefined) {
+				// 重开时即使只有开始记录，也不能重发已经接纳的输入
+				this.#inputs.set(turn.inputId, {
+					status: "started", inputId: turn.inputId, turnId: turn.id, completion: Promise.resolve(),
+				});
+			}
 		}
 
 		this.#restoredIds = restoredIds;
-		this.#recoveredInput = recoveryContext(this.recovery);
 		this.#restoreHistory(options.workspace);
 		this.execution = new ExecutionSession({
 			workspaceRoot: options.workspaceRoot,
@@ -312,7 +342,7 @@ export class SessionRuntime {
 		}
 
 		await this.#startTurn(`实施已批准的计划 v${String(version)}\n\n目标\n${proposal.goal}\n\n步骤\n` +
-			`${proposal.steps.join("\n")}\n\n验收项\n${proposal.acceptance.join("\n")}`, undefined, proposal);
+			`${proposal.steps.join("\n")}\n\n验收项\n${proposal.acceptance.join("\n")}`, undefined, proposal).completion;
 	}
 
 	/**
@@ -346,7 +376,7 @@ export class SessionRuntime {
 			throw new Error("当前没有可继续的已保存答案。");
 		}
 
-		await this.#startTurn(answer.text);
+		await this.#startTurn(answer.text).completion;
 	}
 
 	/** 对有副作用的直接执行入口和模型工具应用同一个模式约束 */
@@ -427,24 +457,55 @@ export class SessionRuntime {
 	}
 
 	/**
-	 * 先持久化用户输入，再运行其单独的模型轮次
+	 * 为已有调用方保留等待本轮运行结束的入口
 	 * @param prompt 未经裁剪的用户原始输入
 	 * @param prepared 已校验的文件引用及规则快照
 	 */
 	public async startTurn(prompt: string, prepared?: IPreparedReferencedTurn): Promise<void> {
-		if (this.busy || this.readOnly || this.#closing !== undefined) {
-			return;
+		const decision: TInputDecision = this.submitInput(randomUUID(), prompt, prepared);
+		if (decision.status === "started") {
+			await decision.completion;
+		} else if (!this.busy && !this.readOnly && this.#closing === undefined) {
+			throw new Error(decision.reason);
+		}
+	}
+
+	/**
+	 * 同步裁决普通模型输入，同一输入重投时优先返回原决定
+	 * @param inputId 编辑器在本次发送时生成的稳定编号
+	 * @param prompt 未经裁剪的用户输入
+	 * @param prepared 与原稿绑定的引用预检结果
+	 */
+	public submitInput(inputId: string, prompt: string, prepared?: IPreparedReferencedTurn): TInputDecision {
+		const previous: TInputDecision | undefined = this.#inputs.get(inputId);
+		if (previous !== undefined) {
+			return previous;
 		}
 
-		if (this.plan.question !== undefined || this.plan.answer !== undefined) {
-			throw new Error("请先回答、继续或取消当前 Plan 提问。");
+		let reason: string;
+		if (inputId.trim() === "" || prompt.trim() === "") {
+			reason = "发送编号和输入内容不能为空。";
+		} else if (this.#closing !== undefined) {
+			reason = "会话正在关闭，无法发送。";
+		} else if (this.readOnly) {
+			reason = this.notice ?? "会话只读，请先切换到可写会话。";
+		} else if (this.busy) {
+			reason = "当前轮次仍在运行，请稍后再发送。";
+		} else if (this.plan.question !== undefined || this.plan.answer !== undefined) {
+			reason = "请先回答、继续或取消当前 Plan 提问。";
+		} else if (this.plan.proposal !== undefined) {
+			reason = "请先在 Plan 菜单中批准、修订或退出当前计划。";
+		} else {
+			try {
+				return this.#startTurn(prompt, prepared, undefined, inputId);
+			} catch (error) {
+				reason = this.#storageFailure ?? errorMessage(error, "无法启动本轮。");
+			}
 		}
 
-		if (this.plan.proposal !== undefined) {
-			throw new Error("请先在 Plan 菜单中批准、修订或退出当前计划。");
-		}
-
-		await this.#startTurn(prompt, prepared);
+		const rejected: TInputDecision = { status: "rejected", inputId, reason };
+		this.#inputs.set(inputId, rejected);
+		return rejected;
 	}
 
 	/**
@@ -452,8 +513,11 @@ export class SessionRuntime {
 	 * @param prompt 用户原文或明确批准的计划正文
 	 * @param prepared 与模型快照一致的引用材料
 	 * @param approvedPlan 此轮原子消费的提案
+	 * @param inputId 普通输入沿用编辑器编号，Plan 卡片使用独立编号
 	 */
-	async #startTurn(prompt: string, prepared?: IPreparedReferencedTurn, approvedPlan?: IPlanProposal): Promise<void> {
+	#startTurn(
+		prompt: string, prepared?: IPreparedReferencedTurn, approvedPlan?: IPlanProposal, inputId: string = randomUUID(),
+	): IStartedInput {
 		const planning: boolean = this.plan.active && approvedPlan === undefined;
 		if (prepared !== undefined && prepared.planning !== planning) {
 			throw new Error("操作模式已变更，请重新发送以核对文件引用。");
@@ -464,32 +528,40 @@ export class SessionRuntime {
 		const turn: IActiveTurn = { id: randomUUID(), lifetime: new AbortController(), budget, planning };
 		const references: IFileReferenceInput["references"] | undefined = prepared?.input.references;
 		try {
-			this.#append({ type: "turn.started", turnId: turn.id, prompt,
+			this.#append({ type: "turn.started", turnId: turn.id, inputId, prompt,
+				model: {
+					modelName: config.modelName, provider: config.provider ?? "openai-compatible",
+					apiType: modelApiType(config), deepseekChat: usesDeepSeekChat(config),
+					reasoningEffort: config.reasoningEffort, contextWindow: config.contextWindow,
+					maxOutputTokens: config.maxOutputTokens, webSearch: !planning && canSearchWeb(config),
+				},
 				...(references === undefined || references.length === 0 ? {} : { references }),
 				...(approvedPlan === undefined ? {} : { approvedPlan }) });
 		} catch (error) {
 			budget.finish();
-			if (approvedPlan !== undefined || this.plan.answer !== undefined) {
-				throw error;
-			}
-
-			return;
+			throw error;
 		}
 
 		this.#active = turn;
 		this.#rules = "正在读取";
 		this.#checkingRules = undefined;
-		const task: Promise<void> = this.#scope.run(turn, this.#runTurn.bind(this, turn, budget, prompt, config, prepared));
-		this.#activeTask = task;
-		this.#emit({ type: "turn.started", id: turn.id, prompt });
-		try {
-			await task;
-		} finally {
+		/** 先登记接纳决定并通知订阅者，再允许预检过的输入触发模型事件 */
+		const run: () => Promise<void> = (): Promise<void> =>
+			this.#scope.run(turn, this.#runTurn.bind(this, turn, budget, prompt, config, prepared));
+		/** 结束本轮预算，避免覆盖完成通知中启动的新轮次 */
+		const release: () => void = (): void => {
 			budget.finish();
-			if (this.#activeTask === task) {
+			if (this.#active?.id === turn.id || this.#active === undefined) {
 				this.#activeTask = undefined;
 			}
-		}
+		};
+
+		const completion: Promise<void> = Promise.resolve().then(run).finally(release);
+		this.#activeTask = completion;
+		const started: IStartedInput = { status: "started", inputId, turnId: turn.id, completion };
+		this.#inputs.set(inputId, started);
+		this.#emit({ type: "turn.started", id: turn.id, prompt });
+		return started;
 	}
 
 	/**
@@ -644,7 +716,7 @@ export class SessionRuntime {
 			notices.push(`上次命令结算 ${this.recovery.lastJobAt}`);
 		}
 
-		if (this.#recoveredInput !== undefined) {
+		if (recoveryContext(this.recovery) !== undefined) {
 			notices.push("已恢复未完成轮次 · 发送新消息后可继续");
 		}
 
@@ -715,6 +787,7 @@ export class SessionRuntime {
 		let settlement: IExecutionReport | undefined;
 		this.#append({
 			type: "operation.started", turnId, operationId: id, tool: intent.tool, target: intent,
+			call: context?.toolCallId === undefined ? undefined : turn.requests?.reference(context.toolCallId),
 		});
 		if (turn.budget === undefined) {
 			turn.verificationRecorded = true;
@@ -796,14 +869,12 @@ export class SessionRuntime {
 				({ status, text, contextExceeded } = this.#failTurn(turn, budget, result.gatewayFailure));
 			} else {
 				this.#usage = result.usage;
-				this.#recoveredInput = undefined;
 				text = result.text;
 			}
 		} catch (error) {
 			if (turn.completed !== undefined) {
 				// 日志已经提交成功，追踪层或取消信号的迟到结果不更改轮次终态
 				this.#usage = turn.completed.usage;
-				this.#recoveredInput = undefined;
 				text = turn.completed.text;
 			} else {
 				({ status, text, contextExceeded } = this.#failTurn(turn, budget,
@@ -840,13 +911,10 @@ export class SessionRuntime {
 			: this.#storageFailure ?? (exhausted === undefined ? message
 				: `${exhausted}已保存执行记录，发送新消息后可继续。`);
 		try {
-			this.#append({ type: "turn.finished", turnId: turn.id, status, text, budget: limits });
+			this.#append({ type: "turn.finished", turnId: turn.id, status, text, budget: limits,
+				attempts: turn.requests?.attempts });
 		} catch {
 			return { status: "failed", text: this.#storageFailure ?? text };
-		}
-
-		if (limits.reason !== undefined) {
-			this.#recoveredInput = recoveryContext(this.#records.snapshot());
 		}
 
 		return { status, text, ...(exceeded ? { contextExceeded: true } : {}) };
@@ -855,9 +923,12 @@ export class SessionRuntime {
 	/**
 	 * 将先前未完成的轮次材料与当前实际输入组合
 	 * @param prompt 本轮要发送给模型的输入
+	 * @param current 已持久化的当前轮次，预检时尚未创建
 	 */
-	#modelInput(prompt: string): string {
-		return this.#recoveredInput === undefined ? prompt : `${this.#recoveredInput}\n\n当前用户输入：\n${prompt}`;
+	#modelInput(prompt: string, current?: string): string {
+		// 直接续接和冷启动读取同一份最新事实，包括失败以后的后台结算
+		const previous: string | undefined = recoveryContext(this.#records.snapshot(), current);
+		return previous === undefined ? prompt : `${previous}\n\n当前用户输入：\n${prompt}`;
 	}
 
 	/**
@@ -928,13 +999,15 @@ export class SessionRuntime {
 			const plan: IPlanState | undefined = this.#completedPlan(workspace, result.planOutcome);
 			this.#append({
 				type: "turn.finished", turnId: turn.id, status: "completed", text: result.text, history, usage: result.usage,
-				budget: budget.finish(), ...(plan === undefined ? {} : { plan }),
+				budget: budget.finish(), attempts: turn.requests?.attempts, ...(plan === undefined ? {} : { plan }),
 			});
 			turn.completed = result;
 		};
 
-		return runAgentOutcome(config, this.#history, this.#modelInput(prompt), {
-			onToken, onToolEvent, beforeCommit, abortSignal: turn.lifetime.signal, executionSession: this.execution, budget,
+		turn.requests = new ModelRequests(budget);
+		return runAgentOutcome(config, this.#history, this.#modelInput(prompt, turn.id), {
+			onToken, onToolEvent, beforeCommit, abortSignal: turn.lifetime.signal, executionSession: this.execution,
+			budget, requests: turn.requests,
 			...(instructions === undefined ? {} : { projectInstructions: instructions }),
 			...(workspace === undefined ? {} : { planRoot: workspace.executionRoot }),
 		});
@@ -950,7 +1023,13 @@ export class SessionRuntime {
 		}
 
 		for (const listener of this.#listeners) {
-			listener(event);
+			try {
+				listener(event);
+			} catch {
+				// 界面异常不能撤销已经写入的接纳、执行收据或成功终态
+				this.#listeners.delete(listener);
+				this.#notice = "会话视图更新失败，请重新打开会话核对实际记录。";
+			}
 		}
 	}
 }

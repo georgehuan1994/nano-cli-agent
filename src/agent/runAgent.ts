@@ -14,13 +14,17 @@ import { createOpenAIModel, gatewayFailureMessage } from "./config.js";
 import { checkInputFits, ContextWindow, ContextWindowError } from "./context/contextWindow.js";
 import { type HistoryTurn, type IHistoryCommit, SessionHistory } from "./context/sessionHistory.js";
 import type { ExecutionSession } from "./execution/session.js";
+import { ModelRequests } from "./modelRequests.js";
+import { readModelStep } from "./modelStep.js";
 import type { TPlanOutcome } from "./sessions/plan.js";
 import { deepSeekReasoningOrigin, filterCompatibleMessages, tagDeepSeekReasoning } from "./system/filterMessages.js";
 import type { IProjectInstructions } from "./system/projectInstructions.js";
 import { buildInteractiveSystemPrompt } from "./system/prompt.js";
+import { toolGuidance } from "./tools/catalog.js";
+import { dispatchTools, modelTools } from "./tools/dispatch.js";
 import { createPlanTools, type IPlanTools } from "./tools/plan.js";
 import { createTools } from "./tools/registry.js";
-import { canSearchWeb, createWebSearchTool, type IWebSearchTool } from "./tools/webSearch.js";
+import { createWebSearchTool, type IWebSearchTool } from "./tools/webSearch.js";
 import { type TurnBudget, TurnBudgetError } from "./turnBudget.js";
 
 /** 工具调用及其执行结果或错误 */
@@ -39,6 +43,8 @@ interface IRunOptions {
 	projectInstructions?: IProjectInstructions;
 	/** 交互轮次共享的主模型、摘要和活动时间预算 */
 	budget?: TurnBudget;
+	/** 由会话持有，用于关联发送尝试与原操作 */
+	requests?: ModelRequests;
 	/** 提供规划模式专用工具的真实执行根 */
 	planRoot?: string;
 	/** 成功答复发布前持久化消息组和摘要，失败时不提交内存历史 */
@@ -71,15 +77,17 @@ const PLAN_INSTRUCTIONS: string = [
 
 /**
  * 为实际运行和引用预检装配相同的模式说明
- * @param config 本轮模型配置及搜索状态
+ * @param tools 本轮实际启用的工具
  * @param instructions 当前轮固定的项目规则
  * @param planning 是否处于只读规划模式
  */
 function systemPromptForRound(
-	config: IOpenAIConfig, instructions: IProjectInstructions | undefined, planning: boolean,
+	tools: ToolSet, instructions: IProjectInstructions | undefined, planning: boolean,
 ): string {
-	const base: string = buildInteractiveSystemPrompt(instructions, !planning && canSearchWeb(config));
-	return planning ? `${base}\n\n${PLAN_INSTRUCTIONS}` : base;
+	const base: string = buildInteractiveSystemPrompt(instructions, Object.hasOwn(tools, "webSearch"));
+	const guidance: string = toolGuidance(tools);
+	const prompt: string = guidance === "" ? base : `${base}\n\n${guidance}`;
+	return planning ? `${prompt}\n\n${PLAN_INSTRUCTIONS}` : prompt;
 }
 
 /**
@@ -99,8 +107,8 @@ export function checkInteractiveInput(
 	const planTools: ToolSet | undefined = planRoot === undefined ? undefined : createPlanTools(planRoot).tools;
 	const webSearch: IWebSearchTool | undefined = planTools === undefined ? createWebSearchTool(config) : undefined;
 	const tools: ToolSet = createTools(webSearch, turn, undefined, executionSession, planTools);
-	const systemPrompt: string = systemPromptForRound(config, projectInstructions, planTools !== undefined);
-	return checkInputFits(config, tools, systemPrompt, prompt);
+	const systemPrompt: string = systemPromptForRound(tools, projectInstructions, planTools !== undefined);
+	return checkInputFits(config, modelTools(tools), systemPrompt, prompt);
 }
 
 /**
@@ -179,7 +187,9 @@ export async function runAgentOutcome(
 	}
 
 	try {
-		const model: LanguageModel = createOpenAIModel(config);
+		const requests: ModelRequests = options.requests ?? new ModelRequests(budget);
+		const model: LanguageModel = createOpenAIModel(config, requests.sender("model"));
+		const summaryModel: LanguageModel = createOpenAIModel(config, requests.sender("summary"));
 		const reasoningOrigin: string | undefined = deepSeekReasoningOrigin(config);
 		let readLimit: number;
 
@@ -191,11 +201,24 @@ export async function runAgentOutcome(
 		// 历史工具从 turn 回查原始记录；ContextWindow 只决定这一次请求要发哪些消息
 		const plan: IPlanTools | undefined = options.planRoot === undefined ? undefined : createPlanTools(options.planRoot);
 		const webSearch: IWebSearchTool | undefined = plan === undefined
-			? createWebSearchTool(config, budget, recordUsage) : undefined;
+			? createWebSearchTool(config, requests, recordUsage) : undefined;
 		const tools: ToolSet = createTools(webSearch, turn, pageLimit, options.executionSession, plan?.tools);
-		const systemPrompt: string = systemPromptForRound(config, options.projectInstructions, plan !== undefined);
-		const context: ContextWindow = new ContextWindow(config, tools, model, turn,
-			abortSignal, recordUsage, systemPrompt, budget);
+		const declarations: ToolSet = modelTools(tools);
+		const systemPrompt: string = systemPromptForRound(tools, options.projectInstructions, plan !== undefined);
+		const context: ContextWindow = new ContextWindow(config, declarations, summaryModel, turn,
+			abortSignal, recordUsage, systemPrompt, requests);
+
+		/**
+		 * 把本地调用的交回状态与同一步的模型尝试关联
+		 * @param event 调度器确认的调用或结果
+		 */
+		function publish(event: TToolEvent): void {
+			if (event.type !== "tool-call") {
+				requests.reference(event.toolCallId, event.type === "tool-result" ? "returned" : "error");
+			}
+
+			options.onToolEvent?.(event);
+		}
 
 		// 开始循环处理每一步模型请求
 		for (;;) {
@@ -209,33 +232,16 @@ export async function runAgentOutcome(
 			const span: ReturnType<typeof Laminar.startSpan> | undefined = Laminar.initialized()
 				? Laminar.startSpan({ name: "nano-cli-agent.model", spanType: "LLM" }) : undefined;
 			let result: StreamTextResult<ToolSet, never>;
-			let responseMessages: Awaited<StreamTextResult<ToolSet, never>["response"]>["messages"];
+			let step: Awaited<ReturnType<typeof readModelStep>>;
 			let stepUsage: LanguageModelUsage;
 			try {
-				budget?.consumeRequest();
 				result = streamText({
-					model, system: systemPrompt, messages, tools, abortSignal, onError: handleStreamError,
+					model, system: systemPrompt, messages, tools: declarations, abortSignal, onError: handleStreamError,
+					maxRetries: 0, includeRawChunks: true,
 				});
-				// 流事件用于实时显示，等该步骤结束后才把完整的消息存入历史
-				for await (const part of result.fullStream) {
-					if (part.type === "text-delta") {
-						options.onToken(part.text);
-					} else if (part.type === "tool-call" || part.type === "tool-result" || part.type === "tool-error") {
-						options.onToolEvent?.(part);
-					} else if (part.type === "error") {
-						const gatewayFailure: string | undefined = gatewayFailureMessage(part.error);
-						if (gatewayFailure !== undefined && !abortSignal.aborted) {
-							return { gatewayFailure };
-						}
-
-						throw part.error;
-					} else if (part.type === "abort") {
-						throw new Error("模型请求已取消。");
-					}
-				}
-
-				({ messages: responseMessages } = await result.response);
+				step = await readModelStep(result, options.onToken, options.onToolEvent);
 				stepUsage = await result.usage;
+				requests.complete("model", await result.finishReason, stepUsage);
 				span?.setAttributes({
 					[LaminarAttributes.REQUEST_MODEL]: config.modelName,
 					[LaminarAttributes.INPUT_TOKEN_COUNT]: stepUsage.inputTokens,
@@ -250,12 +256,23 @@ export async function runAgentOutcome(
 
 			abortSignal.throwIfAborted();
 
-			// SDK 已执行本地工具，并把调用和结果放在消息里，先存入本轮供下一步使用
-			turn.stage(tagDeepSeekReasoning(responseMessages, reasoningOrigin));
+			if (step.failure !== undefined) {
+				return { gatewayFailure: step.failure };
+			}
+
+			// 调用配对必须完整才能暂存，工具操作的真实结果由执行边界独立保存
+			if (step.calls.length > 0) {
+				budget?.checkActivity();
+				requests.register(step.calls);
+				step.messages.push(await dispatchTools(step.calls, tools, messages, abortSignal, publish, budget));
+				abortSignal.throwIfAborted();
+			}
+
+			turn.stage(tagDeepSeekReasoning(step.messages, reasoningOrigin));
 			const planOutcome: TPlanOutcome | undefined = plan?.outcome();
 
-			// 最后一条是工具结果时，模型还没看过它，回到 prepare 再组装一次输入
-			if (planOutcome === undefined && responseMessages.at(-1)?.role === "tool") {
+			// 只有明确选定的 Plan 结局可以在本地调用后停止采样
+			if (planOutcome === undefined && step.calls.length > 0) {
 				continue;
 			}
 

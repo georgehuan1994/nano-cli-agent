@@ -4,7 +4,7 @@ export const TURN_ACTIVE_LIMIT_MS: number = 15 * 60 * 1_000;
 export type TTurnBudgetReason = "request_limit" | "activity_limit";
 
 export interface ITurnBudgetSnapshot {
-	/** 已交给 SDK 的主模型和摘要请求总数 */
+	/** 主模型、摘要和模型搜索的实际发送次数，含重试 */
 	readonly requests: number;
 	/** 审批等待以外的活动毫秒数 */
 	readonly activeMs: number;
@@ -17,7 +17,7 @@ export interface ITurnBudgetSnapshot {
 type TScheduleDeadline = (onDeadline: () => void, delayMs: number) => () => void;
 
 interface ITurnBudgetOptions {
-	/** 整轮允许发出的主模型和摘要请求数 */
+	/** 整轮允许发出的模型请求总数 */
 	readonly maxRequests?: number;
 	/** 一轮可活动的毫秒数，不含人工审批等待 */
 	readonly maxActiveMs?: number;
@@ -114,14 +114,18 @@ export class TurnBudget {
 		};
 	}
 
-	/** 发给 SDK 前登记一次请求，SDK 内部重试由同一次请求覆盖 */
-	public consumeRequest(): void {
+	/** 在等待重试之前检查是否仍有发送额度，不提前扣除 */
+	public checkRequest(): void {
 		this.checkActivity();
 		if (this.#requests >= this.#maxRequests) {
 			this.#expire("request_limit", this.#maxRequests);
 			this.signal.throwIfAborted();
 		}
+	}
 
+	/** 在实际交给网络层之前计入一次发送 */
+	public consumeRequest(): void {
+		this.checkRequest();
 		this.#requests++;
 	}
 

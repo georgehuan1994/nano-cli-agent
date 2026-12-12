@@ -34,6 +34,8 @@ interface ITestGate {
 }
 
 interface IRuntimeFixture {
+	/** 在重开会话时提供同一组本地能力 */
+	readonly backend: IExecutionBackend;
 	/** 使用真实调度器和测试后端的运行时 */
 	readonly runtime: SessionRuntime;
 	/** 实际被写入的临时文件 */
@@ -91,10 +93,11 @@ function sse(delta: object, reason: string): Response {
  * @param failOn 触发磁盘写入错误的事件类型
  * @param holdResult 在实际文件写入和报告结果之间暂停
  * @param exhaustRequests 首次补丁后继续返回工具调用，直到轮次预算耗尽
+ * @param interruptAfterPatch 补丁落盘后中断第二步生成
  */
 async function runtimeFixture(
 	context: TestContext, failOn?: TSessionEventData["type"], holdResult?: Promise<void>,
-	exhaustRequests: boolean = false,
+	exhaustRequests: boolean = false, interruptAfterPatch: boolean = false,
 ): Promise<IRuntimeFixture> {
 	const root: string = await realpath(await mkdtemp(join(tmpdir(), "nca-runtime-test-")));
 	const target: string = join(root, "tracked.txt");
@@ -162,6 +165,10 @@ async function runtimeFixture(
 		const request: Request = new Request(input, init);
 		assert.equal(request.url, `${config.baseURL}/chat/completions`);
 		requests.push(request);
+		if (interruptAfterPatch && requests.length === 2) {
+			return Promise.resolve(sse({ role: "assistant", content: "不能提交的残片" }, "length"));
+		}
+
 		if (exhaustRequests && requests.length > 1 && requests.length <= TURN_REQUEST_LIMIT) {
 			return Promise.resolve(sse({ role: "assistant", tool_calls: [{
 				index: 0, id: `time-${String(requests.length)}`, type: "function",
@@ -202,7 +209,7 @@ async function runtimeFixture(
 	}
 
 	context.after(cleanup);
-	return { runtime, target, requests, attempts, effects, journal, wrote: wrote.promise };
+	return { runtime, target, requests, attempts, effects, journal, wrote: wrote.promise, backend };
 }
 
 /**
@@ -282,6 +289,48 @@ async function retainLateCancellationResult(context: TestContext): Promise<void>
 		const body: string | undefined = await fixture.requests[1]?.text();
 		assert.match(body ?? "", /先改文件再报告.*applyPatch.*已记录结果.*conflict.*核对现场/u);
 		assert.equal(fixture.effects.length, 2);
+	} finally {
+		await resumed.close();
+	}
+}
+
+/**
+ * 比较失败后直接继续和从相同日志前缀重建的下一条出站消息
+ * @param context 使用真实临时文件，拦截所有模型请求
+ */
+async function compareRecovery(context: TestContext): Promise<void> {
+	const fixture: IRuntimeFixture = await runtimeFixture(context, undefined, undefined, false, true);
+	await fixture.runtime.startTurn("只改一次文件");
+	const failed: TSessionEventData | undefined = fixture.journal.events.at(-1)?.data;
+	assert.equal(failed?.type, "turn.finished");
+	assert.equal(failed.status, "failed");
+	assert.equal(failed.history, undefined);
+	assert.equal(failed.attempts?.length, 2);
+	assert.partialDeepStrictEqual(failed.attempts[0], {
+		stepId: 1, attemptId: 1, calls: [{ toolCallId: "patch-call", toolName: "applyPatch", outcome: "returned" }],
+	});
+	assert.equal(failed.attempts[1]?.finishReason, "length");
+	const intent: TSessionEventData | undefined = fixture.journal.events[2]?.data;
+	assert.equal(intent?.type, "operation.started");
+	assert.deepEqual(intent.call, { stepId: 1, attemptId: 1, index: 0, toolCallId: "patch-call" });
+	const prefix: TSessionEvent[] = [...fixture.journal.events];
+	await fixture.runtime.startTurn("核对现场");
+	await fixture.runtime.close();
+	const resumed: SessionRuntime = new SessionRuntime({
+		config, workspaceRoot: fixture.runtime.execution.workspaceRoot, backend: fixture.backend,
+		journal: { ...fixture.journal, events: prefix },
+	});
+	try {
+		await resumed.startTurn("核对现场");
+		assert.equal(fixture.requests.length, 4);
+		const warm: string = await fixture.requests[2]?.text() ?? "";
+		const cold: string = await fixture.requests[3]?.text() ?? "";
+		assert.match(warm, /只改一次文件.*applyPatch.*已记录结果.*applied.*核对现场/u);
+		assert.doesNotMatch(warm, /不能提交的残片/u);
+		assert.deepEqual((JSON.parse(warm) as { messages: unknown }).messages,
+			(JSON.parse(cold) as { messages: unknown }).messages);
+		assert.equal(fixture.effects.length, 2);
+		assert.equal(await readFile(fixture.target, "utf8"), "after\n");
 	} finally {
 		await resumed.close();
 	}
@@ -457,6 +506,7 @@ void test("SessionRuntime 未写入 operation.started 时不派发 applyPatch", 
 void test("SessionRuntime 写入 operation.finished 失败时保留真实改动并阻断下一轮", retainAppliedAfterLogFailure);
 void test("SessionRuntime 取消后保留 applyPatch 结果并在续接交回模型", { timeout: 8_000 }, retainLateCancellationResult);
 void test("SessionRuntime 记录 request_limit 和已确认的 applyPatch，恢复后用户可继续", resumeAfterRequestLimit);
+void test("SessionRuntime 在 applyPatch 后截断，直接继续与重开得到等价现场且零重放", compareRecovery);
 void test("SessionRuntime 重跑 execCommand 时重新审批并记录结果，无须调用模型", rerunWithFreshApproval);
 
 type TPlanReply = {
@@ -544,7 +594,7 @@ async function persistPlanAnswer(context: TestContext): Promise<void> {
 		const originalQuestion: IPlanQuestion | undefined = runtime.plan.question;
 		assert.ok(originalQuestion !== undefined);
 		const questionId: string = originalQuestion.id;
-		assert.equal(journal.events.at(-1)?.version, 3);
+		assert.equal(journal.events.at(-1)?.version, 4);
 		await runtime.close();
 
 		const reopened: ISessionJournal = await store.open(workspace, journal.id);
