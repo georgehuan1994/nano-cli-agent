@@ -1,11 +1,15 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { type FileHandle, link, lstat, open, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import { z } from "zod";
 
-import { applyTextPatch, parseTextPatch, type TTextPatch } from "../patchText.js";
+import { patchDigest } from "../patchEvidence.js";
+import {
+	commitPatch, patchConflict, PatchFailure, type PatchReceipt, preflightFailure, verifyPatchVersion,
+} from "../patchResult.js";
+import { parseTextPatch, type TTextPatch, updatedText } from "../patchText.js";
 import type { TApplyPatchResult, TPreparedPatch, TWriteScope } from "../types.js";
 import {
 	containsLinuxPath, linuxLeaf, normalizeLinuxPath, openLinuxPath, openLinuxRead, verifyLinuxPath,
@@ -89,7 +93,7 @@ async function original(path: string, signal: AbortSignal): Promise<IOriginal> {
 	try {
 		const before: BigIntStats = await descriptor.stat({ bigint: true });
 		if (before.nlink !== 1n || before.size > maxPatchBytes) {
-			throw new Error("补丁要求单硬链接且不超过 16 MiB 的普通文件。");
+			throw new PatchFailure("denied", "补丁要求单硬链接且不超过 16 MiB 的普通文件。");
 		}
 
 		const file: FileHandle = await openLinuxRead(descriptor);
@@ -109,13 +113,13 @@ async function original(path: string, signal: AbortSignal): Promise<IOriginal> {
 			const after: BigIntStats = await file.stat({ bigint: true });
 			if (after.nlink !== 1n || before.mtimeNs !== after.mtimeNs ||
 				before.ctimeNs !== after.ctimeNs || BigInt(offset) !== before.size) {
-				throw new Error("文件在核验时发生变化。");
+				throw new PatchFailure("changed", "文件在核验时发生变化。");
 			}
 
 			await verifyLinuxPath(descriptor, path);
 			const bytes: Buffer = buffer.subarray(0, offset);
 			return { identity: identity(after), mode: Number(after.mode & 0o777n), bytes,
-				digest: createHash("sha256").update(bytes).digest("hex") };
+				digest: patchDigest(bytes) };
 		} finally {
 			await file.close();
 		}
@@ -139,7 +143,7 @@ async function absent(path: string): Promise<void> {
 		throw error;
 	}
 
-	throw new Error("补丁目标已经存在。");
+	throw new PatchFailure("already_exists", "补丁目标已经存在。");
 }
 
 /**
@@ -165,8 +169,11 @@ async function parentIdentity(path: string, mustBeAbsent: boolean): Promise<stri
  * @param root 固定工作区
  * @param edit 解析后的文本补丁
  * @param signal 当前工具调用的有效期
+ * @param versions 本次补丁前模型读取过的文件版本
  */
-async function prepareChange(root: string, edit: TTextPatch, signal: AbortSignal): Promise<TChange> {
+async function prepareChange(
+	root: string, edit: TTextPatch, signal: AbortSignal, versions?: ReadonlyMap<string, string>,
+): Promise<TChange> {
 	const path: string = normalizeLinuxPath(root, edit.path);
 	const parent: string = await parentIdentity(path, edit.kind === "add");
 	if (edit.kind === "add") {
@@ -174,21 +181,12 @@ async function prepareChange(root: string, edit: TTextPatch, signal: AbortSignal
 	}
 
 	const before: IOriginal = await original(path, signal);
+	verifyPatchVersion(versions?.get(path), before.digest);
 	const target: string | undefined = edit.kind === "update" && edit.moveTo !== undefined
 		? normalizeLinuxPath(root, edit.moveTo) : undefined;
 	const targetParent: string | undefined = target === undefined ? undefined : await parentIdentity(target, true);
-	let text: string | undefined;
-	if (edit.kind === "update" && edit.hunks.length !== 0) {
-		const source: string = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(before.bytes);
-		if (source.includes("\u0000")) {
-			throw new Error("补丁更新需要 UTF-8 文本文件。");
-		}
-
-		text = applyTextPatch(source, edit);
-	}
-
 	return Object.freeze({ kind: edit.kind, path, parent, identity: before.identity, digest: before.digest,
-		target, targetParent, text });
+		target, targetParent, text: updatedText(before.bytes, edit) });
 }
 
 /**
@@ -200,7 +198,7 @@ async function prepareChange(root: string, edit: TTextPatch, signal: AbortSignal
 async function verifyParent(parent: FileHandle, path: string, expected?: string): Promise<void> {
 	await verifyLinuxPath(parent, dirname(path));
 	if (identity(await parent.stat({ bigint: true })) !== expected) {
-		throw new Error("父目录自补丁预检以来发生变化。");
+		throw new PatchFailure("changed", "父目录自补丁预检以来发生变化。");
 	}
 }
 
@@ -211,10 +209,7 @@ async function verifyParent(parent: FileHandle, path: string, expected?: string)
  */
 async function originalForChange(change: TChange, signal: AbortSignal): Promise<IOriginal> {
 	const before: IOriginal = await original(change.path, signal);
-	if (before.identity !== change.identity || before.digest !== change.digest) {
-		throw new Error("文件自补丁预检以来发生变化。");
-	}
-
+	verifyPatchVersion(change.digest, before.digest, before.identity !== change.identity);
 	return before;
 }
 
@@ -222,9 +217,9 @@ async function originalForChange(change: TChange, signal: AbortSignal): Promise<
  * 在受限 mount 或获准的宿主挂载下提交单个变更
  * @param change 从预检传来的不可变变更
  * @param signal 当前提交的有效期
- * @param applied 记录已提交的文件路径
+ * @param receipt 记录实际提交的字节和部分移动
  */
-async function commit(change: TChange, signal: AbortSignal, applied: string[]): Promise<void> {
+async function commit(change: TChange, signal: AbortSignal, receipt: PatchReceipt): Promise<void> {
 	const { path, target }: TChange = change;
 	const parent: FileHandle = await openLinuxPath(dirname(path), "directory");
 	try {
@@ -234,11 +229,12 @@ async function commit(change: TChange, signal: AbortSignal, applied: string[]): 
 		if (change.kind === "delete") {
 			signal.throwIfAborted();
 			await unlink(leaf);
-			applied.push(path);
+			receipt.confirm(path, undefined, before?.bytes, undefined);
 			return;
 		}
 
 		const destination: string = target ?? path;
+		const after: Buffer = change.text === undefined ? before?.bytes ?? Buffer.alloc(0) : Buffer.from(change.text);
 		const targetHandle: FileHandle = target === undefined ? parent
 			: await openLinuxPath(dirname(target), "directory");
 		const temp: string = linuxLeaf(targetHandle, `.nano-patch-${randomUUID()}`);
@@ -248,7 +244,7 @@ async function commit(change: TChange, signal: AbortSignal, applied: string[]): 
 			const file: FileHandle = await open(temp, "wx", before === undefined ? 0o666 : 0o600);
 			hasTemp = true;
 			try {
-				await file.writeFile(change.text ?? before?.bytes ?? "");
+				await file.writeFile(after);
 				if (before !== undefined) {
 					await file.chmod(before.mode);
 				}
@@ -266,18 +262,24 @@ async function commit(change: TChange, signal: AbortSignal, applied: string[]): 
 			if (target !== undefined || change.kind === "add") {
 				// link 只在目标仍不存在时成功，保留并行创建的用户文件
 				await link(temp, output);
-				applied.push(destination);
 				if (target !== undefined) {
-					await verifyParent(parent, path, change.parent);
-					await originalForChange(change, signal);
-					await unlink(leaf);
-					applied.push(path);
+					try {
+						await verifyParent(parent, path, change.parent);
+						await originalForChange(change, signal);
+						signal.throwIfAborted();
+						await unlink(leaf);
+					} catch (error) {
+						// 新文件已存在而原文件尚未删除，实际变化仅为新增
+						receipt.confirm(undefined, destination, undefined, after);
+						throw error;
+					}
 				}
 			} else {
 				await rename(temp, output);
 				hasTemp = false;
-				applied.push(path);
 			}
+
+			receipt.confirm(before === undefined ? undefined : path, destination, before?.bytes, after);
 		} finally {
 			try {
 				if (hasTemp) {
@@ -303,8 +305,6 @@ async function commit(change: TChange, signal: AbortSignal, applied: string[]): 
 export async function executeLinuxPatch(
 	plan: ILinuxPatch, scope: TWriteScope, signal: AbortSignal,
 ): Promise<TApplyPatchResult> {
-	const applied: string[] = [];
-	const conflicts: TConflict[] = [];
 	for (const change of plan.changes) {
 		if (scope === "workspace" && (!containsLinuxPath(plan.root, change.path) ||
 			(change.target !== undefined && !containsLinuxPath(plan.root, change.target)))) {
@@ -312,19 +312,7 @@ export async function executeLinuxPatch(
 		}
 	}
 
-	for (const change of plan.changes) {
-		try {
-			signal.throwIfAborted();
-			await commit(change, signal, applied);
-		} catch (error) {
-			conflicts.push({ path: change.path, message: error instanceof Error ? error.message : "补丁写入失败。" });
-			if (signal.aborted) {
-				break;
-			}
-		}
-	}
-
-	return { status: conflicts.length === 0 ? "applied" : "conflict", applied, conflicts };
+	return commitPatch(plan.changes, signal, commit);
 }
 
 /**
@@ -333,9 +321,11 @@ export async function executeLinuxPatch(
  * @param patch 原始补丁文本
  * @param signal 本次只读预检的有效期
  * @param write 把冻结计划交给对应权限的 worker
+ * @param versions 本会话模型读取过的文件版本
  */
 export async function prepareLinuxPatch(
 	root: string, patch: string, signal: AbortSignal, write: TLinuxPatchWriter,
+	versions?: ReadonlyMap<string, string>,
 ): Promise<TPreparedPatch> {
 	let edits: TTextPatch[];
 	try {
@@ -350,7 +340,7 @@ export async function prepareLinuxPatch(
 	for (const edit of edits) {
 		signal.throwIfAborted();
 		try {
-			const change: TChange = await prepareChange(root, edit, signal);
+			const change: TChange = await prepareChange(root, edit, signal, versions);
 			for (const path of change.target === undefined ? [change.path] : [change.path, change.target]) {
 				if (paths.has(path)) {
 					throw new Error("同一个目标在补丁中出现多次。");
@@ -362,7 +352,7 @@ export async function prepareLinuxPatch(
 			changes.push(change);
 		} catch (error) {
 			signal.throwIfAborted();
-			conflicts.push({ path: edit.path, message: error instanceof Error ? error.message : "补丁预检失败。" });
+			conflicts.push(patchConflict(edit.path, "preflight", error));
 		}
 	}
 
@@ -375,7 +365,7 @@ export async function prepareLinuxPatch(
 	 */
 	function apply(scope: TWriteScope, writeSignal: AbortSignal): Promise<TApplyPatchResult> {
 		if (conflicts.length > 0) {
-			return Promise.resolve({ status: "conflict", applied: [], conflicts });
+			return Promise.resolve(preflightFailure(edits, conflicts));
 		}
 
 		return write(plan, scope, writeSignal);

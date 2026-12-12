@@ -2,7 +2,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import { MAX_FILE_PAGE_BYTES } from "../execution/files.js";
 import type { ExecutionSession } from "../execution/session.js";
-import type { TListFilesResult, TReadFileResult } from "../execution/types.js";
+import type { IReadFileVersion, TListFilesResult, TReadFileResult } from "../execution/types.js";
 import { gitReferencePaths, validPart } from "./fileCandidates.js";
 import type { ISessionWorkspace } from "./workspace.js";
 
@@ -19,6 +19,8 @@ interface IFileRange {
 }
 
 export interface IFileReference extends IFileRange {
+	/** 仅在正式接纳输入时登记，预览或放弃草稿不更新写入依据 */
+	readonly readVersion?: IReadFileVersion | undefined;
 	/** 发给模型的最后一行，可能只包含前缀 */
 	readonly resolvedThroughLine: number;
 	/** 发给模型的摘录是否因大小上限省略了内容 */
@@ -155,8 +157,9 @@ async function readTextPage(
 	files: TFileReferenceFiles, path: string, from: number, count: number, signal: AbortSignal | undefined,
 ): Promise<TTextPage> {
 	signal?.throwIfAborted();
-	const page: TReadFileResult = await files.readFile({ path, startLine: from, maxLines: count },
-		signal === undefined ? undefined : { abortSignal: signal });
+	const page: TReadFileResult = await files.readFile(
+		{ path, startLine: from, maxLines: count }, { abortSignal: signal },
+	);
 	signal?.throwIfAborted();
 	if (page.status !== "ok") {
 		const reason: string = page.status === "binary" ? "二进制文件" : "无法读取文件";
@@ -202,6 +205,10 @@ async function loadReference(
 	const last: TTextLine | undefined = page.lines.at(-1);
 	if (last !== undefined && last.line < endLine && page.nextLine !== undefined && page.nextLine <= endLine) {
 		const ending: TTextPage = await readTextPage(files, target, endLine, 1, signal);
+		if (page.version !== undefined && ending.version !== undefined && page.version !== ending.version) {
+			throw new Error(`文件在读取引用期间发生变化，请重新发送 ${JSON.stringify(path)}。`);
+		}
+
 		if (ending.lines[0]?.line !== endLine) {
 			throw new Error(`文件引用的末行 L${String(endLine)} 已不存在 ${JSON.stringify(path)}。`);
 		}
@@ -234,7 +241,11 @@ async function loadReference(
 		}
 	}
 
-	return { reference: { ...range, resolvedThroughLine, truncated }, text: lines.join("\n") };
+	return {
+		reference: { ...range, resolvedThroughLine, truncated,
+			...(page.version === undefined ? {} : { readVersion: { path: page.path, digest: page.version } }) },
+		text: lines.join("\n"),
+	};
 }
 
 /**
@@ -347,7 +358,8 @@ export async function prepareFileReferences(
 	let used: number = 0;
 	for (const range of ranges) {
 		const { reference, text }: IResolvedFileReference = await loadReference(files, root, range, signal);
-		const excerpt: string = JSON.stringify({ ...reference, text });
+		// 完整绝对路径只用于本地版本核对，模型仍按用户选择的相对路径读取摘录
+		const excerpt: string = JSON.stringify({ ...reference, readVersion: undefined, text });
 		used += Buffer.byteLength(excerpt) + 1;
 		if (used > maxExcerptBytes) {
 			throw new Error("文件引用超出 64 KiB 摘录预算，请缩小行段或移除引用。");

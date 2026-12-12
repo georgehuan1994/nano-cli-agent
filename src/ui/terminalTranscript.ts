@@ -1,12 +1,16 @@
 // 对话行的提示符和底色移植自 OpenAI Codex CLI 的 history_cell/messages.rs
 // 上游许可、版权及源码版本见 licenses/codex
+import { isAbsolute, relative, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 import {
-	BoxRenderable, MarkdownRenderable, type MouseEvent, type Renderable, RenderableEvents, type RenderContext,
-	ScrollBoxRenderable, type StyledText, SyntaxStyle, TextAttributes, TextRenderable,
+	BoxRenderable, fg, MarkdownRenderable, type MouseEvent, type Renderable, RenderableEvents, type RenderContext,
+	ScrollBoxRenderable, StyledText, SyntaxStyle, TextAttributes, type TextChunk, TextRenderable,
 } from "@opentui/core";
 
+import type { IPatchEvidence } from "../agent/execution/patchEvidence.js";
+import type { TPatchReceipt } from "../agent/execution/patchResult.js";
+import type { IPatchConflict } from "../agent/execution/types.js";
 import type { ITerminalState, TTerminalMessage } from "./controller.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
 
@@ -76,6 +80,142 @@ export function safeTerminalText(value: string): string {
 	return stripVTControlCharacters(value).replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, keepTextLayout);
 }
 
+const patchLabels: Record<IPatchEvidence["kind"], string> = {
+	add: "新增", delete: "删除", update: "修改", move: "移动",
+};
+
+/**
+ * 即使后台按局部冲突交回，仍应明确显示取消、拒绝或结果未知
+ * @param conflict 该文件未提交的实际原因
+ */
+function conflictLabel(conflict: IPatchConflict): string {
+	return conflict.reason === "cancelled" ? "已取消" : conflict.reason === "denied" ? "已拒绝"
+		: conflict.reason === "unconfirmed" ? "待核实" : "冲突";
+}
+
+/**
+ * 工作区内显示相对路径，外部文件保留绝对位置，不让路径换行冒充另一条记录
+ * @param root 当前会话执行根
+ * @param path 提交收据中的实际路径
+ */
+function patchPath(root: string, path: string): string {
+	const local: string = isAbsolute(path) ? relative(root, path) : path;
+	const outside: boolean = local === ".." || local.startsWith(".." + sep) || isAbsolute(local);
+	return safeTerminalText(outside ? path : local).replace(/[\n\t]/gu, " ");
+}
+
+/**
+ * 用同一份已确认的证据生成展开和折叠时的文件标题
+ * @param root 当前执行根
+ * @param proof 一次实际落盘的变更
+ */
+function patchLabel(root: string, proof: IPatchEvidence): string {
+	const path: string = patchPath(root, proof.afterPath ?? proof.beforePath ?? "");
+	const paths: string = proof.kind === "move" ? `${patchPath(root, proof.beforePath ?? "")} → ${path}` : path;
+	const count: string = proof.additions === undefined ? "" : ` +${String(proof.additions)} -${String(proof.deletions)}`;
+	const note: string = proof.status === "truncated" ? " · 差异已截断" : proof.status === "binary" ? " · 二进制" : "";
+	return `${patchLabels[proof.kind]} ${paths}${count}${note}`;
+}
+
+/**
+ * 首行只显示有限的目标与冲突数量，全部结果在详情中分列
+ * @param root 当前执行根
+ * @param patch 执行边界交回的补丁结果
+ */
+function patchSummary(root: string, patch: TPatchReceipt): string {
+	const labels: string[] = [];
+	const files: readonly IPatchEvidence[] = patch.evidence ?? [];
+	for (const proof of files.slice(0, 2)) {
+		labels.push(patchLabel(root, proof));
+	}
+
+	if (files.length > 2) {
+		labels.push(`另 ${String(files.length - 2)} 项`);
+	}
+
+	if (patch.applied.length > 0 && files.length === 0) {
+		labels.push(`已写入 ${String(patch.applied.length)} 项 · 差异缺失`);
+	}
+
+	if (patch.conflicts[0] !== undefined) {
+		const first: string = patchPath(root, patch.conflicts[0].path);
+		const more: string = patch.conflicts.length > 1 ? ` 等 ${String(patch.conflicts.length)} 项` : "";
+		labels.push(`${conflictLabel(patch.conflicts[0])} ${first}${more}`);
+	}
+
+	if ((patch.uncertain?.length ?? 0) > 0) {
+		labels.push(`${String(patch.uncertain?.length)} 项待核实`);
+	}
+
+	return labels.join(" · ");
+}
+
+/**
+ * 渲染真实补丁的前后行号、上下文与冲突，不从请求补丁或后来的文件状态拼装差异
+ * @param root 当前执行根
+ * @param patch 该次操作的确认收据
+ * @param metadata 权限范围和耗时
+ * @param theme 宿主终端的语义色
+ */
+function patchDetails(root: string, patch: TPatchReceipt, metadata: string, theme: ITerminalTheme): StyledText {
+	const chunks: TextChunk[] = [];
+	const missing: Set<string> = new Set(patch.applied);
+	/**
+	 * 每行数据分开清理，避免终端转义污染下一行
+	 * @param text 要插入的一行文本
+	 * @param color 该行的语义颜色
+	 */
+	function append(text: string, color: ITerminalTheme["text"]): void {
+		chunks.push(fg(color)((chunks.length === 0 ? "" : "\n") + safeTerminalText(text)));
+	}
+
+	if (metadata !== "") {
+		append(metadata, theme.muted);
+	}
+
+	for (const conflict of patch.conflicts) {
+		const phase: string = conflict.phase === "preflight" ? "预检" : conflict.phase === "commit" ? "提交" : "";
+		const hunk: string = conflict.hunk === undefined ? "" : ` · 第 ${String(conflict.hunk)} 段`;
+		const path: string = patchPath(root, conflict.path);
+		append(`${phase}${conflictLabel(conflict)} · ${path}${hunk} · ${conflict.message}`, theme.error);
+		if (conflict.hint !== undefined) {
+			append(conflict.hint, theme.muted);
+		}
+	}
+
+	for (const path of patch.unapplied ?? []) {
+		append(`未写入 · ${patchPath(root, path)}`, theme.muted);
+	}
+
+	for (const path of patch.uncertain ?? []) {
+		append(`待核实 · ${patchPath(root, path)} · /diff 查看当前工作树`, theme.error);
+	}
+
+	for (const proof of patch.evidence ?? []) {
+		missing.delete(proof.beforePath ?? "");
+		missing.delete(proof.afterPath ?? "");
+		append(`已写入 · ${patchLabel(root, proof)}`, theme.text);
+		let digits: number = 1;
+		for (const line of proof.lines) {
+			digits = Math.max(digits, String(Math.max(line.oldLine ?? 0, line.newLine ?? 0)).length);
+		}
+
+		for (const line of proof.lines) {
+			const prefix: string = line.kind === "header" ? "" :
+				`${String(line.oldLine ?? "").padStart(digits)} ${String(line.newLine ?? "").padStart(digits)} │ `;
+			const color: ITerminalTheme["text"] = line.kind === "deletion" ? theme.error
+				: line.kind === "addition" ? theme.addition : line.kind === "header" ? theme.muted : theme.text;
+			append(prefix + line.text.replace(/\t/gu, "    "), color);
+		}
+	}
+
+	for (const path of missing) {
+		append(`已写入 · ${patchPath(root, path)} · 缺少差异证据，/diff 查看当前工作树`, theme.muted);
+	}
+
+	return new StyledText(chunks);
+}
+
 /** 渲染并跟踪可滚动的对话与单独展开的工具记录 */
 export class TerminalTranscript {
 	/** 对话区与其外侧的回到底部入口 */
@@ -98,6 +238,7 @@ export class TerminalTranscript {
 	private lastStream: string | undefined;
 	private lastMessages: readonly TTerminalMessage[] | undefined;
 	private calling: boolean = false;
+	private workspaceRoot: string = "";
 
 	/**
 	 * 建立一个随内容变化保持位置的对话区
@@ -158,6 +299,7 @@ export class TerminalTranscript {
 	 * @param state 控制器当前提供的对话状态
 	 */
 	public update(state: ITerminalState): void {
+		this.workspaceRoot = state.workspaceRoot;
 		if (this.lastMessages !== state.messages) {
 			const release: (() => void) | undefined = this.anchorReadingPosition(state.messages);
 			this.lastMessages = state.messages;
@@ -627,11 +769,19 @@ export class TerminalTranscript {
 			const failed: boolean = ["失败", "超时", "无法启动", "已拒绝", "不可用", "未找到"].includes(message.status);
 			row.title.fg = failed ? this.theme.error : selected ? this.theme.accent : this.theme.muted;
 			const exit: string = message.exitCode === undefined ? "" : ` (退出码 ${String(message.exitCode)})`;
-			const target: string = message.target === undefined || message.target === "" ? ""
-				: ` · ${safeTerminalText(message.target)}`;
+			const summary: string = message.patch === undefined ? safeTerminalText(message.target ?? "")
+				: patchSummary(this.workspaceRoot, message.patch);
+			const target: string = summary === "" ? "" : ` · ${summary}`;
 			const title: string = `${expanded ? "↳" : "•"} ${safeTerminalText(message.name)}`;
-			row.title.content = `${title} · ${message.status}${exit}${target}`;
+			const hint: string = message.name === "applyPatch" && message.status === "待核实"
+				? " · /diff 查看当前工作树" : "";
+			row.title.content = `${title} · ${message.status}${exit}${target}${hint}`;
 			row.body.visible = expanded;
+			if (expanded && message.patch !== undefined && row.body instanceof TextRenderable) {
+				row.body.content = patchDetails(this.workspaceRoot, message.patch, message.metadata ?? "", this.theme);
+				return;
+			}
+
 			if (expanded) {
 				const detail: string = message.detail === undefined
 					? "" : `\n${message.detail.label}\n${safeTerminalText(message.detail.content)}`;

@@ -20,7 +20,7 @@ import {
 	type IRecentProject, type ISessionJournal, type ISessionSummary, type ISessionWorkspace, readSessionWorkspace,
 	type SessionStore,
 } from "../agent/sessions/store.js";
-import type { TConversationItem, TToolReceipt } from "../agent/sessions/timeline.js";
+import type { IToolItem, TConversationItem, TToolReceipt } from "../agent/sessions/timeline.js";
 import { formatDoctorResult, runDoctor } from "../doctor.js";
 import type { TResumeRequest } from "../interactiveOptions.js";
 import {
@@ -57,6 +57,8 @@ export interface IToolMessage {
 	readonly id: number;
 	/** 将该信息渲染为工具执行记录 */
 	readonly role: "tool";
+	/** 只展示执行层确认的该次补丁证据 */
+	readonly patch?: IToolItem["patch"];
 	/** 被调用的工具名 */
 	readonly name: string;
 	/** 工具执行的当前阶段 */
@@ -136,6 +138,8 @@ export interface ITerminalState {
 	readonly review?: ISessionReview;
 	/** 当前正在执行本地重跑，可用轮次中断键取消 */
 	readonly reviewRunning?: boolean;
+	/** 正在执行的显式验收阶段与检查名 */
+	readonly checkStatus?: string | undefined;
 	/** 当前会话只允许结构化只读探索 */
 	readonly planning?: boolean;
 	/** 等待产品回答或等待用户检查当前计划 */
@@ -361,6 +365,7 @@ function displayItem(item: TConversationItem): TTerminalMessage {
 
 	return {
 		id, role: "tool", name: safeText(item.name), status, input: safeText(item.input),
+		...(item.patch === undefined ? {} : { patch: item.patch }),
 		target: safeText(item.target), metadata: details.join(" · "),
 		...(receipt?.readOnly === true ? { readOnly: true } : {}),
 		...(receipt?.exitCode === undefined ? {} : { exitCode: receipt.exitCode }),
@@ -626,6 +631,7 @@ export class TerminalController {
 			sessionPicker: this.#sessionPicker,
 			review: this.#runtime.review,
 			reviewRunning: this.#runtime.reviewRunning,
+			checkStatus: this.#runtime.checkStatus,
 			planning: plan.active,
 			planBlocked: plan.question !== undefined || plan.answer !== undefined || plan.proposal !== undefined,
 			modelError: modelError(nextModel),
@@ -706,6 +712,11 @@ export class TerminalController {
 		return input;
 	}
 
+	/** 确认审阅时仍然适用的文件版本，不触发模型请求 */
+	public async refreshChecks(): Promise<void> {
+		await this.#runtime.refreshChecks();
+	}
+
 	/**
 	 * 执行已经在审阅界面明确确认的重新验证
 	 * @param turnId 原命令所属的轮次
@@ -745,7 +756,7 @@ export class TerminalController {
 		}
 
 		const command: ReturnType<typeof parseTerminalCommand> = parseTerminalCommand(prompt);
-		if (command !== undefined) {
+		if (command !== undefined && command.action !== "verify") {
 			switch (command.action) {
 				case "exit":
 					this.requestExit();
@@ -818,7 +829,8 @@ export class TerminalController {
 	public async submitInput(input: IModelInput): Promise<TInputDecision> {
 		const { inputId, prompt, references }: IModelInput = input;
 		const runtime: SessionRuntime = this.#runtime;
-		if (inputId.trim() === "" || prompt.trim() === "" || parseTerminalCommand(prompt) !== undefined) {
+		const command: TTerminalAction | undefined = parseTerminalCommand(prompt)?.action;
+		if (inputId.trim() === "" || prompt.trim() === "" || (command !== undefined && command !== "verify")) {
 			return { status: "rejected", inputId, reason: "请输入有效的模型消息。" };
 		}
 

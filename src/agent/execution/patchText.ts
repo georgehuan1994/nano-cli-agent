@@ -1,3 +1,5 @@
+import { PatchFailure } from "./patchResult.js";
+
 interface IPatchRow {
 	/** 该补丁行的操作前缀 */
 	kind: " " | "+" | "-";
@@ -94,6 +96,12 @@ class PatchParser {
 
 		if (edits.length === 0) {
 			throw new Error("补丁没有文件操作。");
+		}
+
+		for (const edit of edits) {
+			if (edit.path.trim() === "" || (edit.kind === "update" && edit.moveTo?.trim() === "")) {
+				throw new Error("补丁路径不能留空。");
+			}
 		}
 
 		return edits;
@@ -208,8 +216,9 @@ function sourceLines(text: string): ISourceLine[] {
  * @param pattern 原始补丁匹配的文本
  * @param start 搜索起始行
  * @param atEnd 只匹配文件末尾
+ * @param hunk 当前文件内从 1 开始的补丁段号
  */
-function findHunk(source: ISourceLine[], pattern: string[], start: number, atEnd: boolean): number {
+function findHunk(source: ISourceLine[], pattern: string[], start: number, atEnd: boolean, hunk: number): number {
 	const last: number = source.length - pattern.length;
 	const first: number = atEnd ? Math.max(last, start) : start;
 	let found: number = -1;
@@ -221,7 +230,7 @@ function findHunk(source: ISourceLine[], pattern: string[], start: number, atEnd
 
 		if (offset === pattern.length) {
 			if (found >= 0) {
-				throw new Error("补丁上下文匹配多处，请添加更多上下文。");
+				throw new PatchFailure("ambiguous", "补丁上下文匹配多处，请添加更多上下文。", { hunk });
 			}
 
 			found = index;
@@ -229,7 +238,7 @@ function findHunk(source: ISourceLine[], pattern: string[], start: number, atEnd
 	}
 
 	if (found < 0) {
-		throw new Error("补丁上下文与文件内容不匹配。");
+		throw new PatchFailure("context", "补丁上下文与文件内容不匹配。", { hunk });
 	}
 
 	return found;
@@ -263,10 +272,10 @@ export function applyTextPatch(text: string, edit: Extract<TTextPatch, { kind: "
 	const hadFinal: boolean = text.endsWith("\n") || text.length === 0;
 	const result: ISourceLine[] = [];
 	let offset: number = 0;
-	for (const hunk of edit.hunks) {
+	for (const [index, hunk] of edit.hunks.entries()) {
 		let start: number = offset;
 		if (hunk.anchor !== undefined) {
-			start = findHunk(original, [hunk.anchor], offset, false) + 1;
+			start = findHunk(original, [hunk.anchor], offset, false, index + 1) + 1;
 		}
 
 		const before: string[] = [];
@@ -278,7 +287,7 @@ export function applyTextPatch(text: string, edit: Extract<TTextPatch, { kind: "
 
 		const position: number = before.length === 0
 			? (hunk.atEnd || hunk.anchor === undefined ? original.length : start)
-			: findHunk(original, before, start, hunk.atEnd);
+			: findHunk(original, before, start, hunk.atEnd, index + 1);
 		appendLines(result, original, offset, position);
 		let consumed: number = position;
 		for (const row of hunk.rows) {
@@ -309,6 +318,30 @@ export function applyTextPatch(text: string, edit: Extract<TTextPatch, { kind: "
 	}
 
 	return output;
+}
+
+/**
+ * 原地编辑要求有效 UTF-8，移动和删除不强制将文件解码为文本
+ * @param bytes 文件原始字节
+ * @param edit 当前待处理的修改
+ */
+export function updatedText(bytes: Uint8Array, edit: TTextPatch): string | undefined {
+	if (edit.kind !== "update" || edit.hunks.length === 0) {
+		return undefined;
+	}
+
+	let source: string;
+	try {
+		source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+	} catch {
+		throw new PatchFailure("binary", "补丁更新需要 UTF-8 文本文件。");
+	}
+
+	if (source.includes("\u0000")) {
+		throw new PatchFailure("binary", "补丁更新需要 UTF-8 文本文件。");
+	}
+
+	return applyTextPatch(source, edit);
 }
 
 /**

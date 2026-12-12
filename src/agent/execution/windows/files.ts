@@ -63,9 +63,12 @@ export function createWindowsFileBackend(writeWorkspace: TWorkspacePatchWriter):
 	 * @param root 真实工作区根
 	 * @param patch 原始补丁
 	 * @param signal 预检取消信号
+	 * @param versions 本会话内模型读取过的文件版本
 	 */
-	function preparePatch(root: string, patch: string, signal: AbortSignal): Promise<TPreparedPatch> {
-		return prepareWindowsPatch(root, patch, signal, writeWorkspace);
+	function preparePatch(
+		root: string, patch: string, signal: AbortSignal, versions?: ReadonlyMap<string, string>,
+	): Promise<TPreparedPatch> {
+		return prepareWindowsPatch(root, patch, signal, writeWorkspace, versions);
 	}
 
 	return createFileBackend({

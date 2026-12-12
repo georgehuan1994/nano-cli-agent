@@ -9,6 +9,7 @@ import { setTimeout } from "node:timers/promises";
 import { type CapturedSpan, CliRenderEvents, type Renderable, RGBA, TextareaRenderable } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 
+import { createPatchEvidence, type IPatchEvidence } from "../agent/execution/patchEvidence.js";
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
 import type { IFileReferenceInput, IFileReferencePreview } from "../agent/sessions/fileReferences.js";
 import type { IReviewTurn } from "../agent/sessions/review.js";
@@ -606,6 +607,72 @@ function readTool(id: number, name: string): IToolMessage {
 	};
 }
 
+/** 从折叠行展开真实编辑，检查实际行号、颜色、冲突和版本验收均由本地证据提供 */
+async function inspectInlinePatch(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 23, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const theme: ITerminalTheme = terminalTheme({ defaultBackground: "#101010", defaultForeground: "#F0F0F0" });
+	const root: string = process.cwd();
+	const file: string = join(root, "中文 文件.ts");
+	const proof: IPatchEvidence = createPatchEvidence(file, file, Buffer.from("上下文\nbefore\n"),
+		Buffer.from("上下文\nafter\u001B[31m\u202E\n"));
+	const patch: IToolMessage = {
+		id: 1, role: "tool", name: "applyPatch", status: "部分完成", input: "请求中未生效的内容",
+		metadata: "工作区 · 5 ms",
+		patch: {
+			status: "conflict", applied: [file], evidence: [proof], unapplied: ["other.ts"],
+			conflicts: [{ path: "other.ts", phase: "commit", message: "内容发生变化", hunk: 2 }],
+		},
+	};
+	const current: IReviewTurn = {
+		id: "changes", prompt: "只改一个文件", changes: [{ path: "中文 文件.ts", state: "applied" }],
+		netChanges: ["中文 文件.ts"], limitations: ["补丁间版本不连续"], uncertain: [], verifications: [],
+	};
+	app.update({ workspaceRoot: root, messages: [patch], review: { current, checks: ["check-1 · 已过期"] } });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit, theme);
+	try {
+		await fixture.flush();
+		const collapsed: string = fixture.captureCharFrame();
+		assert.match(collapsed, /applyPatch · 部分完成 · 修改 中文 文件\.ts \+1 -1 · 冲突 other\.ts/u);
+		assert.doesNotMatch(collapsed, /before|after|请求中未生效的内容/u);
+		fixture.mockInput.pressEnter({ meta: true });
+		await fixture.flush();
+		const expanded: string = fixture.captureCharFrame();
+		assert.match(expanded, /提交冲突 · other\.ts · 第 2 段 · 内容发生变化/u);
+		assert.match(expanded, /未写入 · other\.ts/u);
+		assert.match(expanded, /@@ -1,2 \+1,2 @@/u);
+		assert.ok(expanded.includes("1 1 │  上下文"));
+		assert.ok(expanded.includes("2   │ -before"));
+		assert.ok(expanded.includes("  2 │ +after"));
+		assert.doesNotMatch(expanded, /请求中未生效的内容|\u202E/u);
+		assert.equal(expanded.includes("\u001B"), false);
+		let added: boolean = false;
+		let removed: boolean = false;
+		for (const line of fixture.captureSpans().lines) {
+			for (const span of line.spans) {
+				added ||= span.text.includes("+after") && span.fg.equals(theme.addition);
+				removed ||= span.text.includes("-before") && span.fg.equals(theme.error);
+			}
+		}
+
+		assert.ok(added && removed);
+		fixture.mockInput.pressEscape();
+		await fixture.flush();
+		await fixture.mockInput.pasteBracketedText("/review");
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		const reviewed: string = fixture.captureCharFrame();
+		assert.match(reviewed, /check-1 · 已过期/u);
+		assert.match(reviewed, /结构化补丁净变化/u);
+		assert.match(reviewed, /范围受限 · 补丁间版本不连续/u);
+		assert.match(reviewed, /\/diff 查看当前工作树/u);
+		assert.deepEqual(app.submissions, []);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
 /** 组内只读详情可单独浏览，补丁、失败和待核实工具保持可见 */
 async function inspectToolGroups(): Promise<void> {
 	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 24, kittyKeyboard: true });
@@ -969,6 +1036,63 @@ async function checkRailSizes(): Promise<void> {
 			dispose();
 			await fixture.dispose();
 		}
+	}
+}
+
+/** 打开审阅后异步复核版本，验收状态过期时仍能查到成功退出的原命令和重跑历史 */
+async function refreshReviewEvidence(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 23, kittyKeyboard: true });
+	class CheckController extends LocalController {
+		/** 用户打开面板才触发一次本地版本重读 */
+		public reads: number = 0;
+
+		/** 异步通知面板当前文件已被后续修改 */
+		public async refreshChecks(): Promise<void> {
+			this.reads++;
+			await Promise.resolve();
+			this.update({ review: { ...this.snapshot().review, checks: ["test · 已过期 · #rerun-id"] } });
+		}
+	}
+
+	const app: CheckController = new CheckController();
+	const current: IReviewTurn = {
+		id: "turn", prompt: "重跑验证", changes: [], uncertain: [], status: "completed",
+		verifications: [{
+			operationId: "first-id", turnId: "turn", label: "pnpm test", cwd: "repo", inputMode: "none",
+			status: "passed", previousRun: true, exitCode: 0, output: "原始日志", truncated: false, canRerun: true,
+		}, {
+			operationId: "rerun-id", turnId: "manual", label: "pnpm test", cwd: "repo", inputMode: "none",
+			status: "passed", previousRun: true, attempt: true, exitCode: 0, output: "独立重跑日志",
+			truncated: false, canRerun: false,
+		}],
+	};
+	app.update({ review: { current, checks: ["test · 通过 · #rerun-id"] } });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		await fixture.flush();
+		assert.equal(app.reads, 0);
+		await fixture.mockInput.pasteBracketedText("/review");
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.equal(app.reads, 1);
+		assert.match(fixture.captureCharFrame(), /test · 已过期 · #rerun-id/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /test · 通过 · #rerun-id/u);
+		fixture.mockInput.pressArrow("right");
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /操作 #first-id/u);
+		assert.match(fixture.captureCharFrame(), /原始日志/u);
+		fixture.mockInput.pressArrow("right");
+		await fixture.flush();
+		const rerun: string = fixture.captureCharFrame();
+		assert.match(rerun, /命令 · 上次运行 · 重跑 · 通过 · 退出码 0/u);
+		assert.match(rerun, /操作 #rerun-id/u);
+		assert.match(rerun, /独立重跑日志/u);
+		assert.doesNotMatch(rerun, /R 重跑验证/u);
+		assert.deepEqual(app.reruns, []);
+		assert.deepEqual(app.submissions, []);
+	} finally {
+		dispose();
+		await fixture.dispose();
 	}
 }
 
@@ -1480,6 +1604,7 @@ void test("OpenTUI 保留 Unicode 草稿，Esc 依次收起菜单和工具详情
 void test("OpenTUI PTY 切换、resize、审批和回收彼此隔离", switchTerminalJobs);
 void test("OpenTUI 渲染流式 Markdown 段落与列表，并保留定稿代码块", renderMarkdown);
 void test("OpenTUI 折叠连续只读工具并保留 applyPatch、失败和待核实行", inspectToolGroups);
+void test("OpenTUI 行内 patch 按真实 hunk 显示增删与冲突，/review 独立展示净变化和验收项", inspectInlinePatch);
 void test("OpenTUI 浏览早期记录时维持位置，Ctrl+End 返回最新模型输出", followNewMessages);
 void test("OpenTUI 的 resume 列表显示分支与未完成状态，按 Enter 提交确切 ID", pickSession);
 void test("OpenTUI 在 resume 后替换旧记录，允许从只读会话使用 /new", switchSession);
@@ -1487,4 +1612,5 @@ void test("OpenTUI 命令菜单保留 Alt 和 Shift 快捷键，关闭面板还�
 void test("OpenTUI 按 Ctrl+C 保留忙碌草稿，空闲退出需要两次独立按键", interruptAndExit);
 void test("OpenTUI 深色、浅色及无颜色布局在 43 至 120 列保留审批选项", checkRailSizes);
 void test("OpenTUI 的 /review 展示恢复证据，重跑必须确认且审批优先", reviewAndRerun);
+void test("OpenTUI 打开 /review 异步刷新验收状态，原命令与重跑收据独立可查", refreshReviewEvidence);
 void test("OpenTUI 的 /diff 同屏展示 Git 差异并将跨文件批注带回草稿", inspectDiffAndDraft);

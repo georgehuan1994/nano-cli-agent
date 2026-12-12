@@ -1,10 +1,13 @@
-import { createHash } from "node:crypto";
 import { win32 } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
 import { z } from "zod";
 
-import { applyTextPatch, parseTextPatch, type TTextPatch } from "../patchText.js";
+import { patchDigest } from "../patchEvidence.js";
+import {
+	commitPatch, patchConflict, PatchFailure, type PatchReceipt, preflightFailure, verifyPatchVersion,
+} from "../patchResult.js";
+import { parseTextPatch, type TTextPatch, updatedText } from "../patchText.js";
 import type { TApplyPatchResult, TPreparedPatch, TWriteScope } from "../types.js";
 import {
 	type IWindowsFileHandle, type IWindowsMutationHandle, normalizeWindowsPath, WindowsPathError,
@@ -103,7 +106,7 @@ async function readCurrent(handle: IWindowsFileHandle, signal: AbortSignal): Pro
  * @param bytes 文件中的完整字节
  */
 function snapshot(handle: IWindowsFileHandle, bytes: Buffer): Readonly<ISnapshot> {
-	return Object.freeze({ identity: handle.identity, digest: createHash("sha256").update(bytes).digest("hex") });
+	return Object.freeze({ identity: handle.identity, digest: patchDigest(bytes) });
 }
 
 /**
@@ -113,7 +116,7 @@ function snapshot(handle: IWindowsFileHandle, bytes: Buffer): Readonly<ISnapshot
 async function absentDestination(path: string): Promise<IWindowsDestination> {
 	/** 一旦成功打开现有目标即报告冲突 */
 	function alreadyExists(): never {
-		throw new Error("目标文件已经存在。");
+		throw new PatchFailure("already_exists", "目标文件已经存在。");
 	}
 
 	/**
@@ -143,8 +146,11 @@ async function absentDestination(path: string): Promise<IWindowsDestination> {
  * @param root 真实工作区根
  * @param edit 经过语法解析的文件补丁
  * @param signal 预检取消信号
+ * @param versions 本次补丁前模型已看到的版本
  */
-async function prepareChange(root: string, edit: TTextPatch, signal: AbortSignal): Promise<IWindowsPatchChange> {
+async function prepareChange(
+	root: string, edit: TTextPatch, signal: AbortSignal, versions?: ReadonlyMap<string, string>,
+): Promise<IWindowsPatchChange> {
 	const path: string = normalizeWindowsPath(root, edit.path);
 	if (edit.kind === "add") {
 		const destination: IWindowsDestination = await absentDestination(path);
@@ -162,22 +168,14 @@ async function prepareChange(root: string, edit: TTextPatch, signal: AbortSignal
 	 */
 	async function verifyChange(actual: string, handle: IWindowsFileHandle): Promise<IWindowsPatchChange> {
 		if (handle.links !== 1) {
-			throw new Error("结构化补丁拒绝修改具有多个 NTFS 硬链接的文件。");
+			throw new PatchFailure("denied", "结构化补丁拒绝修改具有多个 NTFS 硬链接的文件。");
 		}
 
 		const bytes: Buffer = await readCurrent(handle, signal);
-		let text: string | undefined;
-		if (edit.kind === "update" && edit.hunks.length > 0) {
-			const source: string = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-			if (source.includes("\u0000")) {
-				throw new Error("补丁更新需要 UTF-8 文本文件。");
-			}
-
-			text = applyTextPatch(source, edit);
-		}
-
+		const expected: Readonly<ISnapshot> = snapshot(handle, bytes);
+		verifyPatchVersion(versions?.get(actual), expected.digest);
 		return Object.freeze({ kind: edit.kind, path: actual, target: destination?.path,
-			parentIdentity: destination?.identity, expected: snapshot(handle, bytes), text });
+			parentIdentity: destination?.identity, expected, text: updatedText(bytes, edit) });
 	}
 
 	return withVerifiedWindowsPath(path, "file", verifyChange);
@@ -197,33 +195,34 @@ function isWithin(root: string, path: string): boolean {
  * 执行已经预检的一条文件变更，保留部分写入的报告
  * @param change 单个已解析目标
  * @param signal 当前补丁取消信号
- * @param applied 用于报告已发生变化的路径
+ * @param receipt 报告已写入的字节和待核实的目标
  */
-async function commitChange(change: IWindowsPatchChange, signal: AbortSignal, applied: string[]): Promise<void> {
+async function commitChange(change: IWindowsPatchChange, signal: AbortSignal, receipt: PatchReceipt): Promise<void> {
 	/**
 	 * 在保持锁定时验证实际对象并提交写入
 	 * @param path 此刻已打开的实际文件路径
 	 * @param handle 用于读取与变更同一对象的句柄
 	 */
 	async function commit(path: string, handle: IWindowsMutationHandle): Promise<void> {
+		let before: Buffer | undefined;
 		if (change.kind === "add") {
-			// CREATE_NEW 已提交对目录的变更，即使后续写入失败也要报告
-			applied.push(path);
+			// CREATE_NEW 已改变目录，内容完全写入前不能视作已完成
+			receipt.pending(path);
 		} else {
-			const current: Readonly<ISnapshot> = snapshot(handle, await readCurrent(handle, signal));
-			if (handle.links !== 1 || current.identity !== change.expected?.identity ||
-				current.digest !== change.expected.digest) {
-				throw new Error("文件自补丁预检以来发生变化。");
-			}
+			before = await readCurrent(handle, signal);
+			const current: Readonly<ISnapshot> = snapshot(handle, before);
+			verifyPatchVersion(change.expected?.digest, current.digest,
+				handle.links !== 1 || current.identity !== change.expected?.identity);
 		}
 
 		signal.throwIfAborted();
 		if (change.kind === "delete") {
 			handle.remove();
-			applied.push(path);
+			receipt.confirm(path, undefined, before, undefined);
 			return;
 		}
 
+		const after: Buffer | undefined = change.text === undefined ? before : Buffer.from(change.text);
 		if (change.target !== undefined) {
 			/**
 			 * 锁定目标父目录，直接移动已验证的原文件
@@ -232,22 +231,34 @@ async function commitChange(change: IWindowsPatchChange, signal: AbortSignal, ap
 			 */
 			function move(target: string, parent: IWindowsFileHandle): void {
 				if (parent.identity !== change.parentIdentity) {
-					throw new Error("目标目录自补丁预检以来发生变化。");
+					throw new PatchFailure("changed", "目标目录自补丁预检以来发生变化。");
 				}
 
+				signal.throwIfAborted();
 				handle.move(win32.basename(target), parent);
-				applied.push(path, target);
-				if (change.text !== undefined) {
-					handle.replace(Buffer.from(change.text));
+				// 移动和更新是两步，第二步失败时不能将新正文计为落盘
+				receipt.pending(path);
+				receipt.pending(target);
+				if (change.text !== undefined && after !== undefined) {
+					handle.replace(after);
 				}
+
+				receipt.confirm(path, target, before, after);
 			}
 
 			await withWindowsDestination(change.target, move);
-		} else if (change.text !== undefined) {
-			handle.replace(Buffer.from(change.text));
-			if (change.kind !== "add") {
-				applied.push(path);
+		} else if (after !== undefined) {
+			try {
+				handle.replace(after);
+			} catch (error) {
+				if (error instanceof WindowsPathError && error.changed) {
+					receipt.pending(path);
+				}
+
+				throw error;
 			}
+
+			receipt.confirm(change.kind === "add" ? undefined : path, path, before, after);
 		}
 	}
 
@@ -259,9 +270,10 @@ async function commitChange(change: IWindowsPatchChange, signal: AbortSignal, ap
 		 */
 		function create(path: string, parent: IWindowsFileHandle): Promise<void> {
 			if (parent.identity !== change.parentIdentity) {
-				throw new Error("目标目录自补丁预检以来发生变化。");
+				throw new PatchFailure("changed", "目标目录自补丁预检以来发生变化。");
 			}
 
+			signal.throwIfAborted();
 			return withWindowsMutationFile(path, "create", commit);
 		}
 
@@ -282,8 +294,6 @@ async function commitChange(change: IWindowsPatchChange, signal: AbortSignal, ap
 export async function executePreparedPatch(
 	plan: IWindowsPatch, signal: AbortSignal, workspaceOnly: boolean = false,
 ): Promise<TApplyPatchResult> {
-	const applied: string[] = [];
-	const conflicts: TConflict[] = [];
 	if (workspaceOnly) {
 		for (const change of plan.changes) {
 			const source: string = normalizeWindowsPath(plan.workspaceRoot, change.path);
@@ -296,28 +306,7 @@ export async function executePreparedPatch(
 		}
 	}
 
-	for (const change of plan.changes) {
-		if (signal.aborted) {
-			if (applied.length === 0) {
-				return { status: "cancelled", message: "补丁已取消。" };
-			}
-
-			conflicts.push({ path: change.path, message: "补丁已取消，保留已经提交的变更。" });
-			break;
-		}
-
-		try {
-			await commitChange(change, signal, applied);
-		} catch (error) {
-			if (error instanceof WindowsPathError && error.changed && !applied.includes(change.path)) {
-				applied.push(change.path);
-			}
-
-			conflicts.push({ path: change.path, message: error instanceof Error ? error.message : "补丁写入失败。" });
-		}
-	}
-
-	return { status: conflicts.length === 0 ? "applied" : "conflict", applied, conflicts };
+	return commitPatch(plan.changes, signal, commitChange);
 }
 
 /**
@@ -326,9 +315,11 @@ export async function executePreparedPatch(
  * @param patch 模型提交的原始多行补丁
  * @param signal 初次预检的取消信号
  * @param writeWorkspace 调用受限后端写入已核验的计划
+ * @param versions 模型读取过的文件版本
  */
 export async function prepareWindowsPatch(
 	workspaceRoot: string, patch: string, signal: AbortSignal, writeWorkspace: TWorkspacePatchWriter,
+	versions?: ReadonlyMap<string, string>,
 ): Promise<TPreparedPatch> {
 	let edits: TTextPatch[];
 	try {
@@ -344,7 +335,7 @@ export async function prepareWindowsPatch(
 	for (const edit of edits) {
 		signal.throwIfAborted();
 		try {
-			const change: IWindowsPatchChange = await prepareChange(workspaceRoot, edit, signal);
+			const change: IWindowsPatchChange = await prepareChange(workspaceRoot, edit, signal, versions);
 			const names: string[] = [change.path];
 			if (change.target !== undefined) {
 				names.push(change.target);
@@ -363,7 +354,7 @@ export async function prepareWindowsPatch(
 			changes.push(change);
 		} catch (error) {
 			signal.throwIfAborted();
-			conflicts.push({ path: edit.path, message: error instanceof Error ? error.message : "补丁预检失败。" });
+			conflicts.push(patchConflict(edit.path, "preflight", error));
 		}
 	}
 
@@ -375,7 +366,7 @@ export async function prepareWindowsPatch(
 	 */
 	function apply(scope: TWriteScope, writeSignal: AbortSignal): Promise<TApplyPatchResult> {
 		if (conflicts.length > 0) {
-			return Promise.resolve({ status: "conflict", applied: [], conflicts });
+			return Promise.resolve(preflightFailure(edits, conflicts));
 		}
 
 		return scope === "workspace" ? writeWorkspace(plan, writeSignal) : executePreparedPatch(plan, writeSignal);

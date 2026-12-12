@@ -138,6 +138,11 @@ export class SessionRecords {
 		}
 
 		switch (data.type) {
+			case "check.started":
+			case "check.finished":
+			case "check.invalidated":
+				// CheckLedger 用同一操作的命令收据还原验收结论，避免重复登记副作用
+				break;
 			case "tool.started":
 			case "tool.finished":
 				// 工具预览由时间线单独维护，不能把它当作实际执行结果

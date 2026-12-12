@@ -281,7 +281,7 @@ async function rejectOtherFormats(context: TestContext): Promise<void> {
 	const directory: string = join(state, writer.id);
 	const log: string = join(directory, "events.jsonl");
 	const original: string = await readFile(log, "utf8");
-	for (const version of [1, 2, 3, 4, SESSION_FORMAT_VERSION + 1]) {
+	for (const version of [1, 2, 3, 4, 5, SESSION_FORMAT_VERSION + 1]) {
 		const other: string = JSON.stringify({ ...writer.events[0], version });
 		const mixed: string = original + JSON.stringify({ ...writer.events[1], version, seq: 3 });
 		for (const content of [other + "\n", mixed, mixed + "\n"]) {
@@ -670,6 +670,6 @@ function boundToolReceipt(): void {
 	assert.equal(Buffer.from(output).toString(), output);
 }
 
-void test("SessionStore v5 在派发前及写入后丢失收据时只恢复待核实的原工具行", recoverToolBoundary);
+void test("SessionStore v6 在派发前及写入后丢失收据时只恢复待核实的原工具行", recoverToolBoundary);
 void test("SessionStore 在 applyPatch 预检冲突时保存空目标与失败收据，重开后可以继续", recoverPatchConflict);
 void test("ConversationTimeline 区分失败状态、隐藏 stdin 并保留有界 Unicode 首尾", boundToolReceipt);

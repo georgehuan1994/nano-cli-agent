@@ -87,6 +87,8 @@
 
 ## T4 · P1 从编辑失败中恢复
 
+M3.6 已实现以下反馈和冲突路径。参见[实测范围与证据上限](m36-evaluation.md#编辑与三种差异)。
+
 [补丁语法](../../src/agent/execution/patchText.ts)、[Windows 提交](../../src/agent/execution/windows/patch.ts#L285)和 [Linux 提交](../../src/agent/execution/linux/patch.ts#L315)已有基础。预检到提交之间的身份与内容校验需要继续保留。增加从**模型读到的版本**到预检时的检查，两段分别测试。先对能取得可靠版本的现有文件生效，无法取全文件版本时标注覆盖范围，避免把单页摘要当成全文件摘要。
 
 | 结果 | 模型收到的修正信息 | 用户与日志保留的证据 |

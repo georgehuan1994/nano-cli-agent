@@ -232,6 +232,8 @@ async function stopEarly(): Promise<void> {
 	const result: TReadFileResult = await backend.readFile({ workspaceRoot: root, path: join(root, "c.ts") }, signal);
 	assert.equal(result.status, "ok");
 	assert.equal(result.nextColumn, MAX_FILE_PAGE_BYTES + 1);
+	assert.equal(result.versionCoverage, "partial");
+	assert.equal(result.version, undefined);
 	assert.equal(reads, 1);
 }
 

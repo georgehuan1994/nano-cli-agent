@@ -36,7 +36,7 @@ export type TTerminalController = Pick<TerminalController,
 	"decideApproval" | "attachTerminal" | "dismissSessionPicker" | "fileReferencePaths" |
 	"previewFileReference" | "prepareFileReferences" | "submitInput"
 > & Partial<Pick<TerminalController,
-	"rerunVerification" | "stopVerificationJob" | "choose" | "dismissChoice" | "unarchiveSession"
+	"rerunVerification" | "stopVerificationJob" | "choose" | "dismissChoice" | "unarchiveSession" | "refreshChecks"
 >>;
 
 interface IApprovalChoice {
@@ -616,6 +616,8 @@ class TerminalView {
 			lines.push(confirmationHint[this.confirmation]);
 		} else if (state.sessionReadOnly === true) {
 			lines.push("会话只读 · /new 新建 · /resume 切换");
+		} else if (state.checkStatus !== undefined) {
+			lines.push(`${state.checkStatus} · Ctrl+C 取消`);
 		} else if (state.reviewRunning === true) {
 			lines.push("正在重新验证 · Ctrl+C 取消");
 		} else if (state.streamingText !== undefined && !this.terminal.focused) {
@@ -935,7 +937,7 @@ class TerminalView {
 			return;
 		}
 
-		if (command !== undefined) {
+		if (command !== undefined && action !== "verify") {
 			this.clearDraft();
 			void this.controller.submit(draft);
 			return;
@@ -959,6 +961,7 @@ class TerminalView {
 		this.cancelReferencePreparation();
 		this.guidePage = undefined;
 		this.review.open(view);
+		void this.controller.refreshChecks?.();
 		this.refresh();
 	}
 

@@ -91,7 +91,10 @@ async function workspaceIntegration(): Promise<void> {
 
 		const add: string = "*** Begin Patch\n*** Add File: result.txt\n+受限补丁\n*** End Patch";
 		const patched: TApplyPatchResult = await session.applyPatch({ patch: add });
-		assert.deepEqual(patched, { status: "applied", applied: [join(root, "result.txt")], conflicts: [] });
+		assert.partialDeepStrictEqual(patched, {
+			status: "applied", applied: [join(root, "result.txt")], conflicts: [],
+			evidence: [{ kind: "add", afterPath: join(root, "result.txt"), additions: 1 }],
+		});
 		assert.equal(await readFile(join(root, "result.txt"), "utf8"), "受限补丁\n");
 
 		const peer: string = join(outside, "pnpm-style-hardlink.txt");

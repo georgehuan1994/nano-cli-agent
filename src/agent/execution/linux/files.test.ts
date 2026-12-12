@@ -3,6 +3,7 @@ import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { patchDigest } from "../patchEvidence.js";
 import type { TPreparedPatch, TResolvedPath } from "../types.js";
 import { executeLinuxPatch, prepareLinuxPatch } from "./patch.js";
 import { listLinuxDirectory, resolveLinuxPath } from "./paths.js";
@@ -45,6 +46,11 @@ async function verifyLinuxPatch(): Promise<void> {
 			"*** Begin Patch", "*** Update File: original.txt", "*** Move to: moved.txt",
 			"@@", "-before", "+after", "*** End Patch",
 		].join("\n");
+		const stale: TPreparedPatch = await prepareLinuxPatch(root, move, signal, executeLinuxPatch,
+			new Map([[original, patchDigest(Buffer.from("old\n"))]]));
+		assert.equal(stale.status, "prepared");
+		assert.partialDeepStrictEqual(await stale.apply("host", signal), { status: "conflict", applied: [],
+			conflicts: [{ reason: "read_changed", phase: "preflight" }] });
 		const prepared: TPreparedPatch = await prepareLinuxPatch(root, move, signal, executeLinuxPatch);
 		assert.equal(prepared.status, "prepared");
 		await writeFile(original, "other editor\n");
@@ -59,7 +65,9 @@ async function verifyLinuxPatch(): Promise<void> {
 		await rm(external);
 		const cleanMove: TPreparedPatch = await prepareLinuxPatch(root, move, signal, executeLinuxPatch);
 		assert.equal(cleanMove.status, "prepared");
-		assert.equal((await cleanMove.apply("host", signal)).status, "applied");
+		assert.partialDeepStrictEqual(await cleanMove.apply("host", signal), { status: "applied",
+			evidence: [{ kind: "move", beforePath: original, afterPath: moved,
+				afterDigest: patchDigest(Buffer.from("after\n")) }] });
 		assert.equal(await readFile(moved, "utf8"), "after\n");
 		await assert.rejects(readFile(original), { code: "ENOENT" });
 
