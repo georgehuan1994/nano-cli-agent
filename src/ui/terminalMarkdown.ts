@@ -91,16 +91,75 @@ function codeContent(block: MarkdownBlock, colors: ICodeTheme): string | StyledT
 }
 
 /**
- * 识别需要露出定位信息的本地路径，区分 Windows 盘符、文件行号与外部 URL
+ * 从已解析的 Markdown 链接取本地文件名，不在界面层判定工作区归属
  * @param target Markdown 解析器保存的原始链接目标
  */
-function isLocalPath(target: string): boolean {
-	if (/^(?:file:|[a-z]:[\\/])/iu.test(target)) {
-		return true;
+export function markdownFilePath(target: string): string | undefined {
+	let path: string;
+	try {
+		// 先剥离片段与行号再解码，保留文件名中的 %23 和 %3A
+		const raw: string = target.replace(/[?#].*$/u, "").replace(/(?::\d+){1,2}$/u, "");
+		if (/^file:/iu.test(raw)) {
+			const url: URL = new URL(raw);
+			if (url.host !== "" || !/^file:\//iu.test(raw)) {
+				return undefined;
+			}
+
+			path = decodeURIComponent(url.pathname);
+		} else {
+			path = decodeURIComponent(raw);
+		}
+	} catch {
+		// 损坏的 URL 或百分号转义仍作为 Markdown 原文展示
+		return undefined;
 	}
 
-	const path: string = target.replace(/(?::\d+){1,2}$/u, "");
-	return !/^(?:[a-z][a-z\d+.-]*:|#|\/\/)/iu.test(path);
+	path = path.replace(/^\/(?=[a-z]:[\\/])/iu, "");
+	if (path === "" || /^[\\/]{2}/u.test(path) || /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(path)) {
+		return undefined;
+	}
+
+	// 盘符是路径的一部分，外部 URI 和协议相对地址不能当作项目文件
+	return /^[a-z][a-z\d+.-]*:/iu.test(path) && !/^[a-z]:[\\/]/iu.test(path) ? undefined : path;
+}
+
+/**
+ * 从已渲染的段落或单元格收集路径，按出现顺序去重
+ * @param chunks 原生 Markdown 解析后保留链接的文本片段
+ * @param paths 当前对话中的文件目标
+ */
+function collectPaths(chunks: readonly TextChunk[], paths: Set<string>): void {
+	for (const chunk of chunks) {
+		if (chunk.link !== undefined) {
+			const path: string | undefined = markdownFilePath(chunk.link.url);
+			if (path !== undefined) {
+				paths.add(path);
+			}
+		}
+	}
+}
+
+/**
+ * 仅在用户调用键盘入口时遍历助手正文，沿用原生解析结果以避开行内代码和围栏
+ * @param node 当前正文或其子节点
+ * @param paths 按照访问顺序收集的文件目标
+ */
+export function collectMarkdownFiles(node: Renderable, paths: Set<string>): void {
+	if (node instanceof TextRenderable) {
+		collectPaths(node.chunks, paths);
+	} else if (node instanceof TextTableRenderable) {
+		for (const row of node.content) {
+			for (const cell of row) {
+				collectPaths(cell ?? [], paths);
+			}
+		}
+	} else {
+		for (const child of node.getChildren()) {
+			if (child.visible) {
+				collectMarkdownFiles(child, paths);
+			}
+		}
+	}
 }
 
 /**
@@ -213,6 +272,11 @@ export function terminalMarkdownOptions(
 	 * @param spans 原生解析后的行内样式片段，保留原链接和范围
 	 */
 	function showLocalPaths(spans: MarkdownInlineSpan[]): MarkdownInlineSpan[] {
+		// 不支持原生超链接时 OpenTUI 已附带原目标，能力协商结束后也能响应变化
+		if (context.capabilities?.hyperlinks !== true) {
+			return spans;
+		}
+
 		const output: MarkdownInlineSpan[] = [];
 		let label: string = "";
 		for (const [index, span] of spans.entries()) {
@@ -228,9 +292,9 @@ export function terminalMarkdownOptions(
 				continue;
 			}
 
-			if (label !== target && isLocalPath(target)) {
+			if (label !== target && markdownFilePath(target) !== undefined) {
 				const path: string = safeTerminalText(target).replace(/[\n\t]/gu, " ");
-				output.push({ text: ` (${path})`, fg: theme.code, code: true });
+				output.push({ text: ` (${path})`, fg: theme.code, code: true, link: { url: target } });
 			}
 
 			label = "";
@@ -275,8 +339,7 @@ export function terminalMarkdownOptions(
 
 	return {
 		syntaxStyle, fg: theme.text, renderBlock,
-		// 不支持原生超链接时 OpenTUI 已附带原目标
-		...(context.capabilities?.hyperlinks === true ? { inlineHook: showLocalPaths, inlineHookFilter: ["["] } : {}),
+		inlineHook: showLocalPaths, inlineHookFilter: ["["],
 		tableOptions: { style: "columns", widthMode: "content", cellPaddingX: 0, borderColor: theme.muted },
 	};
 }

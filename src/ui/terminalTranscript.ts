@@ -2,13 +2,16 @@
 // 上游许可、版权及源码版本见 licenses/codex
 
 import {
-	BoxRenderable, fg, MarkdownRenderable, type MouseEvent, type Renderable, RenderableEvents, type RenderContext,
-	ScrollBoxRenderable, StyledText, type SyntaxStyle, TextAttributes, TextBufferRenderable, TextRenderable,
+	BoxRenderable, CliRenderer, fg, MarkdownRenderable, type MouseEvent, type Renderable, RenderableEvents,
+	type RenderContext, ScrollBoxRenderable, StyledText, type SyntaxStyle, TextAttributes, TextBufferRenderable,
+	TextRenderable,
 } from "@opentui/core";
 
 import type { ITerminalState, TTerminalMessage } from "./controller.js";
 import { terminalClick } from "./terminalClick.js";
-import { terminalMarkdownOptions, terminalMarkdownStyle } from "./terminalMarkdown.js";
+import {
+	collectMarkdownFiles, markdownFilePath, terminalMarkdownOptions, terminalMarkdownStyle,
+} from "./terminalMarkdown.js";
 import { safeTerminalText } from "./terminalText.js";
 import type { ITerminalTheme } from "./terminalTheme.js";
 import { type IToolLayout, toolDetails, toolMarker, toolTitle } from "./terminalTools.js";
@@ -51,6 +54,17 @@ interface IReadingTarget {
 	readonly node: Renderable;
 	/** 这条记录所属轮次的原始提问 */
 	readonly prompt: IMessageRow | undefined;
+}
+
+interface IReadingAnchor {
+	/** 视口上沿对应的原始正文块或工具行 */
+	readonly node: Renderable;
+	/** 定位块相对视口上沿的显示行差 */
+	readonly offset: number;
+	/** 第一次重排前的原文起始列，不能用后续折行的行首替换 */
+	readonly source: number | undefined;
+	/** 只在用户没有继续滚动时复用此位置 */
+	readonly scrollTop: number;
 }
 
 /**
@@ -109,6 +123,7 @@ export class TerminalTranscript {
 	private readonly theme: ITerminalTheme;
 	private columns: number;
 	private readonly markdownStyle: SyntaxStyle;
+	private readonly openFile: ((path: string) => void) | undefined;
 	private interactive: boolean = true;
 	private browsing: boolean = false;
 	private readonly bottomLink: TextRenderable;
@@ -121,7 +136,8 @@ export class TerminalTranscript {
 	private readingRows: readonly IReadingTarget[] = [];
 	private reading: IReadingTarget | undefined;
 	private readingOffset: number = 0;
-	private resizeAnchor: Renderable | undefined;
+	private resizeAnchor: IReadingAnchor | undefined;
+	private restored: IReadingAnchor | undefined;
 	private linkVersion: number = 0;
 	private readonly streamingRow: BoxRenderable;
 	private readonly streaming: MarkdownRenderable;
@@ -142,10 +158,14 @@ export class TerminalTranscript {
 	 * @param context 承载本次会话的唯一渲染上下文
 	 * @param theme 根据宿主终端色板计算的样式
 	 * @param header 第一组历史行中显示的会话标题
+	 * @param openFile 点击助手正文中的本地链接时请求只读预览
 	 */
-	public constructor(context: RenderContext, theme: ITerminalTheme, header: StyledText) {
+	public constructor(
+		context: RenderContext, theme: ITerminalTheme, header: StyledText, openFile?: (path: string) => void,
+	) {
 		this.context = context;
 		this.theme = theme;
+		this.openFile = openFile;
 		this.columns = context.width;
 		this.root = new BoxRenderable(context, {
 			width: "100%", flexDirection: "column", flexGrow: 1, flexBasis: 0, minHeight: 0,
@@ -167,6 +187,7 @@ export class TerminalTranscript {
 		});
 		this.streaming = new MarkdownRenderable(context, {
 			id: "streaming", ...terminalMarkdownOptions(context, this.markdownStyle, theme), streaming: true,
+			onMouse: terminalClick(this.clickFile.bind(this), this.fileIdentity.bind(this)),
 			width: "100%", flexShrink: 0, minWidth: 0,
 		});
 		this.streamingRow.add(this.streaming);
@@ -194,10 +215,31 @@ export class TerminalTranscript {
 		return this.browsing && this.selected !== undefined;
 	}
 
+	/** 按助手消息从新到旧列出可预览文件，同一条消息按正文顺序排列 */
+	public fileLinks(): readonly string[] {
+		const paths: Set<string> = new Set();
+		if (this.streamingRow.visible) {
+			collectMarkdownFiles(this.streaming, paths);
+		}
+
+		for (let index: number = this.orderedRows.length - 1; index >= 0; index--) {
+			const row: IMessageRow | undefined = this.orderedRows[index];
+			if (row?.message.role === "assistant") {
+				collectMarkdownFiles(row.body, paths);
+			}
+		}
+
+		return [...paths];
+	}
+
 	/** 记录完成绘制的阅读状态，和当前帧的可见范围保持一致 */
 	public refreshReading(): void {
-		if (!this.root.visible || this.view.viewport.height <= 0 || this.resizeAnchor !== undefined) {
+		if (this.hidden || this.view.viewport.height <= 0 || this.resizeAnchor !== undefined) {
 			return;
+		}
+
+		if (this.restored?.scrollTop !== this.view.scrollTop) {
+			this.restored = undefined;
 		}
 
 		const top: number = this.view.viewport.screenY;
@@ -261,31 +303,64 @@ export class TerminalTranscript {
 	 */
 	public resize(columns: number): void {
 		this.columns = columns;
+		this.keepReading();
+	}
+
+	/** 窄屏预览只隐藏外层对话布局，原生滚动区此时不能建立新锚点 */
+	private get hidden(): boolean {
+		return !this.root.visible || this.root.parent?.visible === false;
+	}
+
+	/** 连续缩放时复用同一原文列，用户移动过视口后重新采样 */
+	private readingAnchor(): IReadingAnchor | undefined {
+		const scrollTop: number = this.view.scrollTop;
+		const last: IReadingAnchor | undefined = this.restored;
+		if (last !== undefined && last.scrollTop === scrollTop && !last.node.isDestroyed && last.node.visible) {
+			return last;
+		}
+
 		const row: Renderable | undefined = this.reading?.node;
-		if (this.following || row === undefined || row.isDestroyed || this.resizeAnchor !== undefined) {
-			return;
+		if (this.following || row === undefined || row.isDestroyed) {
+			return undefined;
 		}
 
 		const top: number = this.view.viewport.screenY;
 		const block: TextBufferRenderable | undefined = readingBlock(row, top);
-		const node: Renderable = block ?? row;
-		const offset: number = block === undefined ? this.readingOffset : node.screenY - top;
-		const source: number | undefined = block?.lineInfo.lineStartCols[Math.max(0, -offset)];
-		this.resizeAnchor = node;
+		const offset: number = block === undefined ? this.readingOffset : block.screenY - top;
+		return { node: block ?? row, offset, scrollTop, source: block?.lineInfo.lineStartCols[-offset] };
+	}
+
+	/** 等待正文重新可见并完成布局，再定位到原来的文字或工具行 */
+	private keepReading(): void {
+		if (this.resizeAnchor !== undefined) {
+			return;
+		}
+
+		const anchor: IReadingAnchor | undefined = this.readingAnchor();
+		if (anchor === undefined) {
+			return;
+		}
+
+		this.resizeAnchor = anchor;
 		/** 缩放完成后以同一原文列定位，期间回底或切换会话即取消 */
 		const restore: () => void = (): void => {
-			if (this.resizeAnchor !== node) {
+			if (this.resizeAnchor !== anchor) {
 				return;
 			}
 
 			this.resizeAnchor = undefined;
-			if (node.isDestroyed || !node.visible) {
+			const { node, source, offset, scrollTop }: IReadingAnchor = anchor;
+			// 扩到整段都能显示后再次缩小，原生贴底会自动跳到新的末行
+			const limit: number = Math.max(0, this.view.scrollHeight - this.view.viewport.height);
+			const autoFollow: boolean = this.following && this.view.scrollTop === limit;
+			if (node.isDestroyed || !node.visible || (!autoFollow && this.view.scrollTop !== Math.min(limit, scrollTop))) {
+				this.restored = undefined;
 				return;
 			}
 
 			let target: number = offset;
-			if (source !== undefined && block !== undefined && offset < 0) {
-				for (const [line, column] of block.lineInfo.lineStartCols.entries()) {
+			if (source !== undefined && node instanceof TextBufferRenderable) {
+				for (const [line, column] of node.lineInfo.lineStartCols.entries()) {
 					if (column > source) {
 						break;
 					}
@@ -295,6 +370,7 @@ export class TerminalTranscript {
 			}
 
 			this.view.scrollBy(node.screenY - this.view.viewport.screenY - target);
+			this.restored = { ...anchor, scrollTop: this.view.scrollTop };
 		};
 
 		this.view.afterLayout(restore);
@@ -306,6 +382,7 @@ export class TerminalTranscript {
 	 */
 	public setInteractive(interactive: boolean): void {
 		if (interactive !== this.interactive) {
+			this.linkVersion++;
 			this.interactive = interactive;
 			this.updateTool(this.selected);
 			this.updateBottomLink();
@@ -328,13 +405,23 @@ export class TerminalTranscript {
 		this.workspaceRoot = state.workspaceRoot;
 		if (this.lastMessages !== state.messages) {
 			const row: Renderable | undefined = this.reading?.node;
-			const release: (() => void) | undefined = state.messages.length > 0 && !this.following &&
-				row !== undefined && !row.isDestroyed ? this.view.anchor(row) : undefined;
+			let release: (() => void) | undefined;
+			if (state.messages.length > 0 && !this.following && row !== undefined && !row.isDestroyed &&
+				this.resizeAnchor === undefined) {
+				if (this.hidden) {
+					this.keepReading();
+				} else {
+					release = this.view.anchor(row);
+				}
+			}
+
 			this.lastMessages = state.messages;
 			this.calling = state.messages.some(isCalling);
 			this.updateRows(state.messages);
 			if (state.messages.length === 0 && state.streamingText === undefined) {
+				this.linkVersion++;
 				this.resizeAnchor = undefined;
+				this.restored = undefined;
 				this.reading = undefined;
 				this.following = true;
 				this.tailVisible = true;
@@ -421,6 +508,7 @@ export class TerminalTranscript {
 		}
 
 		this.resizeAnchor = undefined;
+		this.restored = undefined;
 		this.following = true;
 		this.tailVisible = true;
 		this.newActivity = false;
@@ -764,6 +852,39 @@ export class TerminalTranscript {
 	}
 
 	/**
+	 * 读取最新已绘制帧上命中的链接，坐标包含折行、表格及宽字符的实际占位
+	 * @param event 当前鼠标按下或释放事件
+	 */
+	private fileTarget(event: MouseEvent): string | undefined {
+		if (!this.interactive || !(this.context instanceof CliRenderer)) {
+			return undefined;
+		}
+
+		return this.context.getLinkAt(event.x, event.y) ?? undefined;
+	}
+
+	/**
+	 * 流式更新、面板切换或重排后不得把旧按压应用到新链接
+	 * @param event 当前鼠标按下或释放事件
+	 */
+	private fileIdentity(event: MouseEvent): string {
+		return `${String(this.linkVersion)}:${this.fileTarget(event) ?? ""}`;
+	}
+
+	/**
+	 * 只有项目文件候选交给工作区验证，外部 URL 不触发预览
+	 * @param event 已通过同一位置按下与释放检查的事件
+	 */
+	private clickFile(event: MouseEvent): void {
+		const target: string | undefined = this.fileTarget(event);
+		const path: string | undefined = target === undefined ? undefined : markdownFilePath(target);
+		if (path !== undefined && this.openFile !== undefined) {
+			event.stopPropagation();
+			this.openFile(path);
+		}
+	}
+
+	/**
 	 * 处理回到底部入口的直接点击
 	 * @param event 当前鼠标事件
 	 */
@@ -806,6 +927,7 @@ export class TerminalTranscript {
 		const body: TextRenderable | MarkdownRenderable = message.role === "assistant"
 			? new MarkdownRenderable(this.context, {
 					...terminalMarkdownOptions(this.context, this.markdownStyle, this.theme),
+					onMouse: terminalClick(this.clickFile.bind(this), this.fileIdentity.bind(this)),
 					width: "100%", flexShrink: 0, minWidth: 0,
 				})
 			: new TextRenderable(this.context, {

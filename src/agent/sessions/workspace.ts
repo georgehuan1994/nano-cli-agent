@@ -158,3 +158,16 @@ export async function readSessionWorkspace(executionRoot: string, signal?: Abort
 	signal?.throwIfAborted();
 	return { executionRoot: root, gitRoot, branch, head };
 }
+
+/**
+ * 在本地阅读结果进入界面前重新核对工作树，包含切到同一提交的新分支
+ * @param expected 发起请求时实际解析的目录和 Git 身份
+ * @param signal 用户离开面板或切换文件时取消复核
+ */
+export async function verifyReadingWorkspace(expected: ISessionWorkspace, signal: AbortSignal): Promise<void> {
+	const current: ISessionWorkspace = await readSessionWorkspace(expected.executionRoot, signal);
+	if (current.executionRoot !== expected.executionRoot || current.gitRoot !== expected.gitRoot ||
+		current.branch !== expected.branch || current.head !== expected.head) {
+		throw new Error("工作树或分支已变化，已忽略旧结果。请返回来源刷新。");
+	}
+}

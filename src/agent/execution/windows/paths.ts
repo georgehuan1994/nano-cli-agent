@@ -2,7 +2,7 @@ import { win32 } from "node:path";
 
 import koffi, { type LibraryHandle } from "koffi";
 
-import type { IResolvePathRequest, TResolvedPath } from "../types.js";
+import type { IExecutionFailure, IResolvePathRequest, TResolvedPath } from "../types.js";
 
 type THandle = number | bigint;
 type TPathKind = "file" | "directory";
@@ -498,6 +498,23 @@ function actualPath(path: string): string {
 }
 
 /**
+ * 路径核验与实际读取都要区分文件缺失和无权访问
+ * @param error Win32 或输入产生的故障
+ */
+export function windowsFileFailure(error: unknown): IExecutionFailure {
+	const message: string = error instanceof Error ? error.message : "无法使用指定的文件。";
+	if (error instanceof WindowsPathError && (error.code === 2 || error.code === 3)) {
+		return { status: "not_found", message };
+	}
+
+	if (error instanceof WindowsPathError && error.code === 5) {
+		return { status: "denied", message };
+	}
+
+	return { status: "unavailable", message };
+}
+
+/**
  * 为执行会话解析命令目录或文件工具目标
  * @param request 工作区根、原始路径和预期对象类型
  * @param signal 本次解析的取消信号
@@ -513,6 +530,6 @@ export async function resolveWindowsPath(request: IResolvePathRequest, signal: A
 			throw error;
 		}
 
-		return { status: "unavailable", message: error.message };
+		return windowsFileFailure(error);
 	}
 }

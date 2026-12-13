@@ -26,6 +26,12 @@ const launcher: string = fileURLToPath(new URL("../../dist/native/nano-windows-l
 const hasConpty: boolean = process.platform === "win32" && process.arch === "x64" && existsSync(launcher);
 const installedBin: string | undefined = process.env["NANO_WINDOWS_PACKAGE_E2E_BIN"];
 const fixtureModel: string = "nca-conpty-model";
+const reviewPrompt: string = "check workspace review";
+const guide: string = "操作 说明.md";
+const guideText: string = [
+	"# preview-heading", "", "正文段落\n\n".repeat(20),
+	"| 项目 | 结果 |", "| --- | --- |", "| 验收 | tablematch |", "",
+].join("\n");
 
 interface IChatMessage {
 	/** 请求消息的角色，用于判断 SDK 是否已经执行工具 */
@@ -107,7 +113,7 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
 	const last: IChatMessage | undefined = data.messages.at(-1);
 	const finished: boolean = last?.role === "tool";
 	const prompt: string | undefined = [...data.messages].reverse().find(isUserMessage)?.content;
-	const workspaceCheck: boolean = prompt === "check workspace";
+	const workspaceCheck: boolean = prompt === "check workspace" || prompt === reviewPrompt;
 	const command: string = workspaceCheck ? [
 		"[IO.File]::WriteAllText((Join-Path $PWD 'inside.txt'), 'written in workspace')",
 		"try { [IO.File]::WriteAllText((Join-Path $PWD '..\\outside.txt'), 'unexpected'); exit 41 } catch { exit 0 }",
@@ -127,7 +133,8 @@ async function reply(request: IncomingMessage, response: ServerResponse): Promis
 	const summary: string = workspaceCheck ? `workspace-job-${result?.status ?? "unknown"}-${
 		result !== undefined && "exitCode" in result ? String(result.exitCode) : "unknown"
 	}` : `pty-job-${result?.status ?? "unknown"}`;
-	const content: string = result?.message === undefined ? summary : `${summary}\n${result.message}`;
+	const report: string = result?.message === undefined ? summary : `${summary}\n${result.message}`;
+	const content: string = prompt === reviewPrompt ? `${report}\n\n[本地说明](${encodeURI(guide)})` : report;
 	const delta: object = finished ? { role: "assistant", content } : {
 		role: "assistant",
 		tool_calls: [{
@@ -334,7 +341,9 @@ async function prepareInstalledReview(workspace: string): Promise<void> {
 	git("init", "--quiet");
 	await writeFile(join(workspace, ".git", "info", "exclude"), "/.nano-cli-agent-history.jsonl\n", "utf8");
 	await writeFile(mixed, "BASE-LINE\n", "utf8");
-	git("add", "--", "A-mixed.txt");
+	// 说明文档随基线提交，不能改变待审阅文件的选择顺序
+	await writeFile(join(workspace, guide), guideText, "utf8");
+	git("add", "--", "A-mixed.txt", guide);
 	git("commit", "--quiet", "-m", "fixture");
 	await writeFile(mixed, "STAGED-LINE\n", "utf8");
 	git("add", "--", "A-mixed.txt");
@@ -361,21 +370,34 @@ async function addInstalledReviewComment(terminal: IConpty, path: string, text: 
 }
 
 /**
- * 重放 ConPTY 增量绘制，核对退出审阅后的编辑器与同屏轮次状态
+ * 重放 ConPTY 增量绘制，只在当前尺寸同一帧出现全部目标时返回
  * @param terminal 真实安装包产生的终端输出
  * @param since 本次按键前的字节流位置
+ * @param width 当前终端列数
+ * @param height 当前终端行数
+ * @param markers 需要同屏出现的短文本
  */
-async function verifyReturnedFrame(terminal: IConpty, since: number): Promise<void> {
-	const fixture: TestRendererSetup = await createTestRenderer({ width: 132, height: 34 });
+async function installedFrame(
+	terminal: IConpty, since: number, width: number, height: number, ...markers: string[]
+): Promise<string> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width, height });
 	try {
 		const screen: EmbeddedTerminalRenderable = new EmbeddedTerminalRenderable(fixture.renderer.root.ctx, {
-			width: 132, height: 34, cols: 132, rows: 34,
+			width, height, cols: width, rows: height,
 		});
 		fixture.renderer.root.add(screen);
 		await fixture.flush();
 		const deadline: number = performance.now() + 7_000;
 		let offset: number = 0;
 		let frame: string = "";
+		/**
+		 * 仅检查最新的完整画面，不能拼接不同状态的文本
+		 * @param marker 需要在当前帧中定位的标记
+		 */
+		function visible(marker: string): boolean {
+			return frame.includes(marker);
+		}
+
 		do {
 			const data: string = terminal.output();
 			if (data.length > offset) {
@@ -384,21 +406,48 @@ async function verifyReturnedFrame(terminal: IConpty, since: number): Promise<vo
 				offset = data.length;
 				await fixture.flush();
 				frame = screen.screen().text;
-				if (offset > since && frame.includes("Ask nca") && frame.includes("/review 验证")) {
-					break;
+				if (offset > since && markers.every(visible)) {
+					return frame;
 				}
 			}
 
 			await delay(25);
 		} while (performance.now() < deadline);
 
-		assert.ok(offset > since, "未收到退出审阅后的绘制");
-		assert.match(frame, /Ask nca/u);
-		assert.match(frame, /本轮结束 · 退出 0.*\/diff 改动.*\/review 验证/u);
-		assert.doesNotMatch(frame, /确认重新运行验证|重跑 · 通过/u);
+		throw new Error(`未等到同屏内容 ${JSON.stringify(markers)}\n${frame}`);
 	} finally {
 		await fixture.dispose();
 	}
+}
+
+/**
+ * 从真实回答进入只读 Markdown，在表格中查找后恢复并排对话与未提交草稿
+ * @param terminal 已安装并完成首轮回答的终端
+ */
+async function verifyInstalledGuide(terminal: IConpty): Promise<void> {
+	const { press, offset, job }: IConpty = terminal;
+	assert.ok(job.resizeTerminal !== undefined);
+	const draft: string = "reader-kept-draft";
+	const typing: number = offset();
+	await press(draft);
+	await installedFrame(terminal, typing, 80, 23, draft, "本地说明");
+	const open: number = offset();
+	await press("\u001bOS");
+	const narrow: string = await installedFrame(terminal, open, 80, 23, guide, "只读", "preview-heading");
+	assert.doesNotMatch(narrow, /reader-kept-draft/u);
+	const search: number = offset();
+	await press("/tablematch\r");
+	await installedFrame(terminal, search, 80, 23, "1/1", "/tablematch", "| tablematch |", "Esc 返回");
+	const resize: number = offset();
+	await job.resizeTerminal(120, 32, AbortSignal.timeout(2_000));
+	await installedFrame(terminal, resize, 120, 32, draft, guide, "1/1", "/tablematch", "| tablematch |");
+	const close: number = offset();
+	await press("\u001b");
+	const restored: string = await installedFrame(terminal, close, 120, 32, draft, "/diff 改动");
+	assert.doesNotMatch(restored, /tablematch/u);
+	const clear: number = offset();
+	await press("\u0003");
+	await installedFrame(terminal, clear, 120, 32, "Ask nca");
 }
 
 /**
@@ -409,15 +458,23 @@ async function verifyReturnedFrame(terminal: IConpty, since: number): Promise<vo
 async function verifyInstalledReview(terminal: IConpty, workspace: string): Promise<void> {
 	const { press, waitFor, offset, job }: IConpty = terminal;
 	assert.ok(job.resizeTerminal !== undefined);
-	await job.resizeTerminal(132, 34, AbortSignal.timeout(2_000));
 	const index: string = join(workspace, ".git", "index");
 	const before: Buffer = await readFile(index);
+	await verifyInstalledGuide(terminal);
 	const mixedStart: number = offset();
 	await press("/diff\r");
-	const mixed: string = await waitFor("+WORKTREE-LINE", mixedStart);
+	const mixed: string = await installedFrame(terminal, mixedStart, 120, 32, "P 预览", "+WORKTREE-LINE");
 	assert.match(mixed, /暂存 · HEAD → 索引/u);
 	assert.match(mixed, /未暂存 · 索引 → 工作树/u);
 	assert.match(mixed, /\+STAGED-LINE/u);
+	const previewStart: number = offset();
+	await press("p");
+	const actual: string = await installedFrame(terminal, previewStart, 120, 32,
+		"只读", "A-mixed.txt", "全文", "WORKTREE-LINE");
+	assert.doesNotMatch(actual, /STAGED-LINE|BASE-LINE/u);
+	const back: number = offset();
+	await press("\u001b");
+	await installedFrame(terminal, back, 120, 32, "A-mixed.txt", "+STAGED-LINE", "+WORKTREE-LINE");
 	const firstComment: string = "NCA-MIXED-COMMENT";
 	await addInstalledReviewComment(terminal, "A-mixed.txt", firstComment, 1);
 
@@ -438,8 +495,10 @@ async function verifyInstalledReview(terminal: IConpty, workspace: string): Prom
 	await waitFor("Ask nca", clearStart);
 	assert.deepEqual(await readFile(index), before);
 	assert.equal(await readFile(join(workspace, "A-mixed.txt"), "utf8"), "WORKTREE-LINE\n");
+	assert.equal(await readFile(join(workspace, guide), "utf8"), guideText);
 
 	// 清除首次验证产生的哨兵，只有真正执行原命令才能把它恢复
+	await job.resizeTerminal(132, 34, AbortSignal.timeout(2_000));
 	const sentinel: string = join(workspace, "inside.txt");
 	await unlink(sentinel);
 	const reviewStart: number = offset();
@@ -456,7 +515,9 @@ async function verifyInstalledReview(terminal: IConpty, workspace: string): Prom
 	assert.equal(await readFile(sentinel, "utf8"), "written in workspace");
 	const closeStart: number = offset();
 	await press("\u001b");
-	await verifyReturnedFrame(terminal, closeStart);
+	const returned: string = await installedFrame(terminal, closeStart, 132, 34, "Ask nca", "/review 验证");
+	assert.match(returned, /本轮结束 · 退出 0.*\/diff 改动.*\/review 验证/u);
+	assert.doesNotMatch(returned, /确认重新运行验证|重跑 · 通过/u);
 }
 
 /**
@@ -505,13 +566,19 @@ async function interactiveConpty(bin?: string, scenario: "host" | "review" = "ho
 		if (bin !== undefined) {
 			const sentinel: string = join(scratch, "outside.txt");
 			await writeFile(sentinel, "workspace fixture", "utf8");
+			if (scenario === "review") {
+				assert.ok(active.job.resizeTerminal !== undefined);
+				await active.job.resizeTerminal(80, 23, AbortSignal.timeout(2_000));
+			}
+
 			const workspaceStart: number = offset();
-			await press("check workspace\r");
+			await press(scenario === "review" ? `${reviewPrompt}\r` : "check workspace\r");
 			// ConPTY 只输出变化的单元格，开头可能与上一帧的 Working 共用字母
 			await waitFor("-job-exited-0", workspaceStart);
 			assert.equal(await readFile(join(workspace, "inside.txt"), "utf8"), "written in workspace");
 			assert.equal(await readFile(sentinel, "utf8"), "workspace fixture");
 			if (scenario === "review") {
+				await installedFrame(active, workspaceStart, 80, 23, "本地说明", "/diff 改动");
 				const beforeReview: number = requests;
 				await verifyInstalledReview(active, workspace);
 				assert.equal(requests, beforeReview);
@@ -1360,6 +1427,6 @@ if (installedBin === undefined) {
 } else {
 	void test("Windows 安装命令验证 workspace 边界、宿主审批与 ConPTY 回收",
 		{ timeout: 60_000 }, interactiveInstalledConpty.bind(undefined, "host"));
-	void test("Windows 安装命令在 ConPTY 内查看 Git 差异、回填批注与确认重跑验证",
+	void test("Windows 安装命令在 ConPTY 内预览 Markdown、查找、审阅 Git 差异、回填批注与重跑验证",
 		{ timeout: 60_000 }, interactiveInstalledConpty.bind(undefined, "review"));
 }

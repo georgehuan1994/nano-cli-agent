@@ -19,6 +19,8 @@ export interface IWorktreeChange {
 }
 
 export interface IWorktreeReview {
+	/** 查询状态时的执行根、工作树、分支与提交，后续读取据此复核 */
+	readonly workspace: ISessionWorkspace;
 	/** 审阅所用的项目根目录 */
 	readonly root: string;
 	/** 当前项目是否有可查询的工作树 */
@@ -152,13 +154,13 @@ export function parseWorktreeChanges(root: string, output: string): IWorktreeCha
 export async function readWorktreeReview(executionRoot: string, signal?: AbortSignal): Promise<IWorktreeReview> {
 	const workspace: ISessionWorkspace = await readSessionWorkspace(executionRoot, signal);
 	if (workspace.gitRoot === undefined) {
-		return { root: workspace.executionRoot, hasGit: false, changes: [] };
+		return { workspace, root: workspace.executionRoot, hasGit: false, changes: [] };
 	}
 
 	const root: string = workspace.gitRoot;
 	const git: string | undefined = await findWorkspaceGit(root);
 	if (git === undefined) {
-		return { root, hasGit: false, changes: [] };
+		return { workspace, root, hasGit: false, changes: [] };
 	}
 
 	const options: ExecFileOptionsWithStringEncoding = gitOptions(root, signal, 8 * 1024 * 1024);
@@ -170,7 +172,7 @@ export async function readWorktreeReview(executionRoot: string, signal?: AbortSi
 		...gitFlags, ...safeFilters, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty",
 		"--renames",
 	], options);
-	return { root, hasGit: true, changes: parseWorktreeChanges(root, stdout) };
+	return { workspace, root, hasGit: true, changes: parseWorktreeChanges(root, stdout) };
 }
 
 /**

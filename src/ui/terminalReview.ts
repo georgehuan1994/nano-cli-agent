@@ -9,10 +9,12 @@ import type { ICheckSummary } from "../agent/sessions/checkLedger.js";
 import type {
 	IReviewTurn, ISessionReview, IVerificationEvidence, TVerificationStatus,
 } from "../agent/sessions/review.js";
+import { type ISessionWorkspace, verifyReadingWorkspace } from "../agent/sessions/workspace.js";
 import {
 	type IWorktreeChange, type IWorktreeDiffLine, type IWorktreeDiffSection, type IWorktreeReview,
 	readWorktreeDiff, readWorktreeReview,
 } from "../agent/sessions/worktreeReview.js";
+import { FileActionFeedback } from "./reviewEditor.js";
 import { terminalClick } from "./terminalClick.js";
 import { diffDigits, diffRows, worktreeLine } from "./terminalDiff.js";
 import { safeTerminalText } from "./terminalText.js";
@@ -31,7 +33,9 @@ interface IReviewActions {
 	/** 停止当前记录对应的活动作业 */
 	readonly stop: (jobId: string) => void;
 	/** 在编辑器中打开文件或复制路径 */
-	readonly file: (action: "open" | "copy", root: string, path: string) => void;
+	readonly file: (action: "open" | "copy", root: string, path: string) => Promise<string>;
+	/** 阅读选中文件的工作树正文，返回时保留差异行和批注 */
+	readonly preview: (path: string, workspace: ISessionWorkspace) => void;
 }
 
 interface IReviewState {
@@ -368,7 +372,9 @@ export class TerminalReview {
 	private worktree: IWorktreeReview | undefined;
 	private statusRequest: AbortController | undefined;
 	private diffRequest: AbortController | undefined;
+	private readonly feedback: FileActionFeedback = new FileActionFeedback();
 	private diffPath: string | undefined;
+	private refreshPath: string | undefined;
 	private sections: readonly IWorktreeDiffSection[] = [];
 	private diffRows: readonly IDiffRow[] = [];
 	private gitError: string = "";
@@ -462,6 +468,11 @@ export class TerminalReview {
 		return this.editAnchor !== undefined;
 	}
 
+	/** 只有工作树差异使用与对话并排的布局 */
+	public get showingChanges(): boolean {
+		return this.active && this.scope === "changes";
+	}
+
 	/**
 	 * 从命令直接进入指定工作区视图
 	 * @param view 当前命令要展示的内容
@@ -484,11 +495,10 @@ export class TerminalReview {
 	/** 关闭审阅并停止尚未完成的 Git 读取 */
 	public close(): void {
 		this.active = false;
+		this.feedback.clear();
 		this.view.visible = false;
-		this.statusRequest?.abort();
-		this.statusRequest = undefined;
-		this.diffRequest?.abort();
-		this.diffRequest = undefined;
+		this.cancelReads();
+		this.refreshPath = undefined;
 		this.diffPath = undefined;
 		this.worktree = undefined;
 		this.sections = [];
@@ -572,6 +582,7 @@ export class TerminalReview {
 	 * @param value 可显示的短反馈
 	 */
 	public report(value: string): void {
+		this.feedback.clear();
 		if (this.active) {
 			this.notice.content = singleLine(value);
 			this.notice.visible = value !== "";
@@ -780,6 +791,7 @@ export class TerminalReview {
 		if (this.scope === "changes") {
 			this.ensureWorktree();
 		} else {
+			this.cancelReads();
 			this.refreshVerification();
 		}
 
@@ -840,19 +852,32 @@ export class TerminalReview {
 		}
 	}
 
+	/** 离开改动页时只取消未完成的查询，返回时根据路径重新加载缺失的差异 */
+	private cancelReads(): void {
+		this.statusRequest?.abort();
+		this.statusRequest = undefined;
+		if (this.diffRequest !== undefined) {
+			this.diffRequest.abort();
+			this.diffRequest = undefined;
+			this.diffPath = undefined;
+		}
+	}
+
 	/** 只更新当前刷新请求，保留能够重新定位的原路径 */
 	private reload(): void {
-		this.statusRequest?.abort();
-		this.diffRequest?.abort();
-		this.diffRequest = undefined;
+		this.refreshPath = this.change?.path ?? this.refreshPath;
+		this.cancelReads();
 		const request: AbortController = new AbortController();
 		this.statusRequest = request;
+		// 即使查询失败，也不能把旧分支的选择当作新工作树里的有效操作目标
+		this.worktree = undefined;
+		this.diffPath = undefined;
 		this.sections = [];
 		this.diffRows = [];
 		this.diffError = "";
 		this.gitError = "";
 		this.report("");
-		void this.loadWorktree(request, this.change?.path);
+		void this.loadWorktree(request, this.refreshPath);
 		this.draw();
 	}
 
@@ -864,11 +889,13 @@ export class TerminalReview {
 	private async loadWorktree(request: AbortController, path: string | undefined): Promise<void> {
 		try {
 			const worktree: IWorktreeReview = await readWorktreeReview(this.root, request.signal);
-			if (request.signal.aborted) {
+			await verifyReadingWorkspace(worktree.workspace, request.signal);
+			if (request.signal.aborted || this.statusRequest !== request) {
 				return;
 			}
 
 			this.worktree = worktree;
+			this.refreshPath = undefined;
 			let index: number = 0;
 			for (const [offset, change] of worktree.changes.entries()) {
 				if (change.path === path) {
@@ -908,24 +935,26 @@ export class TerminalReview {
 		this.sections = [];
 		this.diffRows = [];
 		this.diffError = "";
-		const root: string | undefined = this.worktree?.root;
-		if (change !== undefined && root !== undefined) {
+		if (change !== undefined && this.worktree !== undefined) {
 			const request: AbortController = new AbortController();
 			this.diffRequest = request;
-			void this.readDiff(root, change, request);
+			void this.readDiff(this.worktree, change, request);
 		}
 	}
 
 	/**
 	 * 独立读取所选文件，忽略已切换选择的结果
-	 * @param root Git 根目录
+	 * @param worktree 产生该文件条目的工作树快照
 	 * @param change 来自最近状态查询的文件
 	 * @param request 此次读取的取消句柄
 	 */
-	private async readDiff(root: string, change: IWorktreeChange, request: AbortController): Promise<void> {
+	private async readDiff(worktree: IWorktreeReview, change: IWorktreeChange, request: AbortController): Promise<void> {
 		try {
-			const sections: readonly IWorktreeDiffSection[] = await readWorktreeDiff(root, change, request.signal);
-			if (!request.signal.aborted) {
+			await verifyReadingWorkspace(worktree.workspace, request.signal);
+			const sections: readonly IWorktreeDiffSection[] = await readWorktreeDiff(worktree.root, change, request.signal);
+			await verifyReadingWorkspace(worktree.workspace, request.signal);
+			if (!request.signal.aborted && this.diffRequest === request && this.worktree === worktree &&
+				this.change === change) {
 				this.sections = sections;
 				this.formatDiff();
 				if (this.positions.changes.line === 0) {
@@ -1153,10 +1182,15 @@ export class TerminalReview {
 	 * 打开选中的真实文件或复制其路径
 	 * @param action 哪一种本地文件操作
 	 */
-	private file(action: "open" | "copy"): void {
+	private file(action: "open" | "copy" | "preview"): void {
 		const change: IWorktreeChange | undefined = this.change;
 		if (change !== undefined && this.worktree !== undefined) {
-			this.actions.file(action, this.worktree.root, change.path);
+			if (action === "preview") {
+				this.actions.preview(change.path, this.worktree.workspace);
+			} else {
+				const result: Promise<string> = this.actions.file(action, this.worktree.root, change.path);
+				void this.feedback.show(result, this.report.bind(this));
+			}
 		}
 	}
 
@@ -1261,6 +1295,10 @@ export class TerminalReview {
 		}
 
 		if (this.scope === "changes") {
+			if (this.change !== undefined) {
+				keys.push({ key: "p", label: "P 预览", run: this.file.bind(this, "preview") });
+			}
+
 			keys.push({ key: "g", label: "G 刷新", run: this.reload.bind(this) });
 			if (this.anchor !== undefined) {
 				keys.push({ key: "c", label: "C 批注", run: this.startComment.bind(this) });

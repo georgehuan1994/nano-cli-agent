@@ -11,6 +11,7 @@ import {
 import { hasFileReferences, type IFileReferenceInput } from "../agent/sessions/fileReferences.js";
 import type { IVerificationEvidence } from "../agent/sessions/review.js";
 import type { TInputDecision } from "../agent/sessions/runtime.js";
+import type { ISessionWorkspace } from "../agent/sessions/workspace.js";
 import type { ITokenUsageInfo } from "../types.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
 import type { IModelInput, ITerminalState, TerminalController } from "./controller.js";
@@ -25,6 +26,7 @@ import { TerminalPane } from "./terminalPane.js";
 import {
 	displayDirectory, sessionHeader, TerminalGuide, TerminalSessionPicker, type TGuidePage,
 } from "./terminalPanels.js";
+import { TerminalPreview } from "./terminalPreview.js";
 import { reviewSummary, TerminalReview, type TReviewView } from "./terminalReview.js";
 import { TerminalSettings } from "./terminalSettings.js";
 import { safeTerminalText } from "./terminalText.js";
@@ -36,7 +38,7 @@ import { shortenTerminalPath, TerminalWelcome, type TWelcomeAction } from "./ter
 export type TTerminalController = Pick<TerminalController,
 	"snapshot" | "subscribe" | "inputHistory" | "submit" | "cancelTurn" | "requestExit" |
 	"decideApproval" | "attachTerminal" | "dismissSessionPicker" | "fileReferencePaths" |
-	"previewFileReference" | "prepareFileReferences" | "submitInput"
+	"previewFileReference" | "prepareFileReferences" | "submitInput" | "readFilePreview"
 > & Partial<Pick<TerminalController,
 	"rerunVerification" | "stopVerificationJob" | "choose" | "dismissChoice" | "unarchiveSession" | "refreshChecks"
 >>;
@@ -160,6 +162,8 @@ class TerminalView {
 	private readonly theme: ITerminalTheme;
 	private readonly screen: BoxRenderable;
 	private readonly layout: BoxRenderable;
+	private readonly divider: BoxRenderable;
+	private readonly preview: TerminalPreview;
 	private readonly guide: TerminalGuide;
 	private readonly picker: TerminalSessionPicker;
 	private readonly choice: TerminalChoicePanel;
@@ -195,6 +199,7 @@ class TerminalView {
 	private readonly onExit: () => void;
 	private sessionId: string | undefined;
 	private workspaceRoot: string | undefined;
+	private gitWorkspace: ITerminalState["gitWorkspace"];
 	private inputBlocked: boolean = false;
 	private approvalId: string | undefined;
 	private paintedApprovalId: string | undefined;
@@ -242,10 +247,17 @@ class TerminalView {
 		const context: RenderContext = renderer.root.ctx;
 		renderer.setBackgroundColor(theme.background);
 		this.screen = new BoxRenderable(context, {
-			width: "100%", height: "100%", alignItems: "center",
+			width: "100%", height: "100%", flexDirection: "row", justifyContent: "center", alignItems: "center",
 			backgroundColor: theme.background,
 		});
 		this.layout = new BoxRenderable(context, { id: "nano", height: "100%", flexDirection: "column" });
+		this.divider = new BoxRenderable(context, {
+			width: 1, height: "100%", marginX: 1, visible: false, border: ["left"], borderColor: theme.muted,
+		});
+		this.preview = new TerminalPreview(context, theme, {
+			close: this.returnFromPreview.bind(this), read: controller.readFilePreview.bind(controller),
+			file: this.fileAction.bind(this),
+		});
 		this.guide = new TerminalGuide(context, theme);
 		this.picker = new TerminalSessionPicker(context, theme, this.resumeFromList.bind(this));
 		this.choice = new TerminalChoicePanel(context, theme, this.chooseProject.bind(this));
@@ -253,7 +265,7 @@ class TerminalView {
 		this.review = new TerminalReview(context, theme, {
 			close: this.returnFromReview.bind(this), draft: this.acceptReviewDraft.bind(this),
 			rerun: this.startReviewVerification.bind(this), stop: this.stopReviewVerification.bind(this),
-			file: this.reviewFileAction.bind(this),
+			file: this.fileAction.bind(this), preview: this.previewChange.bind(this),
 		});
 		this.reviewSummary = new TextRenderable(context, {
 			id: "review-summary", flexGrow: 1, flexBasis: 0, minWidth: 0, height: 1, truncate: true,
@@ -274,7 +286,7 @@ class TerminalView {
 		this.reviewLinks.add(this.reviewSummary);
 		this.reviewLinks.add(this.diffLink);
 		this.reviewLinks.add(this.evidenceLink);
-		this.transcript = new TerminalTranscript(context, theme, sessionHeader());
+		this.transcript = new TerminalTranscript(context, theme, sessionHeader(), this.previewLink.bind(this));
 		this.welcome = new TerminalWelcome(context, theme, this.runWelcomeAction.bind(this));
 		this.terminal = new TerminalPane(
 			context, controller.attachTerminal.bind(controller), this.focusEditor.bind(this), theme,
@@ -381,7 +393,9 @@ class TerminalView {
 		}));
 		this.dock.add(this.approval);
 		this.screen.add(this.layout);
+		this.screen.add(this.divider);
 		this.screen.add(this.review.view);
+		this.screen.add(this.preview.view);
 		this.screen.add(this.settings.view);
 		renderer.root.add(this.screen);
 
@@ -424,6 +438,7 @@ class TerminalView {
 		this.renderer.off(CliRenderEvents.BLUR, this.onFocusChange);
 		this.renderer.off(CliRenderEvents.FOCUSED_RENDERABLE, this.onFocusChange);
 		this.terminal.dispose();
+		this.preview.close();
 		this.review.reset();
 		this.screen.destroyRecursively();
 	}
@@ -445,7 +460,14 @@ class TerminalView {
 			this.workspaceRoot = state.workspaceRoot;
 			this.clearConfirmation();
 			this.resetConversation(state);
+		} else if (state.gitWorkspace?.branch !== this.gitWorkspace?.branch ||
+			state.gitWorkspace?.head !== this.gitWorkspace?.head) {
+			// 同一会话可能检出另一分支，失效的请求和选中行不能继续操作
+			this.preview.close();
+			this.review.close();
 		}
+
+		this.gitWorkspace = state.gitWorkspace;
 
 		const failed: ITerminalState["failedDraft"] = state.failedDraft;
 		if (failed !== undefined && failed.turnId !== this.restoredDraft) {
@@ -505,6 +527,7 @@ class TerminalView {
 		this.cancelReferencePreparation();
 		this.referenceError = undefined;
 		this.restoredDraft = undefined;
+		this.preview.close();
 		this.review.reset();
 		this.historyIndex = undefined;
 		this.unsent = undefined;
@@ -535,19 +558,12 @@ class TerminalView {
 		this.choice.show(choice?.menu === undefined ? choice : undefined, approving);
 		this.settings.show(choice?.menu === undefined ? undefined : choice);
 		const canReview: boolean = !approving && !switching && !this.picker.view.visible && choice === undefined;
-		const busy: boolean = state.streamingText !== undefined || state.reviewRunning === true;
-		this.review.update({
-			review: state.review, root: state.workspaceRoot, allowed: canReview,
-			canRerun: !busy && state.sessionReadOnly !== true && state.planning !== true &&
-				this.controller.rerunVerification !== undefined,
-			canStop: state.sessionReadOnly !== true && this.controller.stopVerificationJob !== undefined,
-			columns: Math.max(1, this.renderer.width - 2), height: this.renderer.height,
-		});
-		this.layout.visible = !this.review.view.visible && !this.settings.view.visible;
+		this.updateReadingPanels(state, canReview);
+
 		const current: NonNullable<ITerminalState["review"]>["current"] = state.review?.current;
 		const restored: boolean = current !== undefined && current.id === state.review?.restored?.id;
-		this.reviewLinks.visible = current !== undefined && (restored || (!busy && current.status !== undefined))
-			&& canReview && this.layout.visible;
+		this.reviewLinks.visible = current !== undefined && (restored || (!this.busy && current.status !== undefined))
+			&& canReview && this.layout.visible && !this.divider.visible;
 		if (current !== undefined && this.reviewLinks.visible) {
 			const summary: ReturnType<typeof reviewSummary> = reviewSummary(
 				current, restored, state.review?.checkSummaries ?? [], this.columns < 60,
@@ -562,10 +578,11 @@ class TerminalView {
 		this.composer.visible = !approving;
 
 		const blocked: boolean = approving || switching || this.picker.view.visible || this.review.view.visible ||
-			choice !== undefined;
+			this.preview.view.visible || choice !== undefined;
 		if (this.inputBlocked !== blocked) {
 			this.clearConfirmation();
 			this.inputBlocked = blocked;
+			this.editor.focusable = !blocked;
 			if (blocked) {
 				this.editor.blur();
 			} else {
@@ -574,6 +591,33 @@ class TerminalView {
 		}
 
 		this.terminal.setBlocked(blocked || state.planning === true);
+	}
+
+	/**
+	 * 对话、审阅和阅读器共享宽度预算，独占请求暂时挂起右栏
+	 * @param state 提供工作树和验证状态的快照
+	 * @param canReview 是否允许本地浏览操作
+	 */
+	private updateReadingPanels(state: ITerminalState, canReview: boolean): void {
+		const split: boolean = canReview && this.renderer.width >= 120 &&
+			(this.preview.active || this.review.showingChanges);
+		const available: number = Math.max(1, this.renderer.width - 2);
+		const panel: number = split ? Math.ceil((available - 3) / 2) : available;
+		this.preview.update(panel, this.renderer.height, canReview);
+		this.review.update({
+			review: state.review, root: state.workspaceRoot, allowed: canReview && !this.preview.active,
+			canRerun: !this.busy && state.sessionReadOnly !== true && state.planning !== true &&
+				this.controller.rerunVerification !== undefined,
+			canStop: state.sessionReadOnly !== true && this.controller.stopVerificationJob !== undefined,
+			columns: panel, height: this.renderer.height,
+		});
+		this.divider.visible = split;
+		this.layout.visible = split || (!this.preview.view.visible && !this.review.view.visible &&
+			!this.settings.view.visible);
+		if (this.layout.visible) {
+			// 单面板期间不以隐藏后的零宽重排对话，返回时才恢复原文锚点
+			this.resizeConversation(split ? available - 3 - panel : Math.max(1, this.renderer.width - 4));
+		}
 	}
 
 	/**
@@ -677,7 +721,9 @@ class TerminalView {
 			lines.push("正在核对文件引用…");
 		}
 
-		if (state.sessionSwitching === true) {
+		if (this.divider.visible) {
+			lines.push(this.preview.active ? "文件阅读中 · Esc 返回" : "审阅中 · Esc 返回");
+		} else if (state.sessionSwitching === true) {
 			lines.push("正在切换会话…");
 		} else if (this.confirmation !== undefined) {
 			lines.push(confirmationHint[this.confirmation]);
@@ -1040,6 +1086,48 @@ class TerminalView {
 	}
 
 	/**
+	 * 从助手正文的项目链接直接进入阅读，不经过草稿输入
+	 * @param path 已解码的本地链接目标
+	 */
+	private previewLink(path: string): void {
+		if (this.conversationActive) {
+			this.openLinks([path]);
+		}
+	}
+
+	/**
+	 * 通过鼠标或键盘打开本次选中的链接，保持正在编辑的原稿
+	 * @param paths 打开时固定的对话文件链接
+	 */
+	private openLinks(paths: readonly string[]): void {
+		if (paths.length === 0) {
+			this.referenceError = "当前对话中没有可预览的项目文件链接";
+		} else {
+			this.referenceError = undefined;
+			this.cancelReferencePreparation();
+			this.preview.open(paths);
+		}
+
+		this.refresh();
+	}
+
+	/**
+	 * 暂时挂起工作树面板，阅读已选中的真实文件
+	 * @param path Git 条目中的绝对文件路径
+	 * @param workspace 列表对应的工作树身份
+	 */
+	private previewChange(path: string, workspace: ISessionWorkspace): void {
+		this.preview.open([path], workspace);
+		this.refresh();
+	}
+
+	/** 只退出阅读层，原审阅面板或对话恢复键盘归属 */
+	private returnFromPreview(): void {
+		this.preview.close();
+		this.refresh();
+	}
+
+	/**
 	 * 用鼠标链接进入和斜杠命令相同的工作区
 	 * @param view 用户点击的入口
 	 * @param event 宿主收到的点击
@@ -1285,15 +1373,13 @@ class TerminalView {
 	}
 
 	/**
-	 * 执行选中文件的可选编辑器或剪贴板操作
-	 * @param action 打开或复制路径
-	 * @param root Git 根目录
-	 * @param path 工作树中选中的文件
+	 * 让审阅和阅读器使用相同的宿主操作与真实回执
+	 * @param action 用户主动选择的操作
+	 * @param root 工作树或普通项目根目录
+	 * @param path 文件的实际绝对路径
 	 */
-	private reviewFileAction(action: "open" | "copy", root: string, path: string): void {
-		const request: Promise<string> = action === "open" ? openReviewInVSCode(root, path)
-			: copyReviewPath(this.renderer, path);
-		void this.reviewFeedback(request);
+	private fileAction(action: "open" | "copy", root: string, path: string): Promise<string> {
+		return action === "open" ? openReviewInVSCode(root, path) : copyReviewPath(this.renderer, path);
 	}
 
 	/**
@@ -1305,18 +1391,6 @@ class TerminalView {
 			await this.controller.rerunVerification?.(evidence.turnId, evidence.operationId);
 		} catch (error) {
 			this.review.report(error instanceof Error ? error.message : "无法重新运行该验证。");
-		}
-	}
-
-	/**
-	 * 等待显示层外部操作并把结果显示在面板中
-	 * @param action 用户刚发出的打开或复制请求
-	 */
-	private async reviewFeedback(action: Promise<string>): Promise<void> {
-		try {
-			this.review.report(await action);
-		} catch (error) {
-			this.review.report(error instanceof Error ? error.message : "无法完成审阅操作。");
 		}
 	}
 
@@ -1402,6 +1476,43 @@ class TerminalView {
 		} else if (key.name === "pageup" || key.name === "pagedown") {
 			this.approvalScroll.scrollBy(key.name === "pageup" ? -1 : 1, "viewport");
 		}
+	}
+
+	/**
+	 * 对话与 PTY 之前，按阅读器、审阅的顺序分派按键
+	 * @param key 终端解析后的按键
+	 * @param state 当前会话状态
+	 * @param escape 是否为普通 Esc
+	 * @param interrupt 是否为 Ctrl+C
+	 */
+	private readingKey(key: KeyEvent, state: ITerminalState, escape: boolean, interrupt: boolean): boolean {
+		if (this.preview.focused !== undefined) {
+			consume(key);
+			if (interrupt && freshPress(key)) {
+				if (state.streamingText !== undefined || state.reviewRunning === true) {
+					this.controller.cancelTurn();
+				} else {
+					this.returnFromPreview();
+				}
+			} else if (plainKey(key) && key.name === "f4" && freshPress(key)) {
+				this.preview.next();
+			} else {
+				this.preview.focused.key(key);
+			}
+
+			return true;
+		}
+
+		if (this.review.view.visible) {
+			this.reviewKey(key, state, escape, interrupt);
+			if (key.name === "tab") {
+				this.refresh();
+			}
+
+			return true;
+		}
+
+		return false;
 	}
 
 	/** 关闭当前面板并保留草稿及光标 */
@@ -1546,8 +1657,7 @@ class TerminalView {
 			return;
 		}
 
-		if (this.review.view.visible) {
-			this.reviewKey(key, state, escape, interrupt);
+		if (this.readingKey(key, state, escape, interrupt)) {
 			return;
 		}
 
@@ -1627,6 +1737,15 @@ class TerminalView {
 	 * @param key 终端解析的按键
 	 */
 	private composerKey(key: KeyEvent): void {
+		if (this.conversationActive && plainKey(key) && key.name === "f4") {
+			consume(key);
+			if (freshPress(key)) {
+				this.openLinks(this.transcript.fileLinks());
+			}
+
+			return;
+		}
+
 		if (this.openFilePicker(key)) {
 			consume(key);
 			return;
@@ -1727,6 +1846,12 @@ class TerminalView {
 	 */
 	private readonly onPaste: (paste: PasteEvent) => void = (paste: PasteEvent): void => {
 		this.onFocusChange();
+		if (this.preview.focused !== undefined) {
+			consume(paste);
+			this.preview.focused.appendQuery(Buffer.from(paste.bytes).toString("utf8"));
+			return;
+		}
+
 		if (this.review.view.visible && this.review.editing) {
 			return;
 		}
@@ -1786,19 +1911,37 @@ class TerminalView {
 		}
 	};
 
-	/** 在较矮的终端保留对话空间，并更新交互窗格布局 */
-	private readonly onResize: () => void = (): void => {
-		this.columns = Math.max(1, Math.min(144, this.renderer.width - 4));
+	/**
+	 * 切换面板与窗口缩放均按对话真实可用宽度重排
+	 * @param width 扣除外边距与右栏后的列数
+	 */
+	private resizeConversation(width: number): void {
+		const columns: number = Math.min(144, width);
+		if (this.columns === columns) {
+			return;
+		}
+
+		this.columns = columns;
 		this.transcript.resize(this.columns);
 		this.layout.width = this.columns;
-		this.settings.resize(this.columns, this.renderer.height);
 		this.composerActive = undefined;
 		this.diffLink.content = this.columns < 60 ? " /diff" : "  /diff 改动";
 		this.evidenceLink.content = this.columns < 60 ? " /review" : "  /review 验证";
 		this.welcome.resize(this.columns, this.renderer.height);
+	}
+
+	/** 在较矮的终端保留对话空间，并更新交互窗格布局 */
+	private readonly onResize: () => void = (): void => {
+		if (this.layout.visible) {
+			// 仅调整高度也可能让滚动区暂时容下全文，重排前仍要记录原阅读位置
+			this.transcript.resize(this.columns);
+		}
+
+		this.settings.resize(Math.max(1, Math.min(144, this.renderer.width - 4)), this.renderer.height);
+		this.refresh();
+		this.welcome.resize(this.columns, this.renderer.height);
 		this.resizeComposer();
 		this.resizeApproval();
-		this.refresh();
 	};
 
 	/** 编辑区随草稿增长并为对话保留空间 */

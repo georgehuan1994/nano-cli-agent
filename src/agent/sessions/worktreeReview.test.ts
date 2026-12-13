@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { gitWorkspaceEnvironment } from "./workspace.js";
+import { gitWorkspaceEnvironment, readSessionWorkspace } from "./workspace.js";
 import {
 	type IWorktreeChange, type IWorktreeDiffLine, type IWorktreeDiffSection, type IWorktreeReview,
 	parseWorktreeChanges, readWorktreeDiff, readWorktreeReview,
@@ -79,7 +79,7 @@ async function listDirtyWorktree(): Promise<void> {
 		const before: Buffer = await readFile(indexPath);
 		const review: IWorktreeReview = await readWorktreeReview(sub);
 		assert.deepEqual(review, {
-			root, hasGit: true, changes: [
+			workspace: await readSessionWorkspace(sub), root, hasGit: true, changes: [
 				{ path: join(root, "both.txt"), index: "M", worktree: "M" },
 				{ path: join(root, "新 路径.txt"), originalPath: join(root, "old path.txt"), index: "R", worktree: " " },
 				{ path: join(sub, "untracked.txt"), index: "?", worktree: "?" },

@@ -3,9 +3,9 @@ import { readdir } from "node:fs/promises";
 import { win32 } from "node:path";
 
 import { createFileBackend, type IDirectoryContents, type ITextFileReader } from "../files.js";
-import type { IExecutionFailure, IFileBackend, TPreparedPatch } from "../types.js";
+import type { IFileBackend, TPreparedPatch } from "../types.js";
 import { prepareWindowsPatch, type TWorkspacePatchWriter } from "./patch.js";
-import { resolveWindowsPath, WindowsPathError, withVerifiedWindowsPath } from "./paths.js";
+import { resolveWindowsPath, windowsFileFailure, withVerifiedWindowsPath } from "./paths.js";
 
 /**
  * 在目录句柄保护其路径时枚举条目
@@ -25,23 +25,6 @@ async function directory(path: string, signal: AbortSignal): Promise<IDirectoryC
 	}
 
 	return withVerifiedWindowsPath(path, "directory", open);
-}
-
-/**
- * 将文件工具的错误转换为可区别的工具反馈
- * @param error Win32 或输入产生的故障
- */
-function failure(error: unknown): IExecutionFailure {
-	const message: string = error instanceof Error ? error.message : "无法使用指定的文件。";
-	if (error instanceof WindowsPathError && (error.code === 2 || error.code === 3)) {
-		return { status: "not_found", message };
-	}
-
-	if (error instanceof WindowsPathError && error.code === 5) {
-		return { status: "denied", message };
-	}
-
-	return { status: "unavailable", message };
 }
 
 /**
@@ -73,6 +56,6 @@ export function createWindowsFileBackend(writeWorkspace: TWorkspacePatchWriter):
 
 	return createFileBackend({
 		separator: win32.sep, join: win32.join.bind(win32), relative: win32.relative.bind(win32),
-		directory, file, failure, preparePatch, resolvePath: resolveWindowsPath,
+		directory, file, failure: windowsFileFailure, preparePatch, resolvePath: resolveWindowsPath,
 	});
 }
