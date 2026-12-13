@@ -10,6 +10,7 @@ import { executeLinuxPatch, prepareLinuxPatch } from "../execution/linux/patch.j
 import { patchDigest } from "../execution/patchEvidence.js";
 import type { IExecutionBackend, TPreparedPatch } from "../execution/types.js";
 import { createWindowsExecutionBackend } from "../execution/windows/backend.js";
+import { readFilePreview } from "./filePreview.js";
 import { type IFileReferenceInput, prepareFileReferences, previewFileReference } from "./fileReferences.js";
 import { SessionRuntime } from "./runtime.js";
 import { type ISessionJournal, type ISessionWorkspace, SessionStore } from "./store.js";
@@ -108,10 +109,13 @@ async function restoreReadSnapshots(context: TestContext): Promise<void> {
 	const resumed: SessionRuntime = new SessionRuntime({ workspaceRoot: root, backend: fileBackend(), config,
 		journal: reopened });
 	try {
+		const before: number = reopened.events.length;
+		await readFilePreview("source.txt", workspace, resumed.execution, new AbortController().signal);
 		await previewFileReference("source.txt", workspace, resumed.execution, new AbortController().signal);
 		// 预览和未正式发送的引用不改变上次交付给模型的文件版本
 		await prepareFileReferences(prompt, workspace, resumed.execution);
 		assert.equal(requests, 2);
+		assert.equal(reopened.events.length, before);
 		await resumed.startTurn("将第一行改为 edited");
 		assert.equal(resumed.readOnly, false);
 		assert.equal(requests, 4);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,10 +13,12 @@ import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testin
 
 import { createPatchEvidence, type IPatchEvidence } from "../agent/execution/patchEvidence.js";
 import type { IExecutionSummary, IExecutionTerminal, TTerminalEvent } from "../agent/execution/types.js";
+import type { IFilePreview } from "../agent/sessions/filePreview.js";
 import type { IFileReferenceInput, IFileReferencePreview } from "../agent/sessions/fileReferences.js";
 import type { IReviewTurn } from "../agent/sessions/review.js";
 import type { TInputDecision } from "../agent/sessions/runtime.js";
 import type { ISessionSummary } from "../agent/sessions/store.js";
+import { type ISessionWorkspace, verifyReadingWorkspace } from "../agent/sessions/workspace.js";
 import type { IApprovalView, TApprovalDecision } from "./approvals.js";
 import type { IModelInput, ITerminalState, IToolMessage, TTerminalMessage } from "./controller.js";
 import { mountTerminal, type TTerminalController } from "./terminal.js";
@@ -82,6 +84,8 @@ class LocalController implements TTerminalController {
 	public readonly inputHistory: readonly string[] = ["既有输入"];
 	public readonly submissions: string[] = [];
 	public readonly referenceInputs: IFileReferenceInput[] = [];
+	public readonly previews: string[] = [];
+	public previewRead: TTerminalController["readFilePreview"] | undefined;
 	public referenceFailure: string | undefined;
 	public referenceGate: Promise<void> | undefined;
 	public inputGate: Promise<void> | undefined;
@@ -171,6 +175,23 @@ class LocalController implements TTerminalController {
 	public previewFileReference(path: string): Promise<IFileReferencePreview> {
 		return Promise.resolve({ reference: `@${JSON.stringify(path)}:L1-L2`, lines: ["1  文件预览", "2  摘录"],
 			truncated: false });
+	}
+
+	/**
+	 * 对话使用可控的慢请求，工作树直接验证所选文件
+	 * @param path 请求的项目路径
+	 * @param signal 面板的取消信号
+	 * @param origin 审阅入口对应的工作树版本
+	 */
+	public async readFilePreview(path: string, signal: AbortSignal, origin?: ISessionWorkspace): Promise<IFilePreview> {
+		this.previews.push(path);
+		if (this.previewRead !== undefined) {
+			return this.previewRead(path, signal, origin);
+		}
+
+		assert.ok(origin !== undefined);
+		await verifyReadingWorkspace(origin, signal);
+		return { root: origin.executionRoot, path, text: await readFile(path, "utf8"), truncated: false };
 	}
 
 	/**
@@ -332,6 +353,40 @@ function checkSampleStyles(fixture: TestRendererSetup, theme: ITerminalTheme): v
 	}
 }
 
+/**
+ * 在当前色板下复核阅读器的单面板、并排和无色可见反馈
+ * @param fixture 已挂载对话与审阅入口的渲染器
+ * @param app 可记录浏览期间的真实提交行为
+ */
+async function checkReaderMatrix(fixture: TestRendererSetup, app: LocalController): Promise<void> {
+	/** 固定预览范围和查找结果，避免依赖终端颜色判断状态 */
+	function read(): Promise<IFilePreview> {
+		return Promise.resolve({ root: process.cwd(), path: "说明.md", text: "# 验收\n\n|文件|\n|---|\n|目标|", truncated: true });
+	}
+
+	app.previewRead = read;
+	app.update({ messages: [{ id: 4, role: "assistant", content: "[阅读入口](说明.md)" }] });
+	await fixture.flush();
+	fixture.mockInput.pressKey("F4");
+	await fixture.flush();
+	fixture.mockInput.pressKey("/");
+	await fixture.mockInput.pasteBracketedText("目标");
+	fixture.mockInput.pressEnter();
+	for (const [width, height] of [[120, 32], [80, 23], [43, 14], [150, 35]] as const) {
+		fixture.resize(width, height);
+		await fixture.flush();
+		const frame: string = fixture.captureCharFrame();
+		assert.equal(frame.includes("阅读入口"), width >= 120);
+		assert.match(frame, /已截断 · 仅查找已加载/u);
+		assert.match(frame, /1\/1 +\/目标/u);
+		assert.match(frame, /Esc 返回/u);
+	}
+
+	fixture.mockInput.pressEscape();
+	await fixture.flush();
+	assert.equal(app.previews.length, 1);
+}
+
 /** 用同一消息夹具检验可读行数、两项操作入口、中文短表和百列代码 */
 async function visualMatrix(): Promise<void> {
 	const dark: { defaultBackground: string; defaultForeground: string } = {
@@ -378,6 +433,7 @@ async function visualMatrix(): Promise<void> {
 				}
 			}
 
+			await checkReaderMatrix(fixture, app);
 			assert.deepEqual(app.submissions, []);
 			assert.deepEqual(app.reruns, []);
 		} finally {
@@ -1507,6 +1563,218 @@ async function prepareReviewFixture(root: string): Promise<void> {
 	await writeFile(join(root, "second.txt"), "untracked-anchor\n", "utf8");
 }
 
+/** 从助手链接打开 Markdown，在查找期间切换布局、接收工具结果和审批，再返回原稿 */
+async function readLinkedFile(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 120, height: 32, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const job: IToolMessage = {
+		id: 2, role: "tool", name: "execCommand", target: "J1", input: "node --test", status: "已启动",
+	};
+	const question: TTerminalMessage = { id: 1, role: "user", content: "请核对清单" };
+	const answer: TTerminalMessage = {
+		id: 3, role: "assistant", content: "[操作说明](docs/使用%20说明.md#表格)\n\n" + "后续行\n".repeat(60),
+	};
+	const draft: string = "中间🙂光标";
+	const terminal: LocalPty = new LocalPty();
+	app.terminals.set("first", terminal);
+	app.update({ messages: [question, job, answer], jobs: [terminalJob("first")] });
+	/**
+	 * 提供能在正文远端定位的 Markdown 表格
+	 * @param path 助手消息携带的路径
+	 */
+	function read(path: string): Promise<IFilePreview> {
+		return Promise.resolve({
+			path, root: app.snapshot().workspaceRoot, truncated: false,
+			text: "# 文件标题\n\n" + "前言\n\n".repeat(45) +
+				"|动作|结果|\n|---|---|\n|确认|定位成功|\n\n" + "后文\n".repeat(30),
+		});
+	}
+
+	app.previewRead = read;
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		const editor: Renderable | undefined = fixture.renderer.root.findDescendantById("composer");
+		const row: Renderable | undefined = fixture.renderer.root.findDescendantById("conversation-3");
+		assert.ok(editor instanceof TextareaRenderable && row !== undefined);
+		await fixture.mockInput.pasteBracketedText(draft);
+		editor.gotoBufferHome();
+		editor.moveCursorRight();
+		const cursor: number = editor.cursorOffset;
+		fixture.mockInput.pressArrow("up", { meta: true });
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /操作说明/u);
+		await fixture.mockMouse.click(row.screenX + 3, row.screenY);
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /文件标题/u);
+		assert.deepEqual(app.previews, ["docs/使用 说明.md"]);
+		assert.equal(editor.focused, false);
+		fixture.mockInput.pressKey("/");
+		await fixture.mockInput.pasteBracketedText("定位成功");
+		await fixture.flush();
+		for (const [cols, rows] of [[120, 32], [80, 23], [43, 14], [120, 32], [150, 35]] as const) {
+			fixture.resize(cols, rows);
+			await fixture.flush();
+			const frame: string = fixture.captureCharFrame();
+			assert.match(frame, /只读 · docs\/使用 说明\.md/u);
+			assert.match(frame, /1\/1 +\/定位成功/u);
+			assert.match(frame, /确认\|定位成功/u);
+			assert.equal(frame.includes(draft), cols >= 120);
+			assert.equal(editor.focused, false);
+			assert.equal(editor.cursorOffset, cursor);
+			assert.equal(editor.plainText, draft);
+		}
+
+		app.update({ messages: [question, { ...job, status: "失败", exitCode: 1 }, answer] });
+		app.update({ approval: approval("reading") });
+		// 查找的确认键早于审批首次绘制，不得被当成用户的审批选择
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.deepEqual(app.decisions, []);
+		assert.match(fixture.captureCharFrame(), /› 3\. No/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /定位成功/u);
+		fixture.mockInput.pressEnter();
+		await fixture.flush();
+		assert.deepEqual(app.decisions, [{ id: "reading", decision: "deny" }]);
+		assert.match(fixture.captureCharFrame(), /确认\|定位成功/u);
+		fixture.mockInput.pressEnter();
+		fixture.mockInput.pressKey("F6");
+		assert.equal(terminal.connections, 0);
+		fixture.mockInput.pressEscape();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /运行 J1 · 失败/u);
+		assert.match(fixture.captureCharFrame(), /操作说明/u);
+		assert.equal(editor.focused, true);
+		assert.equal(editor.cursorOffset, cursor);
+		assert.equal(editor.plainText, draft);
+		assert.equal(app.previews.length, 1);
+		assert.deepEqual(app.inputs, []);
+		assert.deepEqual(app.submissions, []);
+		assert.deepEqual(app.referenceInputs, []);
+		fixture.mockInput.pressKey("F6");
+		assert.equal(terminal.connections, 1);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 即使后端忽略 abort，同一路径刷新、切换文件及会话失效也不接收旧结果 */
+async function ignoreLatePreview(): Promise<void> {
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 80, height: 23, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	const signals: AbortSignal[] = [];
+	const responses: ((value: IFilePreview) => void)[] = [];
+	/**
+	 * 保存手动结算读取的回调
+	 * @param finish 测试决定何时释放的读取
+	 */
+	function hold(finish: (value: IFilePreview) => void): void {
+		responses.push(finish);
+	}
+
+	/**
+	 * 模拟底层无法及时取消的读取
+	 * @param path 用户从对话选择的目标
+	 * @param signal 当前请求的独立取消信号
+	 */
+	function read(path: string, signal: AbortSignal): Promise<IFilePreview> {
+		assert.match(path, /^[ab]\.txt$/u);
+		signals.push(signal);
+		return new Promise(hold);
+	}
+
+	app.previewRead = read;
+	app.update({ sessionId: "first", gitWorkspace: { branch: "one", head: "abcdef" },
+		messages: [{ role: "assistant", id: 1, content: "[甲](a.txt) [乙](b.txt)" }] });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	const old: IFilePreview = { path: "a.txt", root: app.snapshot().workspaceRoot, text: "过期正文", truncated: false };
+	try {
+		await fixture.flush();
+		fixture.mockInput.pressKey("F4");
+		fixture.mockInput.pressKey("F4");
+		fixture.mockInput.pressKey("g");
+		assert.deepEqual(app.previews, ["a.txt", "b.txt", "b.txt"]);
+		assert.equal(signals[0]?.aborted, true);
+		assert.equal(signals[1]?.aborted, true);
+		responses[2]?.({ ...old, path: "b.txt", text: "最新快照" });
+		await fixture.flush();
+		responses[0]?.(old);
+		responses[1]?.({ ...old, path: "b.txt" });
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /最新快照/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /过期正文/u);
+		fixture.mockInput.pressEscape();
+		for (const change of [undefined, { sessionId: "next" }, { workspaceRoot: "E:\\新项目" },
+			{ gitWorkspace: { branch: "two", head: "abcdef" } }]) {
+			await fixture.flush();
+			fixture.mockInput.pressKey("F4");
+			await fixture.flush();
+			assert.match(fixture.captureCharFrame(), /正在读取/u);
+			if (change === undefined) {
+				fixture.mockInput.pressEscape();
+			} else {
+				app.update(change);
+			}
+
+			assert.equal(signals.at(-1)?.aborted, true);
+			responses.at(-1)?.(old);
+			await fixture.flush();
+			assert.doesNotMatch(fixture.captureCharFrame(), /过期正文|只读 ·|正在读取/u);
+		}
+
+		assert.deepEqual(app.submissions, []);
+	} finally {
+		dispose();
+		await fixture.dispose();
+	}
+}
+
+/** 在前一个 Git 查询尚未结算时改变目标，返回改动页只接受当前工作树的结果 */
+async function switchDuringDiff(): Promise<void> {
+	const root: string = await mkdtemp(join(tmpdir(), "nca-late-diff-"));
+	const fixture: TestRendererSetup = await createTestRenderer({ width: 120, height: 32, kittyKeyboard: true });
+	const app: LocalController = new LocalController();
+	app.update({ workspaceRoot: root, gitWorkspace: { branch: "one" } });
+	const dispose: () => void = mountTerminal(fixture.renderer, app, unexpectedExit);
+	try {
+		await prepareReviewFixture(root);
+		await fixture.mockInput.pasteBracketedText("/diff");
+		fixture.mockInput.pressEnter();
+		await waitForReviewFrame(fixture, /\+working-anchor/u);
+		fixture.mockInput.pressArrow("right");
+		fixture.mockInput.pressArrow("left");
+		fixture.mockInput.pressArrow("right");
+		fixture.mockInput.pressTab();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /\[验证\]/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /审阅中 · Esc 返回/u);
+		fixture.mockInput.pressTab();
+		await waitForReviewFrame(fixture, /\+untracked-anchor/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /\+working-anchor/u);
+
+		await writeFile(join(root, "second.txt"), "after-refresh\n", "utf8");
+		fixture.mockInput.pressKey("g");
+		fixture.mockInput.pressKey("g");
+		await waitForReviewFrame(fixture, /\+after-refresh/u);
+		assert.match(fixture.captureCharFrame(), /文件 2\/2/u);
+		execFileSync("git", ["-c", "core.hooksPath=disabled-test-hooks", "checkout", "-qb", "other"], { cwd: root });
+		fixture.mockInput.pressArrow("left");
+		await waitForReviewFrame(fixture, /工作树或分支已变化/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /\+working-anchor/u);
+		fixture.mockInput.pressKey("g");
+		await waitForReviewFrame(fixture, /\+working-anchor/u);
+		fixture.mockInput.pressKey("g");
+		app.update({ gitWorkspace: { branch: "other" } });
+		await fixture.flush();
+		assert.doesNotMatch(fixture.captureCharFrame(), /当前 Git 工作树/u);
+		assert.deepEqual(app.submissions, []);
+	} finally {
+		dispose();
+		await fixture.dispose();
+		await rm(root, { recursive: true, force: true, maxRetries: 3 });
+	}
+}
+
 /** 通过真实 Git 差异在两处记录批注，确认草稿仍由用户发送 */
 async function inspectDiffAndDraft(): Promise<void> {
 	const root: string = await mkdtemp(join(tmpdir(), "nca-review-tui-"));
@@ -1527,6 +1795,13 @@ async function inspectDiffAndDraft(): Promise<void> {
 		assert.match(compact, /Esc 对话/u);
 		assert.deepEqual(app.submissions, []);
 
+		fixture.mockInput.pressKey("p");
+		await waitForReviewFrame(fixture, /全文 · 已加载/u);
+		assert.match(fixture.captureCharFrame(), /working-anchor/u);
+		assert.doesNotMatch(fixture.captureCharFrame(), /staged-anchor/u);
+		fixture.mockInput.pressEscape();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /1 │ \+staged-anchor/u);
 		fixture.mockInput.pressArrow("down");
 		fixture.mockInput.pressKey("c");
 		await fixture.flush();
@@ -1538,10 +1813,21 @@ async function inspectDiffAndDraft(): Promise<void> {
 		fixture.mockInput.pressKey("g");
 		await waitForReviewFrame(fixture, /\+staged-anchor/u);
 
-		fixture.resize(124, 32);
+		fixture.resize(120, 32);
 		fixture.mockInput.pressArrow("right");
 		await waitForReviewFrame(fixture, /\+untracked-anchor/u);
 		assert.match(fixture.captureCharFrame(), /文件 2\/2/u);
+		assert.match(fixture.captureCharFrame(), /审阅中 · Esc 返回/u);
+		fixture.mockInput.pressKey("p");
+		await waitForReviewFrame(fixture, /全文 · 已加载/u);
+		assert.match(fixture.captureCharFrame(), /untracked-anchor/u);
+		fixture.resize(43, 14);
+		await fixture.flush();
+		fixture.mockInput.pressEscape();
+		await fixture.flush();
+		assert.match(fixture.captureCharFrame(), /文件 2\/2/u);
+		assert.match(fixture.captureCharFrame(), /\+untracked-anchor/u);
+		fixture.resize(120, 32);
 		fixture.mockInput.pressKey("c");
 		await fixture.mockInput.pasteBracketedText("核对新增文件");
 		fixture.mockInput.pressEnter();
@@ -1897,3 +2183,6 @@ void test("OpenTUI 深色、浅色及无颜色布局在 43 至 120 列保留审�
 void test("OpenTUI 的 /review 展示恢复证据，重跑必须确认且审批优先", reviewAndRerun);
 void test("OpenTUI 打开 /review 异步刷新验收状态，原命令与重跑收据独立可查", refreshReviewEvidence);
 void test("OpenTUI 的 /diff 同屏展示 Git 差异并将跨文件批注带回草稿", inspectDiffAndDraft);
+void test("OpenTUI 异步 Git 差异在切换文件、Tab、重复刷新和检出新分支后按当前选择绘制", switchDuringDiff);
+void test("OpenTUI 阅读 Markdown 时跨四种窗口保留查找与光标，审批和 PTY 输入不串层", readLinkedFile);
+void test("OpenTUI F4 切换路径、刷新、离开和切换会话、目录、分支均丢弃晚到的读取", ignoreLatePreview);

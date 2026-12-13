@@ -81,7 +81,7 @@ export class TerminalGuide {
 				"F6 / F7   Switch terminal or job"],
 			[
 				"Transcript", "PgUp / PgDn    Scroll", "Ctrl+End       Go to latest", "Alt+↑ / ↓      Select tool",
-				"Alt+Enter      Toggle details", "Ctrl+O         Toggle turn tools",
+				"Alt+Enter      Toggle details", "Ctrl+O         Toggle turn tools", "F4             Read file links",
 			],
 		];
 		for (const [heading, ...keys] of groups) {

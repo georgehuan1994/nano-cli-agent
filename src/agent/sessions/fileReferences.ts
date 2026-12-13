@@ -153,17 +153,19 @@ function verifyTarget(expected: string, actual: string): void {
  * @param count 页内最多行数
  * @param signal 有效期随当前交互结束
  */
-async function readTextPage(
-	files: TFileReferenceFiles, path: string, from: number, count: number, signal: AbortSignal | undefined,
+export async function readTextPage(
+	files: Pick<ExecutionSession, "readFile">, path: string, from: number, count: number, signal: AbortSignal | undefined,
 ): Promise<TTextPage> {
 	signal?.throwIfAborted();
+	// 浏览和准备草稿都不能用工具调用身份推进模型已读版本
 	const page: TReadFileResult = await files.readFile(
 		{ path, startLine: from, maxLines: count }, { abortSignal: signal },
 	);
 	signal?.throwIfAborted();
 	if (page.status !== "ok") {
-		const reason: string = page.status === "binary" ? "二进制文件" : "无法读取文件";
-		throw new Error(`${JSON.stringify(path)} · ${reason} · ${page.message}`);
+		const reason: string = page.status === "binary" ? "二进制文件" : page.status === "not_found" ? "文件不存在" :
+			page.status === "denied" ? "文件访问被拒绝" : "无法读取文件";
+		throw new Error(`${reason} · ${JSON.stringify(path)} · ${page.message}`);
 	}
 
 	verifyTarget(path, page.path);
@@ -175,7 +177,7 @@ async function readTextPage(
  * @param text 原始文件文本
  * @param limit 摘录可占用的最大字节数
  */
-function limitText(text: string, limit: number): string {
+export function limitText(text: string, limit: number): string {
 	const bytes: Buffer = Buffer.from(text);
 	if (bytes.length <= limit) {
 		return text;

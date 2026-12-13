@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, rmSync } from "node:fs";
+import {
+	existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -8,10 +10,12 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import type { IHostApproval, THostApprover } from "../agent/execution/session.js";
 import type {
-	IExecutionBackend, IExecutionFailure, IExecutionTerminal, ILaunchRequest, IResolvePathRequest, IRunningProcess,
-	TBackendExit, TBackendStart, TOutputChannel, TResolvedPath,
+	IExecutionBackend, IExecutionFailure, IExecutionTerminal, ILaunchRequest, IReadFileInput, IResolvePathRequest,
+	IRunningProcess, TBackendExit, TBackendStart, TOutputChannel, TReadFileResult, TResolvedPath,
 } from "../agent/execution/types.js";
+import type { IFilePreview } from "../agent/sessions/filePreview.js";
 import { SessionStore } from "../agent/sessions/store.js";
+import { gitWorkspaceEnvironment, type ISessionWorkspace, readSessionWorkspace } from "../agent/sessions/workspace.js";
 import { DEFAULT_TERMINAL_WINDOW_SIZE, TerminalWindowSettings } from "../terminalWindowSettings.js";
 import type { IOpenAIConfig } from "../types.js";
 import { ApprovalBroker, type IApprovalView, type TApprovalDecision } from "./approvals.js";
@@ -515,6 +519,30 @@ async function switchPersistentSessions(context: TestContext): Promise<void> {
 }
 
 /**
+ * 在临时工作树创建一个空提交，后续按需切换到相同 HEAD 的其他分支
+ * @param directory 隔离的临时目录
+ * @param branch 初始分支名
+ */
+function createGitFixture(directory: string, branch: string): (...args: string[]) => string {
+	/**
+	 * 在临时目录运行 Git 且使用每次调用的配置
+	 * @param args Git 子命令及参数
+	 */
+	function git(...args: string[]): string {
+		return execFileSync("git", ["-c", "core.hooksPath=disabled-test-hooks", ...args], {
+			cwd: directory, env: gitWorkspaceEnvironment(), encoding: "utf8", windowsHide: true,
+		}).trim();
+	}
+
+	git("init", `--initial-branch=${branch}`, "--quiet");
+	git(
+		"-c", "user.name=nca-test", "-c", "user.email=test@example.invalid",
+		"commit", "--no-gpg-sign", "--allow-empty", "--quiet", "-m", "fixture",
+	);
+	return git;
+}
+
+/**
  * 从 Git 工作树初始化欢迎页，切换分支及分离 HEAD 后刷新本地状态
  * @param context 用确定性响应隔离第一次发送的模型请求
  */
@@ -526,16 +554,6 @@ async function refreshWelcomeRevision(context: TestContext): Promise<void> {
 		config, directory, "workspace", undefined, new SessionStore(stateDirectory),
 	);
 
-	/**
-	 * 在临时目录运行 Git 且使用每次调用的配置
-	 * @param args Git 子命令及参数
-	 */
-	function git(...args: string[]): string {
-		return execFileSync("git", ["-c", "core.hooksPath=disabled-test-hooks", ...args], {
-			cwd: directory, encoding: "utf8", windowsHide: true,
-		}).trim();
-	}
-
 	/** 用假网关完成首轮应答，以便从持久化会话回到欢迎页 */
 	function mockFetch(): Promise<Response> {
 		return Promise.resolve(streamCompletion({ content: "已启动会话" }, "stop"));
@@ -544,11 +562,7 @@ async function refreshWelcomeRevision(context: TestContext): Promise<void> {
 	context.mock.method(globalThis, "fetch", mockFetch);
 	process.chdir(directory);
 	try {
-		git("init", "--initial-branch=welcome-main", "--quiet");
-		git(
-			"-c", "user.name=nca-test", "-c", "user.email=test@example.invalid",
-			"commit", "--no-gpg-sign", "--allow-empty", "--quiet", "-m", "fixture",
-		);
+		const git: (...args: string[]) => string = createGitFixture(directory, "welcome-main");
 		const head: string = git("rev-parse", "HEAD");
 		await controller.initialize();
 		assert.deepEqual(controller.snapshot().gitWorkspace, { branch: "welcome-main", head });
@@ -576,6 +590,80 @@ async function refreshWelcomeRevision(context: TestContext): Promise<void> {
 }
 
 const gitAvailable: boolean = spawnSync("git", ["--version"], { stdio: "ignore", windowsHide: true }).status === 0;
+
+/**
+ * 校验预览读取前后的工作树身份，慢请求和过期审阅入口都不能带回错误分支的内容
+ * @param context 拦截意外的网关请求
+ */
+async function previewAcrossBranches(context: TestContext): Promise<void> {
+	const root: string = realpathSync.native(mkdtempSync(join(tmpdir(), "nca-preview-git-")));
+	const state: string = join(root, "state");
+	const path: string = "参考 文档.md";
+	const entered: IDeferred<void> = deferred();
+	const release: IDeferred<void> = deferred();
+	const signal: AbortSignal = new AbortController().signal;
+	const launches: ILaunchRequest[] = [];
+	let reads: number = 0;
+	let requests: number = 0;
+	/** 即使预览错误触发模型调用也不访问网络 */
+	function mockGateway(): Promise<Response> {
+		requests++;
+		return Promise.resolve(streamCompletion({ content: "意外调用" }, "stop"));
+	}
+
+	/**
+	 * 在首次读取完成后暂停返回，为分支切换留出确定的时间点
+	 * @param input 后端收到的已解析路径
+	 */
+	async function readFile(input: IReadFileInput): Promise<TReadFileResult> {
+		const text: string = readFileSync(input.path, "utf8");
+		reads++;
+		if (reads === 1) {
+			entered.resolve();
+			await release.promise;
+		}
+
+		return { status: "ok", path: input.path, lines: [{ line: 1, text }] };
+	}
+
+	context.mock.method(globalThis, "fetch", mockGateway);
+	const backend: IExecutionBackend = createBackend(launches);
+	const controller: TerminalController = new TerminalController(config, root, "workspace", {
+		...backend, files: { ...backend.files, readFile },
+	}, new SessionStore(state));
+	try {
+		const git: (...args: string[]) => string = createGitFixture(root, "preview-main");
+		writeFileSync(join(root, path), "旧内容");
+		await controller.initialize();
+		const before: ITerminalState = controller.snapshot();
+		const origin: ISessionWorkspace = await readSessionWorkspace(root);
+		assert.equal(origin.branch, "preview-main");
+		const slow: Promise<IFilePreview> = controller.readFilePreview(path, signal);
+		await Promise.race([entered.promise, slow]);
+		git("checkout", "-b", "preview-next", "--quiet");
+		assert.equal(git("rev-parse", "HEAD"), origin.head);
+		writeFileSync(join(root, path), "新内容");
+		release.resolve();
+		await assert.rejects(slow, /工作树或分支已变化/u);
+
+		// 上一分支的工作树选中项应在打开新文件之前被拒绝
+		await assert.rejects(controller.readFilePreview(path, signal, origin), /工作树或分支已变化/u);
+		assert.equal(reads, 1);
+		const current: ISessionWorkspace = await readSessionWorkspace(root);
+		assert.equal((await controller.readFilePreview(path, signal, current)).text, "新内容");
+		writeFileSync(join(root, path), "刷新后");
+		assert.equal((await controller.readFilePreview(path, signal)).text, "刷新后");
+		assert.equal(reads, 3);
+		assert.deepEqual(controller.snapshot(), before);
+		assert.deepEqual(launches, []);
+		assert.equal(requests, 0);
+		assert.equal(existsSync(state), false);
+	} finally {
+		release.resolve();
+		await controller.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+}
 
 /**
  * 通过纯本地 Plan 会话检查最近项目切换、归档和权限隔离
@@ -735,6 +823,9 @@ void test("/settings 保存有效独立窗口尺寸，拒绝无效输入并恢�
 void test("TerminalController 启动即读取 Git branch，并在 /new 后刷新分支和分离 HEAD", {
 	skip: !gitAvailable,
 }, refreshWelcomeRevision);
+void test("TerminalController.readFilePreview 切到相同 HEAD 的新分支时丢弃慢读取，刷新不提交会话", {
+	skip: !gitAvailable,
+}, previewAcrossBranches);
 
 /**
  * 观察一次进程结算后原命令行的变更，避免将进程退出竞态当作渲染时序

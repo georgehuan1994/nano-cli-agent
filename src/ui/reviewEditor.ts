@@ -9,6 +9,36 @@ import { localChildEnvironment } from "../agent/localEnvironment.js";
 import { type ISessionWorkspace, readSessionWorkspace } from "../agent/sessions/workspace.js";
 import { findVSCode } from "./vscodeDiscovery.js";
 
+/** 只展示当前文件上最后一次显式操作的回执 */
+export class FileActionFeedback {
+	private latest: Promise<string> | undefined;
+
+	/** 切换目标时废弃尚未返回的编辑器或剪贴板提示 */
+	public clear(): void {
+		this.latest = undefined;
+	}
+
+	/**
+	 * 在发起操作的面板显示宿主反馈
+	 * @param request 本次打开或复制请求
+	 * @param report 仍在阅读当前文件时使用的提示入口
+	 */
+	public async show(request: Promise<string>, report: (message: string) => void): Promise<void> {
+		this.latest = request;
+		let message: string;
+		try {
+			message = await request;
+		} catch (error) {
+			message = error instanceof Error ? error.message : "文件操作失败";
+		}
+
+		if (this.latest === request) {
+			this.clear();
+			report(message);
+		}
+	}
+}
+
 /**
  * 打开项目或现有文件，避免 VS Code 将已经删除的路径作为新文件打开
  * @param root 选中项目的根目录

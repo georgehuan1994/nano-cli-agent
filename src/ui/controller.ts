@@ -6,6 +6,7 @@ import type {
 	IExecutionBackend, IExecutionSummary, IExecutionTerminal, TExecutionResult, TTerminalEvent, TWriteScope,
 } from "../agent/execution/types.js";
 import type { IModelSelection, ModelProfiles } from "../agent/profiles.js";
+import { type IFilePreview, readFilePreview } from "../agent/sessions/filePreview.js";
 import {
 	hasFileReferences, type IFileReferenceInput, type IFileReferencePreview, listFileReferencePaths,
 	prepareFileReferences, previewFileReference,
@@ -21,6 +22,7 @@ import {
 	type SessionStore,
 } from "../agent/sessions/store.js";
 import type { IToolItem, TConversationItem, TToolReceipt } from "../agent/sessions/timeline.js";
+import { verifyReadingWorkspace } from "../agent/sessions/workspace.js";
 import { formatDoctorResult, runDoctor } from "../doctor.js";
 import type { TResumeRequest } from "../interactiveOptions.js";
 import {
@@ -686,6 +688,35 @@ export class TerminalController {
 	public async previewFileReference(path: string, signal: AbortSignal): Promise<IFileReferencePreview> {
 		const runtime: SessionRuntime = this.#runtime;
 		return previewFileReference(path, await this.#readWorkspace(), runtime.execution, signal);
+	}
+
+	/**
+	 * 在当前执行会话只读浏览文件，不生成工具记录或待发送引用
+	 * @param path 助手链接或工作树条目指向的文件
+	 * @param signal 刷新、关闭或更换阅读目标时取消
+	 * @param origin 从差异进入时绑定生成清单的工作树身份
+	 */
+	public async readFilePreview(path: string, signal: AbortSignal, origin?: ISessionWorkspace): Promise<IFilePreview> {
+		const runtime: SessionRuntime = this.#runtime;
+		const sessionId: string | undefined = runtime.sessionId;
+		const root: string = this.#workspaceRoot;
+		const workspace: ISessionWorkspace = origin ?? await readSessionWorkspace(root, signal);
+		if (workspace.executionRoot !== root) {
+			throw new Error("执行目录已变化，请重新选择文件。");
+		}
+
+		if (origin !== undefined) {
+			// 差异清单可能长时间停留在屏幕上，读取前先排除已经切走的工作树
+			await verifyReadingWorkspace(origin, signal);
+		}
+
+		const file: IFilePreview = await readFilePreview(path, workspace, runtime.execution, signal);
+		await verifyReadingWorkspace(workspace, signal);
+		if (runtime !== this.#runtime || sessionId !== runtime.sessionId || root !== this.#workspaceRoot) {
+			throw new Error("会话已切换，已忽略旧文件。");
+		}
+
+		return file;
 	}
 
 	/**
